@@ -56,7 +56,7 @@ use crate::settings::{is_valid_marketplace_name, EnvMap};
 use crate::skills::frontmatter::parse_skill_frontmatter;
 use crate::skills::home::{
     marketplace_skill_dir, marketplace_work_dir, mcp_skill_dir, user_dropin_root,
-    MARKETPLACE_STAGING_NS, MARKETPLACE_TRASH_NS, SOURCE_MARKETPLACE, SOURCE_USER,
+    MARKETPLACE_STAGING_NS, MARKETPLACE_TRASH_NS, SOURCE_MARKETPLACE, SOURCE_MCP, SOURCE_USER,
 };
 use crate::skills::manifest::{
     check_strict_conflict, entry_is_strict, parse_marketplace_manifest,
@@ -188,6 +188,7 @@ pub trait SkillResourceManager: Send + Sync {
 
 /// 单 SKILL 物化/注册失败（#308）：保留该 URI 既有版本，不参与「成功全量列表缺席」移除。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SkillMaterializationFailure {
     pub bundle_id: String,
     pub uri: String,
@@ -202,6 +203,7 @@ pub trait SkillStaleGate: Send + Sync {
 
 /// 一轮 MCP SKILL 物化结果（#308）。
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct SkillStagingOutcome {
     /// 成功注册/更新的 name（保持 per-SKILL 交错次序）。
     pub registered: Vec<String>,
@@ -397,39 +399,107 @@ fn io_err(e: std::io::Error) -> SkillStagingError {
 static MCP_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 物化临时目录（与最终安装目录同 parent、同文件系统，保证 rename 原子性）：
-/// `<home>/mcp/<bid>/.<leaf>.staging-<nonce>`。
+/// `<home>/mcp/<bid>/.<leaf>.staging-<pid>-<nonce>`（nonce 携 pid，降低多进程冲突）。
 fn mcp_skill_staging_dir(home: &Path, bundle_id: &str, leaf: &str) -> PathBuf {
     let nonce = MCP_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    mcp_skill_dir(home, bundle_id, &format!(".{leaf}.staging-{nonce}"))
+    mcp_skill_dir(
+        home,
+        bundle_id,
+        &format!(".{leaf}.staging-{}-{nonce}", std::process::id()),
+    )
+}
+
+/// 物化临时目录 RAII guard：未 disarm 即 Drop 时删除（成功 install 后路径已被 rename 走，
+/// Drop 的 remove 为 no-op）。覆盖 phase-2 stale、外层 timeout 取消、frontmatter 早退等所有路径。
+struct StagingTempDir {
+    path: PathBuf,
+}
+
+impl StagingTempDir {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StagingTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// 回收陈旧物化临时/备份目录（崩溃遗留）：仅处理 `<home>/mcp/<bid>/` 下以 `.` 开头且含
+/// `.staging-` / `.bak-` 的条目；`min_age` 防止误删其它进程在途临时目录。
+pub fn sweep_stale_mcp_staging_artifacts(home: &Path, min_age: Duration) {
+    let Ok(bundles) = std::fs::read_dir(home.join(SOURCE_MCP)) else {
+        return;
+    };
+    for bundle in bundles.flatten() {
+        let Ok(entries) = std::fs::read_dir(bundle.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') || !(name.contains(".staging-") || name.contains(".bak-")) {
+                continue;
+            }
+            let fresh = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age < min_age);
+            if !fresh {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+/// 安装失败详情：是否丢失旧版本（备份恢复失败）/ install error details.
+struct InstallStagedError {
+    source: std::io::Error,
+    old_version_lost: bool,
 }
 
 /// 把已完成物化的临时目录原子安装到 `final_dir`（原子性范围内不破坏旧版本）。
 ///
 /// 已存在旧版本时先 rename 到备份；新版本 rename 失败则恢复旧版本。备份清理失败仅遗留
 /// `.bak-<nonce>` 目录（不影响可见性）。
-fn install_staged_dir(staged: &Path, final_dir: &Path) -> std::io::Result<()> {
+fn install_staged_dir(staged: &Path, final_dir: &Path) -> Result<(), InstallStagedError> {
+    let fail = |source: std::io::Error| InstallStagedError {
+        source,
+        old_version_lost: false,
+    };
     if let Some(parent) = final_dir.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(fail)?;
     }
     if !final_dir.exists() {
-        return std::fs::rename(staged, final_dir);
+        return std::fs::rename(staged, final_dir).map_err(fail);
     }
     let file_name = final_dir
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("skill");
     let nonce = MCP_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let backup = final_dir.with_file_name(format!(".{file_name}.bak-{nonce}"));
-    std::fs::rename(final_dir, &backup)?;
+    let backup =
+        final_dir.with_file_name(format!(".{file_name}.bak-{}-{nonce}", std::process::id()));
+    std::fs::rename(final_dir, &backup).map_err(fail)?;
     match std::fs::rename(staged, final_dir) {
         Ok(()) => {
             let _ = std::fs::remove_dir_all(&backup);
             Ok(())
         }
-        Err(error) => {
-            // 恢复旧版本（尽力而为）；失败时旧版本仍在 backup，路径可见性由调用方报告。
-            let _ = std::fs::rename(&backup, final_dir);
-            Err(error)
+        Err(source) => {
+            // 恢复失败 = 旧版本已丢失：调用方必须丢弃对应 registry ref（否则悬空）。
+            let restored = std::fs::rename(&backup, final_dir).is_ok();
+            Err(InstallStagedError {
+                source,
+                old_version_lost: !restored,
+            })
         }
     }
 }
@@ -2404,9 +2474,23 @@ fn finalize_and_register(
     // 安装目录，失败清理会摧毁已安装技能。现统一 temp → 原子替换（staging 布局属 SDK 自治；
     // Python 侧由架构师同步 python-sdk#317）。
     let final_dir = mcp_skill_dir(home, bundle_id, fm_name);
-    if let Err(e) = install_staged_dir(staged, &final_dir) {
-        tracing::error!(uri = root_uri, error = %e, "install staged SKILL failed, old version kept");
-        let _ = std::fs::remove_dir_all(staged);
+    if let Err(failure) = install_staged_dir(staged, &final_dir) {
+        if failure.old_version_lost {
+            tracing::error!(
+                uri = root_uri,
+                error = %failure.source,
+                "install staged SKILL failed and old version could not be restored; dropping ref"
+            );
+            if let Ok(name) = synthesize_mcp_name(bundle_id, fm_name) {
+                registry.unregister(&name);
+            }
+        } else {
+            tracing::error!(
+                uri = root_uri,
+                error = %failure.source,
+                "install staged SKILL failed, old version kept"
+            );
+        }
         return None;
     }
 
@@ -2515,25 +2599,25 @@ pub async fn stage_mcp_skills_from_resources(
                 );
                 continue;
             }
-            let staged = mcp_skill_staging_dir(home, bid, leaf);
-            // #308：代际预检（不持 Registry 锁）——过期结果只**跳过**，绝不删除 `staged`：
-            // 当 URI leaf == frontmatter.name 时它就是当前已注册技能的真实安装目录（finalize 不 rename），
-            // 删除会让 registry active ref 悬空并破坏「孤儿/断开不删文件」约束。
+            // #308：代际预检（不持 Registry 锁）——过期结果直接跳过（尚未创建临时目录）。
             if gate.is_some_and(|g| !g.is_current(bid)) {
                 outcome.skipped_stale_bundles.insert(bid.clone());
                 continue;
             }
-            // phase 1（不持 Registry 锁）：物化到 staged——archive 网络下载 / resources MCP read_resource。
+            // 物化在 RAII 临时目录中进行：任何未成功 install 的路径（物化失败 / 早退 / stale /
+            // 外层 timeout 取消）都会由 Drop 清理，绝不触碰已安装目录。
+            let staged = StagingTempDir::new(mcp_skill_staging_dir(home, bid, leaf));
+            // phase 1（不持 Registry 锁）：物化到临时目录——archive 网络下载 / resources MCP read_resource。
             let materialize = match mode {
-                "mounted" => materialize_mounted(&res.meta, &staged),
-                "archive" => materialize_archive(&res.meta, &staged, fetch).await,
+                "mounted" => materialize_mounted(&res.meta, staged.path()),
+                "archive" => materialize_archive(&res.meta, staged.path(), fetch).await,
                 _ => {
                     let subs: Vec<McpResource> = resources
                         .iter()
                         .filter(|r| is_under(&r.uri, root_uri))
                         .cloned()
                         .collect();
-                    materialize_resources(manager, bid, root_uri, &subs, &staged).await
+                    materialize_resources(manager, bid, root_uri, &subs, staged.path()).await
                 }
             };
             if let Err(e) = materialize {
@@ -2545,14 +2629,13 @@ pub async fn stage_mcp_skills_from_resources(
                         uri: root_uri.to_string(),
                         message: e.to_string(),
                     });
-                let _ = std::fs::remove_dir_all(&staged);
                 continue;
             }
             // phase 2（短持写锁）：finalize（FS rename + 内存注册，同步无 await）。写锁不跨 materialize
-            // 网络，并严格保持 per-SKILL materialize→finalize 交错（维持 rename 冲突的跨 SDK 边界）。
+            // 网络，并严格保持 per-SKILL materialize→finalize 交错。
             let mut reg = registry.write().await;
-            // #308：写锁内二次校验，关闭「枚举后、finalize 前发生 stop/remove」的竞态。
-            // 同样只跳过、不删除（staged 可能就是已安装目录；旧目录/半成品由后续成功物化覆盖）。
+            // #308：写锁内二次校验，关闭「枚举后、finalize 前发生 stop/remove」的竞态；
+            // 过期时跳过（临时目录由 RAII guard 清理）。
             if gate.is_some_and(|g| !g.is_current(bid)) {
                 outcome.skipped_stale_bundles.insert(bid.clone());
                 drop(reg);
@@ -2561,7 +2644,7 @@ pub async fn stage_mcp_skills_from_resources(
             match finalize_and_register(
                 bid,
                 &res.meta,
-                &staged,
+                staged.path(),
                 root_uri,
                 home,
                 &mut reg,
@@ -3640,7 +3723,16 @@ mod tests {
 
         assert_eq!(names, vec!["mcp:srv:fine-skill".to_string()]); // 合法兄弟不受牵连
         assert_eq!(reg.read().await.len(), 1);
-        assert!(!home.join("mcp/srv/lonely").exists()); // 坏根 staging 已清理，不留半成品
+        let srv_dir = home.join("mcp/srv");
+        assert!(!srv_dir.join("lonely").exists());
+        // #308：坏根物化在独立临时目录，RAII 必须清理，不得遗留 `.lonely.staging-*`。
+        let leaked: Vec<String> = fs::read_dir(&srv_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".staging-") || name.contains(".bak-"))
+            .collect();
+        assert!(leaked.is_empty(), "staging temp leaked: {leaked:?}");
         let rendered = logs.contents();
         assert!(rendered.contains("materialize failed"), "{rendered}");
     }

@@ -73,10 +73,11 @@ pub use manifest::{
 
 pub use staging::{
     stage_marketplace_skills, stage_mcp_skills, stage_mcp_skills_from_resources, stage_user_skills,
-    ArchiveFetcher, DefaultArchiveFetcher, KnownMarketplaceRecord, KnownMarketplaceRecorder,
-    MarketplaceStageError, MarketplaceStageOptions, McpResource, SkillMaterializationFailure,
-    SkillResourceManager, SkillStagingError, SkillStagingOutcome, SkillStaleGate,
-    DEFAULT_GIT_TIMEOUT, MAX_ARCHIVE_DOWNLOAD_BYTES, MAX_ARCHIVE_MEMBERS, MAX_EXTRACTED_BYTES,
+    sweep_stale_mcp_staging_artifacts, ArchiveFetcher, DefaultArchiveFetcher,
+    KnownMarketplaceRecord, KnownMarketplaceRecorder, MarketplaceStageError,
+    MarketplaceStageOptions, McpResource, SkillMaterializationFailure, SkillResourceManager,
+    SkillStagingError, SkillStagingOutcome, SkillStaleGate, DEFAULT_GIT_TIMEOUT,
+    MAX_ARCHIVE_DOWNLOAD_BYTES, MAX_ARCHIVE_MEMBERS, MAX_EXTRACTED_BYTES,
 };
 
 pub(crate) use refresh::McpSkillRefresher;
@@ -84,7 +85,8 @@ pub(crate) use refresh::McpSkillRefresher;
 pub use refresh::{
     McpSkillMaterializationFailure, McpSkillRefreshReport, McpSkillRefreshScope,
     McpSkillRefreshStatus, McpSkillServerOutcome, McpSkillServerRefresh,
-    MCP_SKILL_DISCOVERY_TIMEOUT, MCP_SKILL_ORPHAN_DEBOUNCE, MCP_SKILL_STAGING_TIMEOUT,
+    MCP_SKILL_DISCOVERY_TIMEOUT, MCP_SKILL_ORPHAN_DEBOUNCE, MCP_SKILL_STAGING_ARTIFACT_MAX_AGE,
+    MCP_SKILL_STAGING_TIMEOUT,
 };
 
 pub use debouncer::{

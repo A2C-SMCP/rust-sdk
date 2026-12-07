@@ -11,7 +11,7 @@
 //! - 确认断开 → 文档化窗口后孤儿（文件保留；重连恢复）；
 //! - 部分失败 / 物化失败隔离 / generation 无旧代回写 / 仅实际变化才通知。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -42,6 +42,8 @@ struct FakeSkillClient {
     list_calls: AtomicUsize,
     /// 单资源读取延迟（uri → ms；用于「部分注册后物化超时」场景）。
     read_delays: Mutex<HashMap<String, u64>>,
+    /// 单资源读取失败注入（uri 集合；用于「重物化失败保留旧版本」契约）。
+    fail_reads: Mutex<HashSet<String>>,
 }
 
 impl FakeSkillClient {
@@ -54,6 +56,7 @@ impl FakeSkillClient {
             delay_ms: AtomicU64::new(0),
             list_calls: AtomicUsize::new(0),
             read_delays: Mutex::new(HashMap::new()),
+            fail_reads: Mutex::new(HashSet::new()),
         }
     }
 
@@ -62,6 +65,10 @@ impl FakeSkillClient {
             .lock()
             .unwrap()
             .insert(uri.to_string(), delay_ms);
+    }
+
+    fn set_read_failure(&self, uri: &str) {
+        self.fail_reads.lock().unwrap().insert(uri.to_string());
     }
 
     fn with_skill(bundle_id: &str, skill: &str) -> Self {
@@ -191,6 +198,11 @@ impl MCPClientProtocol for FakeSkillClient {
         resource: Resource,
     ) -> Result<ReadResourceResult, MCPClientError> {
         let uri = resource.uri.clone();
+        if self.fail_reads.lock().unwrap().contains(&uri) {
+            return Err(MCPClientError::ProtocolError(format!(
+                "injected read failure for {uri}"
+            )));
+        }
         // 先取值再 await（不持 std MutexGuard 跨 await，保持 future: Send）。
         let read_delay = self.read_delays.lock().unwrap().get(&uri).copied();
         if let Some(delay_ms) = read_delay {
@@ -638,20 +650,63 @@ async fn materialization_failure_is_isolated_and_reported() {
     computer.shutdown().await.unwrap();
 }
 
+/// 核心契约：重物化失败必须保留旧安装内容与旧 ref（不得半写/悬空）。
+#[tokio::test]
+async fn failed_rematerialization_keeps_old_install_and_ref() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    let (computer, bundle_id) = boot_single(&td, client.clone()).await;
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    let old_ref = computer
+        .get_skill_ref(SKILL_NAME)
+        .await
+        .expect("installed ref");
+    let skill_md = std::path::Path::new(&old_ref.path).join("SKILL.md");
+    let old_content = std::fs::read_to_string(&skill_md).unwrap();
+
+    // 子资源读取失败 → 该 source 重物化失败；成功全量列表仍为权威，但失败 URI 保留旧版本。
+    client.set_read_failure("skill://eshop/greeter/SKILL.md");
+    let report = computer.refresh_mcp_skills_for("eshop").await;
+    assert_eq!(report.status, McpSkillRefreshStatus::PartialSuccess);
+    assert!(!report.servers[0].materialization_failures.is_empty());
+
+    let current_ref = computer
+        .get_skill_ref(SKILL_NAME)
+        .await
+        .expect("失败重物化不得丢弃旧 ref");
+    assert_eq!(current_ref.path, old_ref.path);
+    assert_eq!(
+        std::fs::read_to_string(&skill_md).unwrap(),
+        old_content,
+        "失败重物化不得改动/删除旧安装内容"
+    );
+    assert!(has_skill(&computer.get_skills().await, SKILL_NAME));
+
+    // 临时目录不得泄漏。
+    let leaked: Vec<String> = std::fs::read_dir(td.path().join("skills/mcp/eshop"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".staging-") || name.contains(".bak-"))
+        .collect();
+    assert!(leaked.is_empty(), "staging temp leaked: {leaked:?}");
+    computer.shutdown().await.unwrap();
+}
+
 /// 🔴 审查：物化超时可能已注册部分技能——必须以快照差分报告并补发通知。
 #[tokio::test]
 async fn partial_registration_then_staging_timeout_notifies() {
     let td = TempDir::new().unwrap();
     let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
     client.add_skill("eshop", "slowpoke");
-    client.set_read_delay("skill://eshop/slowpoke/SKILL.md", 2000);
+    client.set_read_delay("skill://eshop/slowpoke/SKILL.md", 4000);
     let client_for_factory = client.clone();
     let computer = isolate(
         Computer::new("c", SilentSession::new("s"), None, None, false, false)
             .with_client_factory(Arc::new(move |_: MCPServerConfig, _: Option<_>| {
                 client_for_factory.clone() as Arc<dyn MCPClientProtocol>
             }))
-            .with_mcp_skill_staging_timeout(Duration::from_millis(300)),
+            .with_mcp_skill_staging_timeout(Duration::from_secs(1)),
         &td,
     );
     computer.boot_up().await.unwrap();
@@ -670,7 +725,7 @@ async fn partial_registration_then_staging_timeout_notifies() {
     ));
     // 部分注册后超时 = 集合已变化 → 必须标脏（MUST server:update_skills）。
     assert!(
-        computer.skill_settlement_pending(),
+        wait_until(|| async { computer.skill_settlement_pending() }).await,
         "部分注册超时后必须补发 SKILL 变化通知"
     );
     computer.shutdown().await.unwrap();
@@ -717,7 +772,7 @@ async fn stop_during_refresh_discards_stale_generation() {
     computer.shutdown().await.unwrap();
 }
 
-/// 传输层确认断开/重连事件（ConnectionStateChanged）→ 孤儿 / 恢复。
+/// 传输层确认断开/重连事件（内部 connection channel）→ 孤儿 / 恢复。
 #[tokio::test]
 async fn connection_state_event_orphans_and_reconnects() {
     let td = TempDir::new().unwrap();

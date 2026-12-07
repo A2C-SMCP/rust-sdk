@@ -68,7 +68,8 @@ use crate::skills::{
     resolve_skill_home, resolve_skill_view, stage_user_skills, user_dropin_root, AsyncCallback,
     CallbackResult, McpSkillRefreshReport, McpSkillRefresher, OnChange, SkillEventDebouncer,
     SkillFileWatcher, SkillRegistry, SkillResourceView, SkillSandboxError, SkillSourceConflict,
-    MCP_SKILL_DISCOVERY_TIMEOUT, MCP_SKILL_STAGING_TIMEOUT, SOURCE_USER,
+    MCP_SKILL_DISCOVERY_TIMEOUT, MCP_SKILL_STAGING_ARTIFACT_MAX_AGE, MCP_SKILL_STAGING_TIMEOUT,
+    SOURCE_USER,
 };
 use smcp::utils::env_truthy;
 use smcp::A2CSkillRef;
@@ -3145,6 +3146,11 @@ impl<S: Session> Computer<S> {
                 "governance boot recovery complete"
             );
         }
+        // #308：boot 时回收崩溃遗留的 `.staging-*` / `.bak-*`（年龄阈值保护在途临时目录）。
+        crate::skills::sweep_stale_mcp_staging_artifacts(
+            &self.skill_home(),
+            MCP_SKILL_STAGING_ARTIFACT_MAX_AGE,
+        );
         self.restage_mcp_skills(None).await;
         self.invalidate_user_skills().await;
         self.start_skill_watcher().await;
@@ -6181,10 +6187,14 @@ impl McpChangeReactor {
         self.skill_refresher.bump_generation(bundle_id.as_str());
         self.skill_refresher.clear_enumerated(bundle_id.as_str());
         if connected {
-            // 重连成功：scoped eager 首装（恢复孤儿；成功全量列表仍具移除权威）。
-            let _ = self.skill_refresher.refresh(Some(bundle_id.as_str())).await;
+            // 重连成功：scoped eager 首装放独立任务——不得在消费者内联 await 长物化，否则会推迟
+            // 随后的 connected=false 并越过孤儿标记的 300ms 文档化窗口。
+            let refresher = Arc::clone(&self.skill_refresher);
+            tokio::spawn(async move {
+                let _ = refresher.refresh(Some(bundle_id.as_str())).await;
+            });
         } else {
-            // 确认断开：文档化去抖窗口后标孤儿（窗口内重连会 bump 代际而放弃本次标记）。
+            // 确认断开快速路径：不 await 刷新，立即安排文档化窗口内的孤儿标记。
             self.skill_refresher.schedule_orphan(bundle_id);
         }
     }
@@ -6245,8 +6255,13 @@ impl McpChangeReactor {
     /// #308：统一走刷新引擎——枚举/物化不在 reactor 内持 `mcp_manager` 读锁；仅 registry 实际变化才
     /// `mark_skills_dirty`（去抖 emit_update_skills）。
     async fn on_skills_changed(&self, bundle_id: Option<&str>) {
-        // 诊断由刷新引擎统一落 RuntimeStatus。
-        let _ = self.skill_refresher.refresh(bundle_id).await;
+        // 诊断由刷新引擎统一落 RuntimeStatus。刷新放到独立任务，避免慢 provider 阻塞消费者、
+        // 推迟连接断开事件与孤儿窗口。
+        let refresher = Arc::clone(&self.skill_refresher);
+        let scope = bundle_id.map(str::to_string);
+        tokio::spawn(async move {
+            let _ = refresher.refresh(scope.as_deref()).await;
+        });
     }
 
     /// `bundle_id` = 通知来源 server 的唯一身份（[`McpServerNotification::server`]，#127）。
@@ -12637,6 +12652,85 @@ mod tests {
         // 单 server 重物化（server_name=Some）：不做孤儿对账，仍返回该名。
         let again = computer.restage_mcp_skills(Some("tfrobot-tools")).await;
         assert_eq!(again, vec!["mcp:tfrobot-tools:real-name".to_string()]);
+    }
+
+    /// #308：连接状态内部 channel 的真实消费链路（manager 生产者 → Computer 消费者 → 孤儿/恢复）。
+    #[tokio::test]
+    async fn connection_channel_consumer_orphans_and_recovers() {
+        use crate::mcp_clients::manager::test_support::{
+            inject, inject_config, skill_resource_mounted, stdio_cfg_with_bundle, MockSkillClient,
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mount = tmp.path().join("mount");
+        std::fs::create_dir_all(&mount).unwrap();
+        std::fs::write(
+            mount.join("SKILL.md"),
+            "---\nname: real-name\ndescription: mounted skill\n---\nbody",
+        )
+        .unwrap();
+        let computer = Computer::new("c", SilentSession::new("s"), None, None, false, false)
+            .with_skill_home(tmp.path().join("home"))
+            .with_blob_cache_root(tmp.path().join("blob"));
+        computer.boot_up().await.unwrap();
+        let manager = computer
+            .mcp_manager
+            .read()
+            .await
+            .clone()
+            .expect("boot manager");
+        let bundle_id = BundleId::try_from("srv").unwrap();
+        inject_config(
+            &manager,
+            &bundle_id,
+            stdio_cfg_with_bundle("srv", Some("srv")),
+        )
+        .await;
+        inject(
+            &manager,
+            &bundle_id,
+            MockSkillClient {
+                pages: vec![vec![skill_resource_mounted(
+                    "skill://srv/leaf",
+                    Some("mounted"),
+                    mount.to_str().unwrap(),
+                )]],
+                fail: false,
+                cap_fail: false,
+                read_text: String::new(),
+            },
+        )
+        .await;
+        computer.restage_mcp_skills(None).await;
+        let name = "mcp:srv:real-name";
+        assert!(computer.get_skills().await.iter().any(|s| s.name == name));
+
+        // manager 生产者 → boot 消费者（内部 connection channel）→ 孤儿。
+        manager.notify_connection_state(&bundle_id, false).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if !computer.get_skills().await.iter().any(|s| s.name == name) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("connection=false 未通过消费者完成孤儿标记");
+
+        // 重连事件 → 消费者派发 scoped 刷新 → 恢复。
+        manager.notify_connection_state(&bundle_id, true).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if computer.get_skills().await.iter().any(|s| s.name == name) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("connection=true 未通过消费者恢复技能");
+        computer.shutdown().await.unwrap();
     }
 
     /// #127 验收：mcp SKILL 的 `name` / `source` / 磁盘落点的 `<server>` 段 = **`bundle_id` 原样**。

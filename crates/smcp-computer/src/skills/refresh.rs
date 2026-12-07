@@ -35,7 +35,9 @@ use crate::mcp_clients::model::{
 };
 use crate::skills::debouncer::SkillEventDebouncer;
 use crate::skills::registry::SkillRegistry;
-use crate::skills::staging::{stage_mcp_skills_from_resources, McpResource, SkillStaleGate};
+use crate::skills::staging::{
+    stage_mcp_skills_from_resources, sweep_stale_mcp_staging_artifacts, McpResource, SkillStaleGate,
+};
 use crate::status::RuntimeStatus;
 
 /// `client:get_skills` 惰性首装总等待预算 / total wait budget for lazy first-install（协议要求 SDK 自选
@@ -49,6 +51,10 @@ pub const MCP_SKILL_ORPHAN_DEBOUNCE: Duration = Duration::from_millis(300);
 /// 单轮物化总超时 / total materialization timeout：防止 provider 对 `resources/read` 永不响应时，
 /// 刷新串行链路被无限拖住（进而阻塞 stop_all/shutdown 等生命周期调用）。
 pub const MCP_SKILL_STAGING_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 崩溃遗留物回收的最小年龄 / minimum age before sweeping stale staging artifacts.
+/// 保护其它进程在途的 `.staging-*` / `.bak-*` 目录。
+pub const MCP_SKILL_STAGING_ARTIFACT_MAX_AGE: Duration = Duration::from_secs(3600);
 
 /// 刷新作用域 / refresh scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +107,7 @@ pub enum McpSkillServerOutcome {
 
 /// 单 SKILL 物化失败（该 URI 的既有版本保留）/ per-SKILL materialization failure (old version retained).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct McpSkillMaterializationFailure {
     pub bundle_id: BundleId,
     pub uri: String,
@@ -109,6 +116,7 @@ pub struct McpSkillMaterializationFailure {
 
 /// 单 server 刷新明细 / per-server refresh detail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct McpSkillServerRefresh {
     pub bundle_id: BundleId,
     pub outcome: McpSkillServerOutcome,
@@ -120,6 +128,7 @@ pub struct McpSkillServerRefresh {
 
 /// 一轮刷新报告（等待完成后返回）/ one refresh report (returned after completion).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct McpSkillRefreshReport {
     pub scope: McpSkillRefreshScope,
     pub status: McpSkillRefreshStatus,
@@ -337,6 +346,8 @@ impl McpSkillRefresher {
         let Some(home) = home else {
             return McpSkillRefreshReport::empty(scope_enum, McpSkillRefreshStatus::Unavailable);
         };
+        // 回收崩溃遗留的 `.staging-*` / `.bak-*`（年龄阈值保护其它进程在途目录）。
+        sweep_stale_mcp_staging_artifacts(&home, MCP_SKILL_STAGING_ARTIFACT_MAX_AGE);
 
         let active: HashSet<String> = manager
             .active_bundle_ids()
@@ -476,7 +487,8 @@ impl McpSkillRefresher {
         {
             Ok(outcome) => outcome,
             Err(_) => {
-                // 物化超时：不写 Registry、不标孤儿、不标记已枚举；保留既有 refs 并报告失败。
+                // 物化超时：不再新增写入、不标孤儿、不标记已枚举；已提交的部分注册以快照差分报告，
+                // 既有 refs 保留。
                 warn!(
                     ?scope,
                     "MCP SKILL materialization timed out; keeping existing refs"
@@ -513,7 +525,7 @@ impl McpSkillRefresher {
                 if changed {
                     self.mark_dirty();
                 }
-                let servers: Vec<McpSkillServerRefresh> = servers
+                let mut servers: Vec<McpSkillServerRefresh> = servers
                     .into_iter()
                     .map(|mut server| {
                         if matches!(
@@ -529,13 +541,37 @@ impl McpSkillRefresher {
                         server
                     })
                     .collect();
+                // 按 source 前缀把差分归因到 bundle（servers 为空时仅保留全局差分）。
+                for server in &mut servers {
+                    let prefix = format!("mcp:{}:", server.bundle_id);
+                    server.skills_registered = registered
+                        .iter()
+                        .filter(|name| name.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    server.skills_removed = removed
+                        .iter()
+                        .filter(|name| name.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    server.skills_orphaned = orphaned
+                        .iter()
+                        .filter(|name| name.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                }
+                let active_after = after.values().filter(|(_, orphaned)| !*orphaned).count();
+                let status = if changed {
+                    McpSkillRefreshStatus::PartialSuccess
+                } else if servers.is_empty() && active_after > 0 {
+                    // 无 per-server 明细但 registry 仍有活跃 ref：结果不完整，不可报 SuccessEmpty。
+                    McpSkillRefreshStatus::Superseded
+                } else {
+                    McpSkillRefreshStatus::AllServersFailed
+                };
                 let report = McpSkillRefreshReport {
                     scope: scope_enum,
-                    status: if changed {
-                        McpSkillRefreshStatus::PartialSuccess
-                    } else {
-                        McpSkillRefreshStatus::AllServersFailed
-                    },
+                    status,
                     servers,
                     skills_registered: registered,
                     skills_removed: removed,
@@ -731,6 +767,9 @@ impl McpSkillRefresher {
             McpSkillRefreshStatus::Superseded
         } else if success == 0 && failed > 0 {
             McpSkillRefreshStatus::AllServersFailed
+        } else if success == 0 && active_skill_count > 0 {
+            // 无 per-server 成功明细但 registry 仍有活跃 ref：结果不完整，不报 SuccessEmpty。
+            McpSkillRefreshStatus::Superseded
         } else if success == 0 {
             McpSkillRefreshStatus::SuccessEmpty
         } else if failed > 0 || superseded > 0 || materialization_failed {

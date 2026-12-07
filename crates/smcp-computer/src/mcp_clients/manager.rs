@@ -2792,8 +2792,8 @@ impl MCPServerManager {
         }
     }
 
-    /// 发布 Computer↔MCP 传输层连接状态确认变化（#308）：重连成功 / 确认 down，经既有通知 channel
-    /// 交给 Computer 的单一消费者（reactor），用于孤儿标记与重连恢复。
+    /// 发布 Computer↔MCP 传输层连接状态确认变化（#308）：重连成功 / 确认 down，经**独立内部**
+    /// connection channel 交给 Computer 的单一消费者（不扩展公共 `McpChangeKind`），用于孤儿标记与重连恢复。
     pub(crate) async fn notify_connection_state(&self, bundle_id: &BundleId, connected: bool) {
         if let Some(tx) = self.connection_tx.read().await.as_ref() {
             let _ = tx.send((bundle_id.clone(), connected));
