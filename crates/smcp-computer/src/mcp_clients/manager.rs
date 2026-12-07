@@ -30,6 +30,9 @@ use tokio::sync::{mpsc, watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+/// Computer↔MCP 连接状态确认变化通道（#308；内部，不扩展公共 `McpChangeKind`）。
+type ConnectionStateSender = mpsc::UnboundedSender<(BundleId, bool)>;
+
 /// `list_skill_resources` 单 server 翻页上限（防御非终止 cursor）/ per-server page cap for
 /// `list_skill_resources` (guards a non-terminating cursor)。对标 Python `_MAX_SKILL_LIST_PAGES`。
 const MAX_SKILL_LIST_PAGES: usize = 1000;
@@ -225,6 +228,11 @@ pub struct MCPServerManager {
     /// 三传输的服务器主动通知（tools/resources list_changed / resource updated）能上报给 Computer 消费者任务。
     /// 未注入（None）时客户端不转发通知，行为与历史一致。
     change_tx: Arc<RwLock<Option<mpsc::UnboundedSender<McpServerNotification>>>>,
+    /// Computer↔MCP 传输层连接状态确认变化（#308）内部通道：`(bundle_id, connected)`。
+    ///
+    /// **不**扩展公共 [`McpChangeKind`]（0.5.2 patch 不得破坏下游穷尽 match）；由 Computer 的
+    /// 单消费者任务与变化通知一起 `select!` 消费。
+    connection_tx: Arc<RwLock<Option<ConnectionStateSender>>>,
     /// client factory override（#152 测试接缝）/ client factory override（test seam）。
     ///
     /// `None` → [`start_client_by_id`](Self::start_client_by_id) 用真实 [`client_factory`]；
@@ -308,6 +316,7 @@ impl MCPServerManager {
             health_monitor_handle: Arc::new(RwLock::new(None)),
             retry_counts: Arc::new(RwLock::new(HashMap::new())),
             change_tx: Arc::new(RwLock::new(None)),
+            connection_tx: Arc::new(RwLock::new(None)),
             client_factory_override: Arc::new(RwLock::new(None)),
             oauth_clients: Arc::new(RwLock::new(HashMap::new())),
             oauth_credential_store: Arc::new(InMemoryOAuthCredentialStore::default()),
@@ -347,6 +356,7 @@ impl MCPServerManager {
             health_monitor_handle: Arc::new(RwLock::new(None)),
             retry_counts: Arc::new(RwLock::new(HashMap::new())),
             change_tx: Arc::new(RwLock::new(None)),
+            connection_tx: Arc::new(RwLock::new(None)),
             client_factory_override: Arc::new(RwLock::new(None)),
             oauth_clients: Arc::new(RwLock::new(HashMap::new())),
             oauth_credential_store: Arc::new(InMemoryOAuthCredentialStore::default()),
@@ -383,6 +393,11 @@ impl MCPServerManager {
     /// 创建的客户端携带 [`ClientNotifyCtx`]。已激活客户端不追溯注入（对齐"启动前接线"约定）。
     pub async fn set_change_sender(&self, tx: mpsc::UnboundedSender<McpServerNotification>) {
         *self.change_tx.write().await = Some(tx);
+    }
+
+    /// 注入连接状态确认变化发送端（#308；内部通道，不扩展公共 [`McpChangeKind`]）。
+    pub(crate) async fn set_connection_sender(&self, tx: ConnectionStateSender) {
+        *self.connection_tx.write().await = Some(tx);
     }
 
     /// 注入 client factory override（#152 测试接缝）/ inject a client factory override（test seam）。
@@ -2780,11 +2795,8 @@ impl MCPServerManager {
     /// 发布 Computer↔MCP 传输层连接状态确认变化（#308）：重连成功 / 确认 down，经既有通知 channel
     /// 交给 Computer 的单一消费者（reactor），用于孤儿标记与重连恢复。
     pub(crate) async fn notify_connection_state(&self, bundle_id: &BundleId, connected: bool) {
-        if let Some(tx) = self.change_tx.read().await.as_ref() {
-            let _ = tx.send(McpServerNotification {
-                server: bundle_id.clone(),
-                kind: McpChangeKind::ConnectionStateChanged { connected },
-            });
+        if let Some(tx) = self.connection_tx.read().await.as_ref() {
+            let _ = tx.send((bundle_id.clone(), connected));
         }
     }
 
@@ -8876,6 +8888,74 @@ mod tests {
         assert_eq!(last.bundle_id, bundle_id);
         assert_eq!(last.activation, MCPServerActivationState::Started);
         assert_eq!(last.connection, MCPServerConnectionState::Connected);
+    }
+
+    #[tokio::test]
+    async fn health_reconnect_emits_connection_state_true() {
+        // #308：health 重连成功 → 内部连接通道发 (bundle, true)。
+        let status = Arc::new(RuntimeStatus::new());
+        let (manager, bundle_id, client) = health_ready_manager(
+            &status,
+            "conn-true",
+            live_state_client(
+                false,
+                &Arc::new(tokio::sync::Notify::new()),
+                &Arc::new(tokio::sync::Notify::new()),
+            ),
+        )
+        .await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        manager.set_connection_sender(tx).await;
+        let ready = client.health_ready.clone();
+        let release = client.health_release.clone();
+
+        let inspected = ready.notified();
+        manager.start_health_monitor().await;
+        tokio::time::timeout(Duration::from_secs(2), inspected)
+            .await
+            .expect("health monitor did not inspect the client");
+        release.notify_one();
+        let (emitted_bundle, connected) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("connection-state event not emitted")
+            .expect("connection-state channel closed");
+        assert_eq!(emitted_bundle, bundle_id);
+        assert!(connected, "重连成功必须发 connected=true");
+        manager.stop_health_monitor().await;
+    }
+
+    #[tokio::test]
+    async fn health_reconnect_failure_emits_connection_state_false() {
+        // #308：health 重连失败 → 内部连接通道发 (bundle, false)（确认 down）。
+        let status = Arc::new(RuntimeStatus::new());
+        let (manager, bundle_id, client) = health_ready_manager(
+            &status,
+            "conn-false",
+            live_state_client(
+                true,
+                &Arc::new(tokio::sync::Notify::new()),
+                &Arc::new(tokio::sync::Notify::new()),
+            ),
+        )
+        .await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        manager.set_connection_sender(tx).await;
+        let ready = client.health_ready.clone();
+        let release = client.health_release.clone();
+
+        let inspected = ready.notified();
+        manager.start_health_monitor().await;
+        tokio::time::timeout(Duration::from_secs(2), inspected)
+            .await
+            .expect("health monitor did not inspect the client");
+        release.notify_one();
+        let (emitted_bundle, connected) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("connection-state event not emitted")
+            .expect("connection-state channel closed");
+        assert_eq!(emitted_bundle, bundle_id);
+        assert!(!connected, "重连失败必须发 connected=false");
+        manager.stop_health_monitor().await;
     }
 
     // =========================================================================

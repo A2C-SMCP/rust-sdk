@@ -393,6 +393,47 @@ fn io_err(e: std::io::Error) -> SkillStagingError {
     SkillStagingError::new(format!("io error: {e}"))
 }
 
+/// MCP SKILL 物化临时目录的全局序号（同进程唯一）/ process-unique staging nonce。
+static MCP_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 物化临时目录（与最终安装目录同 parent、同文件系统，保证 rename 原子性）：
+/// `<home>/mcp/<bid>/.<leaf>.staging-<nonce>`。
+fn mcp_skill_staging_dir(home: &Path, bundle_id: &str, leaf: &str) -> PathBuf {
+    let nonce = MCP_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    mcp_skill_dir(home, bundle_id, &format!(".{leaf}.staging-{nonce}"))
+}
+
+/// 把已完成物化的临时目录原子安装到 `final_dir`（原子性范围内不破坏旧版本）。
+///
+/// 已存在旧版本时先 rename 到备份；新版本 rename 失败则恢复旧版本。备份清理失败仅遗留
+/// `.bak-<nonce>` 目录（不影响可见性）。
+fn install_staged_dir(staged: &Path, final_dir: &Path) -> std::io::Result<()> {
+    if let Some(parent) = final_dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if !final_dir.exists() {
+        return std::fs::rename(staged, final_dir);
+    }
+    let file_name = final_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("skill");
+    let nonce = MCP_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let backup = final_dir.with_file_name(format!(".{file_name}.bak-{nonce}"));
+    std::fs::rename(final_dir, &backup)?;
+    match std::fs::rename(staged, final_dir) {
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(&backup);
+            Ok(())
+        }
+        Err(error) => {
+            // 恢复旧版本（尽力而为）；失败时旧版本仍在 backup，路径可见性由调用方报告。
+            let _ = std::fs::rename(&backup, final_dir);
+            Err(error)
+        }
+    }
+}
+
 /// 安全解 `tar.gz`：拒符号/硬链接、成员数上限、解压累计上限、逐成员校验落点 / Safe tar.gz extraction。
 fn extract_tar_gz(data: &[u8], dest: &Path) -> Result<(), SkillStagingError> {
     let mut archive = tar::Archive::new(GzDecoder::new(Cursor::new(data)));
@@ -2358,24 +2399,15 @@ fn finalize_and_register(
     seen_this_run.insert(name.clone());
 
     // 包根目录名校正为 frontmatter.name（§4）。
-    // 已知边界（与 Python staging.py 逐行一致，跨 SDK 共享）：同一 server 下若 SKILL A 的
-    // frontmatter.name 恰等于 SKILL B 的 URI leaf，处理 B 时 materialize 的 reset_dir(staged) 会抹掉
-    // A 已 rename 落盘的内容（A 仍在 registry 但磁盘被毁）。seen_this_run 仅对合成 name 去重、不覆盖
-    // staging↔final 路径。加固（如 rename 前探测 final_dir 是否为本 run 内其它落点）须协议/Python 先行，
-    // 以维持跨 SDK 一致——不在 Rust 单侧修改。
+    // #308：物化在**独立临时目录**完成，此处才原子替换最终安装目录；任何失败都不触碰旧版本。
+    // 此前 materialize 直接写 `<home>/mcp/<bid>/<uri_leaf>`——当 leaf == frontmatter.name 时它就是
+    // 安装目录，失败清理会摧毁已安装技能。现统一 temp → 原子替换（staging 布局属 SDK 自治；
+    // Python 侧由架构师同步 python-sdk#317）。
     let final_dir = mcp_skill_dir(home, bundle_id, fm_name);
-    if final_dir != staged {
-        if final_dir.exists() {
-            let _ = std::fs::remove_dir_all(&final_dir);
-        }
-        if let Some(parent) = final_dir.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Err(e) = std::fs::rename(staged, &final_dir) {
-            tracing::error!(uri = root_uri, error = %e, "rename to frontmatter.name failed, skipped");
-            let _ = std::fs::remove_dir_all(staged);
-            return None;
-        }
+    if let Err(e) = install_staged_dir(staged, &final_dir) {
+        tracing::error!(uri = root_uri, error = %e, "install staged SKILL failed, old version kept");
+        let _ = std::fs::remove_dir_all(staged);
+        return None;
     }
 
     let version = meta
@@ -2483,7 +2515,7 @@ pub async fn stage_mcp_skills_from_resources(
                 );
                 continue;
             }
-            let staged = mcp_skill_dir(home, bid, leaf);
+            let staged = mcp_skill_staging_dir(home, bid, leaf);
             // #308：代际预检（不持 Registry 锁）——过期结果只**跳过**，绝不删除 `staged`：
             // 当 URI leaf == frontmatter.name 时它就是当前已注册技能的真实安装目录（finalize 不 rename），
             // 删除会让 registry active ref 悬空并破坏「孤儿/断开不删文件」约束。

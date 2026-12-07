@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::time::Duration;
 
@@ -153,6 +154,8 @@ pub(crate) struct McpSkillRefresher {
     debouncer: Weak<SkillEventDebouncer>,
     /// SDK-local 诊断出口（惰性/后台/生命周期路径的失败均在此落诊断）。
     status: Arc<RuntimeStatus>,
+    /// 单轮物化总超时（毫秒；默认 [`MCP_SKILL_STAGING_TIMEOUT`]，测试可注入更短预算）。
+    staging_timeout_ms: AtomicU64,
     /// per-bundle 代际（生命周期变化 bump）/ per-bundle generation.
     generations: StdMutex<HashMap<String, u64>>,
     /// 已**权威枚举成功**（含 no-capability）的活跃 source；断开即移除 / authoritatively enumerated sources.
@@ -168,6 +171,7 @@ impl McpSkillRefresher {
         home: Arc<StdRwLock<Option<PathBuf>>>,
         debouncer: Weak<SkillEventDebouncer>,
         status: Arc<RuntimeStatus>,
+        staging_timeout: Duration,
     ) -> Self {
         Self {
             manager,
@@ -175,10 +179,17 @@ impl McpSkillRefresher {
             home,
             debouncer,
             status,
+            staging_timeout_ms: AtomicU64::new(staging_timeout.as_millis() as u64),
             generations: StdMutex::new(HashMap::new()),
             enumerated: StdMutex::new(HashSet::new()),
             refresh_lock: Mutex::new(()),
         }
+    }
+
+    /// 覆盖单轮物化超时（测试接缝；须在首次刷新前设置）。
+    pub(crate) fn set_staging_timeout(&self, timeout: Duration) {
+        self.staging_timeout_ms
+            .store(timeout.as_millis() as u64, Ordering::Relaxed);
     }
 
     /// bump 该 bundle 的代际（start/stop/restart/remove/unmount/连接确认变化时调用）。
@@ -448,8 +459,10 @@ impl McpSkillRefresher {
             refresher: self,
             snapshot: generation_snapshot.clone(),
         };
+        let staging_timeout =
+            Duration::from_millis(self.staging_timeout_ms.load(Ordering::Relaxed));
         let staging = match tokio::time::timeout(
-            MCP_SKILL_STAGING_TIMEOUT,
+            staging_timeout,
             stage_mcp_skills_from_resources(
                 &manager,
                 &self.registry,
@@ -468,6 +481,38 @@ impl McpSkillRefresher {
                     ?scope,
                     "MCP SKILL materialization timed out; keeping existing refs"
                 );
+                // 超时可能已提交部分技能：以快照差分重建真实结果，并在集合变化时补发通知
+                // （协议 MUST：两路径集合变化均发 server:update_skills）。
+                let after = self.snapshot_mcp_refs(scope).await;
+                let changed = before != after;
+                let mut registered = Vec::new();
+                let mut removed = Vec::new();
+                let mut orphaned = Vec::new();
+                for (name, (skill_ref, is_orphaned)) in &after {
+                    match before.get(name) {
+                        None => {
+                            if !*is_orphaned {
+                                registered.push(name.clone());
+                            }
+                        }
+                        Some((old_ref, old_orphaned)) => {
+                            if skill_ref != old_ref && !*is_orphaned {
+                                registered.push(name.clone());
+                            }
+                            if *is_orphaned && !*old_orphaned {
+                                orphaned.push(name.clone());
+                            }
+                        }
+                    }
+                }
+                for name in before.keys() {
+                    if !after.contains_key(name) {
+                        removed.push(name.clone());
+                    }
+                }
+                if changed {
+                    self.mark_dirty();
+                }
                 let servers: Vec<McpSkillServerRefresh> = servers
                     .into_iter()
                     .map(|mut server| {
@@ -486,16 +531,16 @@ impl McpSkillRefresher {
                     .collect();
                 let report = McpSkillRefreshReport {
                     scope: scope_enum,
-                    status: if authoritative.is_empty() {
-                        McpSkillRefreshStatus::AllServersFailed
-                    } else {
+                    status: if changed {
                         McpSkillRefreshStatus::PartialSuccess
+                    } else {
+                        McpSkillRefreshStatus::AllServersFailed
                     },
                     servers,
-                    skills_registered: Vec::new(),
-                    skills_removed: Vec::new(),
-                    skills_orphaned: Vec::new(),
-                    registry_changed: false,
+                    skills_registered: registered,
+                    skills_removed: removed,
+                    skills_orphaned: orphaned,
+                    registry_changed: changed,
                 };
                 record_refresh_report_diagnostics(&self.status, &report);
                 return report;
@@ -660,26 +705,35 @@ impl McpSkillRefresher {
                 .count()
         };
 
-        let superseded = servers
+        // 状态由**最终 outcome 多重集**推导（不混用枚举前快照）：
+        // 有 Superseded 即不完整；成功 + 任意失败/过期/物化失败 = 部分成功。
+        let success = servers
             .iter()
-            .filter(|server| matches!(server.outcome, McpSkillServerOutcome::Superseded))
+            .filter(|server| {
+                matches!(
+                    server.outcome,
+                    McpSkillServerOutcome::Success { .. }
+                        | McpSkillServerOutcome::NoResourcesCapability
+                )
+            })
             .count();
         let failed = servers
             .iter()
             .filter(|server| matches!(server.outcome, McpSkillServerOutcome::Failed { .. }))
             .count();
-        let authoritative_success = authoritative
+        let superseded = servers
             .iter()
-            .filter(|bundle_id| !staging.skipped_stale_bundles.contains(bundle_id.as_str()))
+            .filter(|server| matches!(server.outcome, McpSkillServerOutcome::Superseded))
             .count();
+        let materialization_failed = !staging.materialization_failures.is_empty();
 
-        let status = if !servers.is_empty() && superseded == servers.len() {
+        let status = if success == 0 && superseded > 0 {
             McpSkillRefreshStatus::Superseded
-        } else if authoritative_success == 0 && failed > 0 {
+        } else if success == 0 && failed > 0 {
             McpSkillRefreshStatus::AllServersFailed
-        } else if authoritative_success > 0
-            && (failed > 0 || !staging.materialization_failures.is_empty())
-        {
+        } else if success == 0 {
+            McpSkillRefreshStatus::SuccessEmpty
+        } else if failed > 0 || superseded > 0 || materialization_failed {
             McpSkillRefreshStatus::PartialSuccess
         } else if active_skill_count == 0 {
             McpSkillRefreshStatus::SuccessEmpty

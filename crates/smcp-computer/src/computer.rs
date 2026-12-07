@@ -68,7 +68,7 @@ use crate::skills::{
     resolve_skill_home, resolve_skill_view, stage_user_skills, user_dropin_root, AsyncCallback,
     CallbackResult, McpSkillRefreshReport, McpSkillRefresher, OnChange, SkillEventDebouncer,
     SkillFileWatcher, SkillRegistry, SkillResourceView, SkillSandboxError, SkillSourceConflict,
-    MCP_SKILL_DISCOVERY_TIMEOUT, SOURCE_USER,
+    MCP_SKILL_DISCOVERY_TIMEOUT, MCP_SKILL_STAGING_TIMEOUT, SOURCE_USER,
 };
 use smcp::utils::env_truthy;
 use smcp::A2CSkillRef;
@@ -628,6 +628,8 @@ pub struct Computer<S: Session> {
     skill_debouncer: Arc<SkillEventDebouncer>,
     /// MCP 源 SKILL 刷新引擎（#308：生命周期收敛 + per-source 惰性首装 + 结构化结果）。
     skill_refresher: Arc<McpSkillRefresher>,
+    /// MCP SKILL 单轮物化超时（默认 [`MCP_SKILL_STAGING_TIMEOUT`]；测试可注入更短预算）。
+    mcp_skill_staging_timeout: std::time::Duration,
     /// user 源 DropIn 文件 watcher（boot 启、shutdown 停）/ file watcher。
     skill_watcher: Arc<Mutex<Option<SkillFileWatcher>>>,
     /// 原生 Observer 不支持的 FS 切 polling 兜底 / polling fallback flag。
@@ -1036,12 +1038,14 @@ impl<S: Session> Computer<S> {
         // 并直接向 RuntimeStatus 落 SDK-local 刷新诊断。
         let mcp_manager: Arc<RwLock<Option<MCPServerManager>>> = Arc::new(RwLock::new(None));
         let status = Arc::new(RuntimeStatus::new());
+        let mcp_skill_staging_timeout = MCP_SKILL_STAGING_TIMEOUT;
         let skill_refresher = Arc::new(McpSkillRefresher::new(
             Arc::downgrade(&mcp_manager),
             Arc::clone(&skill_registry),
             Arc::clone(&skill_home),
             Arc::downgrade(&skill_debouncer),
             Arc::clone(&status),
+            mcp_skill_staging_timeout,
         ));
 
         Self {
@@ -1078,6 +1082,7 @@ impl<S: Session> Computer<S> {
             skill_home_override: None,
             skill_debouncer,
             skill_refresher,
+            mcp_skill_staging_timeout,
             skill_watcher: Arc::new(Mutex::new(None)),
             skill_watch_polling: env_truthy("A2C_SKILL_WATCH_POLLING"),
             blob_cache_root_override: None,
@@ -1104,6 +1109,17 @@ impl<S: Session> Computer<S> {
     #[must_use]
     pub fn with_skill_home(mut self, home: impl Into<PathBuf>) -> Self {
         self.skill_home_override = Some(home.into());
+        self
+    }
+
+    /// #308（测试接缝）：覆盖单轮 MCP SKILL 物化总超时。
+    ///
+    /// 生产默认 [`MCP_SKILL_STAGING_TIMEOUT`]（15s）；集成测试用更短预算确定性触发「部分注册后超时」。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_mcp_skill_staging_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.mcp_skill_staging_timeout = timeout;
+        self.skill_refresher.set_staging_timeout(timeout);
         self
     }
 
@@ -2734,6 +2750,14 @@ impl<S: Session> Computer<S> {
         self.mcp_change_reactor().handle(notif).await;
     }
 
+    /// #308：处理一条 Computer↔MCP 传输层连接状态确认变化（内部消费者与测试共用）。
+    #[doc(hidden)]
+    pub async fn handle_connection_state_change(&self, bundle_id: &str, connected: bool) {
+        self.mcp_change_reactor()
+            .on_connection_state_changed(bundle_id, connected)
+            .await;
+    }
+
     /// 从 `self` 的共享状态构建一个 [`McpChangeReactor`]（manager 取 `Weak` 以断开 sender 自持环）。
     fn mcp_change_reactor(&self) -> McpChangeReactor {
         McpChangeReactor {
@@ -2948,6 +2972,9 @@ impl<S: Session> Computer<S> {
         // 为每个新客户端携带 ClientNotifyCtx）。stdio/sse/http 三传输的服务器主动通知经此 channel 汇聚。
         let (change_tx, change_rx) = mpsc::unbounded_channel::<McpServerNotification>();
         manager.set_change_sender(change_tx).await;
+        // #308：连接状态确认变化走独立内部通道（不扩展公共 McpChangeKind）。
+        let (connection_tx, connection_rx) = mpsc::unbounded_channel::<(BundleId, bool)>();
+        manager.set_connection_sender(connection_tx).await;
 
         // Raw configs remain Computer-owned. Manager receives only declaration metadata until an
         // actual start/restart supplies a freshly rendered process config.
@@ -3015,9 +3042,25 @@ impl<S: Session> Computer<S> {
         {
             let reactor = self.mcp_change_reactor();
             let mut change_rx = change_rx;
+            let mut connection_rx = connection_rx;
             let handle = tokio::spawn(async move {
-                while let Some(notif) = change_rx.recv().await {
-                    reactor.handle(notif).await;
+                let mut change_open = true;
+                let mut connection_open = true;
+                while change_open || connection_open {
+                    tokio::select! {
+                        maybe = change_rx.recv(), if change_open => match maybe {
+                            Some(notif) => reactor.handle(notif).await,
+                            None => change_open = false,
+                        },
+                        maybe = connection_rx.recv(), if connection_open => match maybe {
+                            Some((bundle_id, connected)) => {
+                                reactor
+                                    .on_connection_state_changed(bundle_id.as_str(), connected)
+                                    .await;
+                            }
+                            None => connection_open = false,
+                        },
+                    }
                 }
                 debug!("MCP change-notification consumer exited");
             });
@@ -5346,6 +5389,7 @@ impl<S: Session> Computer<S> {
                 &detached_socketio,
             )),
             skill_refresher: Arc::clone(&self.skill_refresher),
+            mcp_skill_staging_timeout: self.mcp_skill_staging_timeout,
             skill_watcher: Arc::new(Mutex::new(None)),
             skill_watch_polling: self.skill_watch_polling,
             blob_cache_root_override: self.blob_cache_root_override.clone(),
@@ -5700,6 +5744,7 @@ impl<S: Session + Clone> Clone for Computer<S> {
             skill_home_override: self.skill_home_override.clone(),
             skill_debouncer: Arc::clone(&self.skill_debouncer),
             skill_refresher: Arc::clone(&self.skill_refresher),
+            mcp_skill_staging_timeout: self.mcp_skill_staging_timeout,
             skill_watcher: Arc::clone(&self.skill_watcher),
             skill_watch_polling: self.skill_watch_polling,
             blob_cache_root_override: self.blob_cache_root_override.clone(),
@@ -6123,10 +6168,6 @@ impl McpChangeReactor {
             }
             McpChangeKind::ResourceUpdated { uri } => {
                 self.on_resource_updated(notif.server.as_str(), &uri).await
-            }
-            McpChangeKind::ConnectionStateChanged { connected } => {
-                self.on_connection_state_changed(notif.server.as_str(), connected)
-                    .await
             }
         }
     }

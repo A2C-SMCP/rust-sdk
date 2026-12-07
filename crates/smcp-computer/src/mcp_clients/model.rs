@@ -50,7 +50,6 @@ pub use smcp::utils::bundle_id::BundleId;
 /// 经 [`ClientNotifyCtx`] 的 channel 上报给 Computer 的单消费者任务，触发对应的 emit / 回拉链。
 /// 生产端**只发 channel、不做任何 peer 请求**（避免在通知回调上下文里重入；见 stdio handler 注释）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum McpChangeKind {
     /// `notifications/tools/list_changed` —— 工具集变化 / tool set changed。
     ToolListChanged,
@@ -58,10 +57,6 @@ pub enum McpChangeKind {
     ResourceListChanged,
     /// `notifications/resources/updated` —— 指定 URI 内容更新 / a specific resource's content updated。
     ResourceUpdated { uri: String },
-    /// Computer↔MCP 传输层连接状态确认变化（#308）：`true` = 重连成功，`false` = 确认断开
-    /// （含 `Error` / `AuthorizationRequired` / OAuth retire）。**非** Socket.IO 重连。
-    /// Confirmed Computer↔MCP transport state change (`true` = reconnected, `false` = confirmed down).
-    ConnectionStateChanged { connected: bool },
 }
 
 /// SKILL 枚举失败分类（#308）。仅 SDK-local 部分失败诊断，**不**进 wire / 协议错误码。

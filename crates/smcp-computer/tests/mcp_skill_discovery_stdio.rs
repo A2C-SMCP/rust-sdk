@@ -18,7 +18,22 @@ use smcp_computer::computer::{Computer, SilentSession};
 use smcp_computer::mcp_clients::model::{
     BundleId, MCPServerConfig, StdioServerConfig, StdioServerParameters,
 };
-use smcp_computer::skills::MCP_SKILL_ORPHAN_DEBOUNCE;
+async fn wait_until<F, Fut>(mut cond: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if cond().await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
 
 fn static_server_path() -> String {
     format!(
@@ -68,9 +83,8 @@ async fn static_stdio_skill_discovered_orphaned_and_restored() {
 
     // 确认断开 → 文档化窗口后不可见（文件保留）。
     computer.stop_mcp_client(&bundle_id).await.unwrap();
-    tokio::time::sleep(MCP_SKILL_ORPHAN_DEBOUNCE + Duration::from_millis(100)).await;
     assert!(
-        !has_skill(&computer.get_skills().await, skill_name),
+        wait_until(|| async { !has_skill(&computer.get_skills().await, skill_name) }).await,
         "stop 后技能必须从 get_skills 消失（孤儿）"
     );
     assert!(

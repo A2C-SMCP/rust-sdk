@@ -24,10 +24,10 @@ use tempfile::TempDir;
 use smcp_computer::computer::{Computer, SilentSession};
 use smcp_computer::mcp_clients::model::{
     make_resource, BundleId, CallToolResult, ClientState, MCPClientError, MCPClientProtocol,
-    MCPServerConfig, McpChangeKind, McpServerNotification, ReadResourceResult, Resource,
-    ResourceContents, StdioServerConfig, StdioServerParameters, Tool,
+    MCPServerConfig, ReadResourceResult, Resource, ResourceContents, StdioServerConfig,
+    StdioServerParameters, Tool,
 };
-use smcp_computer::skills::{McpSkillRefreshStatus, MCP_SKILL_ORPHAN_DEBOUNCE};
+use smcp_computer::skills::McpSkillRefreshStatus;
 
 // ---------------------------------------------------------------------------
 // 假 MCP client：静态 resources/list（根 + 子资源），不发任何 list_changed
@@ -40,6 +40,8 @@ struct FakeSkillClient {
     cap_fail: AtomicBool,
     delay_ms: AtomicU64,
     list_calls: AtomicUsize,
+    /// 单资源读取延迟（uri → ms；用于「部分注册后物化超时」场景）。
+    read_delays: Mutex<HashMap<String, u64>>,
 }
 
 impl FakeSkillClient {
@@ -51,7 +53,15 @@ impl FakeSkillClient {
             cap_fail: AtomicBool::new(false),
             delay_ms: AtomicU64::new(0),
             list_calls: AtomicUsize::new(0),
+            read_delays: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn set_read_delay(&self, uri: &str, delay_ms: u64) {
+        self.read_delays
+            .lock()
+            .unwrap()
+            .insert(uri.to_string(), delay_ms);
     }
 
     fn with_skill(bundle_id: &str, skill: &str) -> Self {
@@ -181,6 +191,11 @@ impl MCPClientProtocol for FakeSkillClient {
         resource: Resource,
     ) -> Result<ReadResourceResult, MCPClientError> {
         let uri = resource.uri.clone();
+        // 先取值再 await（不持 std MutexGuard 跨 await，保持 future: Send）。
+        let read_delay = self.read_delays.lock().unwrap().get(&uri).copied();
+        if let Some(delay_ms) = read_delay {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
         let body = self
             .files
             .lock()
@@ -266,6 +281,18 @@ where
 
 fn has_skill(skills: &[smcp::A2CSkillRef], name: &str) -> bool {
     skills.iter().any(|s| s.name == name)
+}
+
+async fn wait_hidden(computer: &Computer<SilentSession>, name: &str) -> bool {
+    wait_until(|| async { !has_skill(&computer.get_skills().await, name) }).await
+}
+
+async fn wait_visible(computer: &Computer<SilentSession>, name: &str) -> bool {
+    wait_until(|| async { has_skill(&computer.get_skills().await, name) }).await
+}
+
+async fn wait_settled(computer: &Computer<SilentSession>) -> bool {
+    wait_until(|| async { !computer.skill_settlement_pending() }).await
 }
 
 const SKILL_NAME: &str = "mcp:eshop:greeter";
@@ -395,7 +422,10 @@ async fn successful_full_list_omission_removes_not_orphans() {
 
     // 被移除者重连不恢复（必须重新出现在成功列表）。
     computer.stop_mcp_client(&bundle_id).await.unwrap();
-    tokio::time::sleep(MCP_SKILL_ORPHAN_DEBOUNCE + Duration::from_millis(100)).await;
+    assert!(
+        wait_hidden(&computer, SKILL_NAME).await,
+        "stop 后应进入孤儿窗口"
+    );
     computer.start_mcp_client(&bundle_id).await.unwrap();
     let skills = computer.get_skills().await;
     assert!(
@@ -420,9 +450,8 @@ async fn stop_marks_skill_orphan_and_restart_restores_it() {
     assert!(has_skill(&computer.get_skills().await, SKILL_NAME));
 
     computer.stop_mcp_client(&bundle_id).await.unwrap();
-    tokio::time::sleep(MCP_SKILL_ORPHAN_DEBOUNCE + Duration::from_millis(100)).await;
     assert!(
-        !has_skill(&computer.get_skills().await, SKILL_NAME),
+        wait_hidden(&computer, SKILL_NAME).await,
         "确认断开后技能必须不可见（孤儿）"
     );
     let staged = td.path().join("skills/mcp/eshop/greeter/SKILL.md");
@@ -433,6 +462,81 @@ async fn stop_marks_skill_orphan_and_restart_restores_it() {
         has_skill(&computer.get_skills().await, SKILL_NAME),
         "重连并仍声明 → 恢复孤儿"
     );
+    computer.shutdown().await.unwrap();
+}
+
+/// restart 也走 eager 首装，并按成功全量列表执行移除权威。
+#[tokio::test]
+async fn restart_eagerly_rediscovers_and_applies_removal() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    let (computer, bundle_id) = boot_single(&td, client.clone()).await;
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    assert!(has_skill(&computer.get_skills().await, SKILL_NAME));
+
+    client.clear_skills();
+    client.add_skill("eshop", "next");
+    computer.restart_mcp_client(&bundle_id).await.unwrap();
+    assert!(wait_visible(&computer, "mcp:eshop:next").await);
+    assert!(
+        !has_skill(&computer.get_skills().await, SKILL_NAME),
+        "restart 的成功全量列表不得保留缺席技能"
+    );
+    computer.shutdown().await.unwrap();
+}
+
+/// remove_server（持久删除 + 停摘）→ 孤儿、文件保留。
+#[tokio::test]
+async fn remove_server_marks_orphan_and_keeps_files() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    let (computer, bundle_id) = boot_single(&td, client).await;
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    assert!(has_skill(&computer.get_skills().await, SKILL_NAME));
+
+    assert!(computer.remove_server(&bundle_id).await.unwrap());
+    assert!(wait_hidden(&computer, SKILL_NAME).await);
+    assert!(
+        td.path()
+            .join("skills/mcp/eshop/greeter/SKILL.md")
+            .is_file(),
+        "remove 只标孤儿、不删文件"
+    );
+    computer.shutdown().await.unwrap();
+}
+
+/// stop_all：全部确认断开 → 各自孤儿可见性收敛。
+#[tokio::test]
+async fn stop_all_marks_all_skills_orphan() {
+    let td = TempDir::new().unwrap();
+    let alpha = Arc::new(FakeSkillClient::with_skill("alpha", "one"));
+    let beta = Arc::new(FakeSkillClient::with_skill("beta", "two"));
+    let beta_for_factory = beta.clone();
+    let computer = computer_with(
+        &td,
+        Arc::new(move |name: String| {
+            if name == "alpha" {
+                alpha.clone()
+            } else {
+                beta_for_factory.clone()
+            }
+        }),
+    );
+    computer.boot_up().await.unwrap();
+    computer.add_or_update_server(stdio("alpha")).await.unwrap();
+    computer.add_or_update_server(stdio("beta")).await.unwrap();
+    for id in ["alpha", "beta"] {
+        computer
+            .start_mcp_client(&BundleId::try_from(id).unwrap())
+            .await
+            .unwrap();
+    }
+    assert!(wait_visible(&computer, "mcp:alpha:one").await);
+    assert!(wait_visible(&computer, "mcp:beta:two").await);
+
+    computer.stop_all_mcp_clients().await.unwrap();
+    assert!(wait_hidden(&computer, "mcp:alpha:one").await);
+    assert!(wait_hidden(&computer, "mcp:beta:two").await);
     computer.shutdown().await.unwrap();
 }
 
@@ -534,6 +638,44 @@ async fn materialization_failure_is_isolated_and_reported() {
     computer.shutdown().await.unwrap();
 }
 
+/// 🔴 审查：物化超时可能已注册部分技能——必须以快照差分报告并补发通知。
+#[tokio::test]
+async fn partial_registration_then_staging_timeout_notifies() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    client.add_skill("eshop", "slowpoke");
+    client.set_read_delay("skill://eshop/slowpoke/SKILL.md", 2000);
+    let client_for_factory = client.clone();
+    let computer = isolate(
+        Computer::new("c", SilentSession::new("s"), None, None, false, false)
+            .with_client_factory(Arc::new(move |_: MCPServerConfig, _: Option<_>| {
+                client_for_factory.clone() as Arc<dyn MCPClientProtocol>
+            }))
+            .with_mcp_skill_staging_timeout(Duration::from_millis(300)),
+        &td,
+    );
+    computer.boot_up().await.unwrap();
+    computer.add_or_update_server(stdio("eshop")).await.unwrap();
+    let bundle_id = BundleId::try_from("eshop").unwrap();
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+
+    // 第一个技能在超时前完成注册；第二个仍卡在 read（超时后被取消）。
+    assert!(
+        has_skill(&computer.get_skills().await, SKILL_NAME),
+        "超时前的已注册技能必须保留"
+    );
+    assert!(!has_skill(
+        &computer.get_skills().await,
+        "mcp:eshop:slowpoke"
+    ));
+    // 部分注册后超时 = 集合已变化 → 必须标脏（MUST server:update_skills）。
+    assert!(
+        computer.skill_settlement_pending(),
+        "部分注册超时后必须补发 SKILL 变化通知"
+    );
+    computer.shutdown().await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // 并发：刷新在途时 stop → 无旧代回写/复活，且有界完成
 // ---------------------------------------------------------------------------
@@ -561,9 +703,8 @@ async fn stop_during_refresh_discards_stale_generation() {
         .expect("refresh task 不应 panic");
     assert_eq!(report.status, McpSkillRefreshStatus::Superseded);
 
-    tokio::time::sleep(MCP_SKILL_ORPHAN_DEBOUNCE + Duration::from_millis(100)).await;
     assert!(
-        !has_skill(&computer.get_skills().await, SKILL_NAME),
+        wait_hidden(&computer, SKILL_NAME).await,
         "stop 后旧刷新不得回写/复活技能"
     );
     // 旧代刷新被丢弃时不得删除已安装技能文件（🔴 审查发现：staged 与安装目录可能同一路径）。
@@ -586,22 +727,15 @@ async fn connection_state_event_orphans_and_reconnects() {
     assert!(has_skill(&computer.get_skills().await, SKILL_NAME));
 
     computer
-        .handle_mcp_notification(McpServerNotification {
-            server: bundle_id.clone(),
-            kind: McpChangeKind::ConnectionStateChanged { connected: false },
-        })
+        .handle_connection_state_change(bundle_id.as_str(), false)
         .await;
-    tokio::time::sleep(MCP_SKILL_ORPHAN_DEBOUNCE + Duration::from_millis(100)).await;
     assert!(
-        !has_skill(&computer.get_skills().await, SKILL_NAME),
+        wait_hidden(&computer, SKILL_NAME).await,
         "确认断开事件后技能必须不可见"
     );
 
     computer
-        .handle_mcp_notification(McpServerNotification {
-            server: bundle_id.clone(),
-            kind: McpChangeKind::ConnectionStateChanged { connected: true },
-        })
+        .handle_connection_state_change(bundle_id.as_str(), true)
         .await;
     assert!(
         wait_until(|| async { has_skill(&computer.get_skills().await, SKILL_NAME) }).await,
@@ -620,9 +754,8 @@ async fn unmount_marks_skill_orphan_and_keeps_files() {
     assert!(has_skill(&computer.get_skills().await, SKILL_NAME));
 
     assert!(computer.unmount_server(&bundle_id).await.unwrap());
-    tokio::time::sleep(MCP_SKILL_ORPHAN_DEBOUNCE + Duration::from_millis(100)).await;
     assert!(
-        !has_skill(&computer.get_skills().await, SKILL_NAME),
+        wait_hidden(&computer, SKILL_NAME).await,
         "unmount 后技能必须不可见（孤儿）"
     );
     assert!(td
@@ -642,9 +775,8 @@ async fn notification_only_on_actual_change() {
     let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
     let (computer, bundle_id) = boot_single(&td, client.clone()).await;
     computer.start_mcp_client(&bundle_id).await.unwrap();
-    // 等首轮 300ms 去抖结算。
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(!computer.skill_settlement_pending());
+    // 等首轮 300ms 去抖结算（轮询而非定长 sleep，避免并行 CI 抖动）。
+    assert!(wait_settled(&computer).await);
 
     // 内容不变 → 不标脏。
     let report = computer.refresh_mcp_skills_for("eshop").await;
