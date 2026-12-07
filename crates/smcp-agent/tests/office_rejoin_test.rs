@@ -148,6 +148,15 @@ impl RejoinCaptureServer {
         );
     }
 
+    /// 反证：在给定时窗内**不得**再收到任何 namespace CONNECT（#309 N2：tf 对 namespace
+    /// 鉴权拒绝不会自动重试）。
+    async fn assert_no_connect_for(&mut self, window: Duration) {
+        assert!(
+            timeout(window, self.auth_rx.recv()).await.is_err(),
+            "expected no further Socket.IO CONNECT"
+        );
+    }
+
     /// 中止当前所有客户端 TCP 连接（同时关掉 client / backend 两侧 socket）——制造**真实**网络断开，
     /// 同时让 Socket.IO 服务端可立即接受自动重连。（tf-rust-socketio 不为此提供测试接口，故走 proxy。）
     fn force_network_disconnect(&self) {
@@ -197,7 +206,7 @@ async fn start_capture_server(
     let (layer, io) = SocketIo::new_layer();
     io.ns(
         "/smcp",
-        move |_socket: SocketRef, TryData(auth): TryData<Value>| {
+        move |_socket: SocketRef, TryData(auth): TryData<Option<Value>>| {
             let auth_tx = auth_tx.clone();
             let calls_tx = calls_tx.clone();
             let sockets_tx = sockets_tx.clone();
@@ -217,14 +226,14 @@ async fn start_capture_server(
                     .get("x-route")
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_string);
-                let auth_value = auth.ok();
-                if let Some(value) = auth_value.as_ref() {
-                    let _ = auth_tx.send(CapturedConnect {
-                        auth: value.clone(),
-                        route,
-                        sid: _socket.id.to_string(),
-                    });
-                }
+                // `Option<Value>` 区分「未发送 auth」与「发送了空 auth dict」：
+                // 前者 capture 为 Null，后者为 `{}`（#309 N1）。
+                let auth_value = auth.ok().flatten();
+                let _ = auth_tx.send(CapturedConnect {
+                    auth: auth_value.clone().unwrap_or(Value::Null),
+                    route,
+                    sid: _socket.id.to_string(),
+                });
                 if disconnect_on_reconnect && connections.fetch_add(1, Ordering::SeqCst) > 0 {
                     _socket.disconnect().unwrap();
                     return;
@@ -475,16 +484,29 @@ async fn cancel_stalled_connect(agent: &mut AsyncSmcpAgent) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_replacement_keeps_the_committed_connection_and_membership() {
     let server = start_rejoin_capture_server(policy(|_| JoinOutcome::Accept), None).await;
-    let mut agent = agent_for("agent-keep-cancel", "office-keep-cancel", default_config());
+    // CI 上同一测试二进制会并行启动多台 capture server，默认 5s ack 预算偶发被调度挤占
+    // （run 47825598420，Test Individual Crates）。本用例只验证 replace-cancel 语义，
+    // 不验证 ack 预算，故为它显式给 15s，并在两处 join 失败时给出明确上下文。
+    let mut agent = agent_for(
+        "agent-keep-cancel",
+        "office-keep-cancel",
+        default_config().with_default_timeout(15),
+    );
     agent.connect(&server.url).await.unwrap();
-    agent.join_office("agent-keep-cancel").await.unwrap();
+    agent
+        .join_office("agent-keep-cancel")
+        .await
+        .expect("initial join must be acknowledged within the replace-cancel test budget");
     cancel_stalled_connect(&mut agent).await;
     assert_eq!(
         agent.confirmed_office_id().as_deref(),
         Some("office-keep-cancel")
     );
     agent.leave_office().await.unwrap();
-    agent.join_office("agent-keep-cancel").await.unwrap();
+    agent
+        .join_office("agent-keep-cancel")
+        .await
+        .expect("rejoin after leave must be acknowledged within the replace-cancel test budget");
     assert_eq!(
         agent.confirmed_office_id().as_deref(),
         Some("office-keep-cancel")
@@ -765,6 +787,8 @@ struct RotatingControls {
     panic_next: Arc<AtomicBool>,
     /// false 时 `get_connection_headers` 返回空（验证 headers 清除的上游限制）。
     headers_enabled: Arc<AtomicBool>,
+    /// true 时 `get_connection_headers` 额外返回一个非法 header（验证 N3 预校验）。
+    invalid_header: Arc<AtomicBool>,
     /// true 时 `get_connection_auth` 返回 `None`（模拟登出 / 刷新失败）。
     auth_none: Arc<AtomicBool>,
 }
@@ -777,6 +801,7 @@ struct RotatingAuthProvider {
     last_generation: Arc<AtomicUsize>,
     panic_next: Arc<AtomicBool>,
     headers_enabled: Arc<AtomicBool>,
+    invalid_header: Arc<AtomicBool>,
     auth_none: Arc<AtomicBool>,
 }
 
@@ -787,6 +812,7 @@ impl RotatingAuthProvider {
         let last_generation = Arc::new(AtomicUsize::new(0));
         let panic_next = Arc::new(AtomicBool::new(false));
         let headers_enabled = Arc::new(AtomicBool::new(true));
+        let invalid_header = Arc::new(AtomicBool::new(false));
         let auth_none = Arc::new(AtomicBool::new(false));
         (
             Self {
@@ -799,6 +825,7 @@ impl RotatingAuthProvider {
                 last_generation: Arc::clone(&last_generation),
                 panic_next: Arc::clone(&panic_next),
                 headers_enabled: Arc::clone(&headers_enabled),
+                invalid_header: Arc::clone(&invalid_header),
                 auth_none: Arc::clone(&auth_none),
             },
             RotatingControls {
@@ -807,6 +834,7 @@ impl RotatingAuthProvider {
                 last_generation,
                 panic_next,
                 headers_enabled,
+                invalid_header,
                 auth_none,
             },
         )
@@ -832,10 +860,17 @@ impl AuthProvider for RotatingAuthProvider {
     }
 
     fn get_connection_headers(&self) -> HashMap<String, String> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        if self.invalid_header.load(Ordering::SeqCst) {
+            return HashMap::from([
+                ("x-route".to_string(), format!("route-{generation}")),
+                // 换行符是非法 HeaderValue：预校验必须跳过它而非 panic。
+                ("x-bad".to_string(), "bad\nvalue".to_string()),
+            ]);
+        }
         if !self.headers_enabled.load(Ordering::SeqCst) {
             return HashMap::new();
         }
-        let generation = self.generation.load(Ordering::SeqCst);
         HashMap::from([("x-route".to_string(), format!("route-{generation}"))])
     }
 }
@@ -971,16 +1006,103 @@ async fn reconnect_with_none_auth_fails_closed_without_replaying_stale_token() {
     server.force_network_disconnect();
 
     let reconnect = server.next_connect().await;
-    assert!(
-        reconnect.auth.get("token").is_none(),
-        "provider None MUST fail closed as an empty auth dict, never replay stale token-1; got {:?}",
-        reconnect.auth
+    assert_eq!(
+        reconnect.auth,
+        json!({}),
+        "provider None MUST fail closed as an empty auth dict, never replay stale token-1"
     );
     // 服务端只接受 token-1：空 auth 被拒绝 ⇒ 不得以旧凭据恢复 Office。
+    // #309 N2 已知边界：tf 语义是「CONNECT 发出即成功」；namespace 鉴权拒绝后不会自动重试
+    // （reconnect_on_disconnect=false），因此这里同时断言不再出现 CONNECT / join。
+    // 已列 tf 上游 follow-up（namespace 鉴权拒绝的自动重试语义）。
+    server
+        .assert_no_connect_for(Duration::from_millis(500))
+        .await;
     server.assert_no_join_for(Duration::from_millis(500)).await;
     wait_until(
         || agent.office_membership() != joined("office-auth-none"),
         "stale credentials must not keep the office membership alive",
+    )
+    .await;
+
+    server.shutdown();
+}
+
+/// #309 N1：provider 从未提供 auth 的匿名连接，重连仍保持匿名且可回房。
+///
+/// Socket.IO 服务端把「未发送 auth」与 `{}` 都解析为空对象，因此 wire 级「不发送」由
+/// transport 单测 `never_authenticated_provider_keeps_auth_absent_on_reconnect` 锁定；
+/// 本用例验证匿名重连的功能终态。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_without_prior_auth_stays_anonymous() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let mut server = start_rejoin_capture_server(policy(|_| JoinOutcome::Accept), None).await;
+    let (provider, controls) = RotatingAuthProvider::new("agent-anon", "office-anon");
+    controls.auth_none.store(true, Ordering::SeqCst);
+    let mut agent = AsyncSmcpAgent::new(provider, default_config());
+
+    agent.connect(&server.url).await.expect("connect agent");
+    let initial = server.next_connect().await;
+    assert_eq!(
+        initial.auth,
+        json!({}),
+        "anonymous first connect carries no credentials"
+    );
+    agent.join_office("agent-anon").await.expect("initial join");
+    let _ = server.next_join().await;
+
+    server.force_network_disconnect();
+    let reconnect = server.next_connect().await;
+    assert_eq!(
+        reconnect.auth,
+        json!({}),
+        "anonymous reconnect must not gain credentials"
+    );
+    let _ = server.next_join().await;
+    wait_until(
+        || agent.office_membership() == joined("office-anon"),
+        "anonymous office membership restored",
+    )
+    .await;
+
+    server.shutdown();
+}
+
+/// #309 N3：provider 返回非法 header 值时，预校验应脱敏记录并跳过，重连不被中断；
+/// 合法 header 仍生效。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_opening_header_is_skipped_without_breaking_reconnect() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let mut server = start_rejoin_capture_server(policy(|_| JoinOutcome::Accept), None).await;
+    server.require_token("token-1");
+    let (provider, controls) = RotatingAuthProvider::new("agent-bad-header", "office-bad-header");
+    let mut agent = AsyncSmcpAgent::new(provider, default_config());
+
+    agent.connect(&server.url).await.expect("connect agent");
+    let initial = server.next_connect().await;
+    assert_eq!(initial.route.as_deref(), Some("route-1"));
+    agent
+        .join_office("agent-bad-header")
+        .await
+        .expect("initial join");
+    let _ = server.next_join().await;
+
+    controls.generation.store(2, Ordering::SeqCst);
+    controls.invalid_header.store(true, Ordering::SeqCst);
+    server.require_token("token-2");
+    server.force_network_disconnect();
+
+    let reconnect = server.next_connect().await;
+    assert_eq!(reconnect.auth["token"], "token-2");
+    assert_eq!(
+        reconnect.route.as_deref(),
+        Some("route-2"),
+        "valid headers must still apply; the invalid one must be skipped instead of panicking"
+    );
+    let _ = server.next_join().await;
+    wait_until(
+        || agent.office_membership() == joined("office-bad-header"),
+        "office membership restored despite an invalid header",
     )
     .await;
 
@@ -1050,7 +1172,11 @@ async fn reconnect_resamples_on_each_inner_attempt_and_uses_latest_value() {
     server.shutdown();
 }
 
-/// #309：provider panic 必须被兜底为 fail-closed settings，下一次重连恢复；不得静默终止自动重连。
+/// #309：provider panic 必须被兜底为 fail-closed settings，且不得静默终止重连循环。
+///
+/// 本用例用 TCP proxy 在 **transport 层**拒绝 panic 后的连接，因此重连循环会继续；
+/// namespace 鉴权拒绝受 tf「CONNECT 发出即成功」语义限制不会自动重试——
+/// 该已知边界由 `reconnect_with_none_auth_fails_closed_without_replaying_stale_token` 锁定。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_panic_is_caught_and_next_attempt_recovers() {
     let _ = tracing_subscriber::fmt::try_init();
