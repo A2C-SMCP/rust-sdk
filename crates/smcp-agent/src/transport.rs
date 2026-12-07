@@ -217,9 +217,11 @@ impl SocketIoTransport {
     ///
     /// # 契约
     ///
-    /// - provider 方法在 tf-rust-socketio 的 reader task 上**同步**执行：必须快速、非阻塞、不 panic。
-    /// - tf 的 `ReconnectSettings` 只能设置值、不能清除：provider 返回 `None` auth 或空 headers 时，
-    ///   上一次的值会被保留（上游 API 限制）。返回非空 headers 会**整体替换**开场 headers。
+    /// - provider 方法在 tf-rust-socketio 的 reader task 上**同步**执行：必须快速、非阻塞、不 panic；
+    ///   panic 会被兜底为 fail-closed settings，但依赖它属于缺陷而非正常路径。
+    /// - provider 返回 `None` auth 时发送空 auth dict（fail-closed，绝不回放旧凭据）。
+    /// - tf 的 `ReconnectSettings` 无法**清除**空 headers：provider 返回空集合时上一次的 headers 会被
+    ///   保留（上游 API 限制，架构裁决 v0.5.2 接受该残余）。返回非空 headers 会**整体替换**开场 headers。
     pub(crate) async fn connect_with_handlers_and_lifecycle_and_auth_provider(
         url: &str,
         namespace: &str,
@@ -433,14 +435,33 @@ impl SocketIoTransport {
             builder = builder.on_reconnect(move || {
                 let provider = Arc::clone(&provider);
                 async move {
-                    let mut settings = ReconnectSettings::new();
-                    if let Some(auth) = provider.get_connection_auth() {
-                        settings.auth(auth);
+                    // provider 异常（panic）不得终止 tf reader task：兜底为 fail-closed settings，
+                    // 下一次重连尝试仍会重新求值。
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut settings = ReconnectSettings::new();
+                        // fail-closed：provider 返回 None（登出 / 刷新失败）时发送空 auth dict，
+                        // 绝不回放上一轮凭据。
+                        settings.auth(
+                            provider
+                                .get_connection_auth()
+                                .unwrap_or_else(|| serde_json::json!({})),
+                        );
+                        for (key, value) in provider.get_connection_headers() {
+                            settings.opening_header(key, value);
+                        }
+                        settings
+                    })) {
+                        Ok(settings) => settings,
+                        Err(_) => {
+                            error!(
+                                "AuthProvider panicked while evaluating reconnect credentials; \
+                                 using fail-closed empty auth (stale credentials are not replayed)"
+                            );
+                            let mut settings = ReconnectSettings::new();
+                            settings.auth(serde_json::json!({}));
+                            settings
+                        }
                     }
-                    for (key, value) in provider.get_connection_headers() {
-                        settings.opening_header(key, value);
-                    }
-                    settings
                 }
                 .boxed()
             });

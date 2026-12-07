@@ -48,16 +48,20 @@ pub trait AuthProvider: Send + Sync {
     /// # 自动重连契约 / Reconnect contract
     ///
     /// 由 `AsyncSmcpAgent` 使用时，本方法在首次连接前调用一次，并在**每次自动重连尝试前**由
-    /// transport reader task **同步**重新调用：必须快速、非阻塞、不 panic（阻塞会拖住重连驱动；
-    /// panic 会终止 reader task 并永久停止自动重连）。
+    /// transport reader task **同步**重新调用：实现必须线程安全，且快速、非阻塞、不 panic（阻塞会
+    /// 拖住重连驱动；panic 虽被兜底为 fail-closed，但属于缺陷）。**禁止**在回调内调用同一
+    /// Agent/Client 的连接或事件方法，**禁止**无界阻塞等待本连接的响应——reader task 会自死锁。
     ///
-    /// 返回 `None` 表示当前无认证：首次连接不发送 auth；自动重连时底层 `ReconnectSettings` 无法
-    /// 表达「清除」，上一次的值会被保留（上游 API 限制）。
+    /// 返回 `None` 表示当前无认证：首次连接不发送 auth；自动重连时以空 auth dict (`{}`) 发送，
+    /// fail-closed 地清除旧凭据（底层 `ReconnectSettings` 无法表达「无 auth」）。
     ///
     /// When used by `AsyncSmcpAgent`, this is called once before the first connect and then
     /// **synchronously before every automatic reconnect attempt** from the transport reader
-    /// task: it must be fast, non-blocking and non-panicking. `None` means no auth; on reconnect
-    /// the upstream `ReconnectSettings` cannot clear a previous value, so the last value is kept.
+    /// task. Implementations must be thread-safe, fast, non-blocking and non-panicking; do not
+    /// call back into the same Agent/Client or block waiting for a response on this connection
+    /// (the reader task would self-deadlock). `None` means no auth: the first connect sends no
+    /// auth, while reconnects send an empty auth dict (`{}`) to fail closed instead of replaying
+    /// stale credentials.
     fn get_connection_auth(&self) -> Option<serde_json::Value> {
         self.get_api_key().map(|key| {
             let mut map = serde_json::Map::new();
@@ -75,12 +79,14 @@ pub trait AuthProvider: Send + Sync {
     /// # 自动重连契约 / Reconnect contract
     ///
     /// 与 [`Self::get_connection_auth`] 相同：首次连接前一次、每次自动重连尝试前同步重新求值；
-    /// 必须快速、非阻塞、不 panic。返回非空集合会**整体替换**首次连接的开场 headers；返回空集合时
-    /// 底层无法表达「清除」，上一次的值会被保留（上游 API 限制）。
+    /// 必须线程安全、快速、非阻塞、不 panic，禁止回调同一 Agent/Client 或等待本连接响应。
+    /// 返回非空集合会**整体替换**开场 headers；返回空集合时底层无法表达「清除」，上一次的值会被
+    /// 保留（上游 API 限制；v0.5.2 架构裁决接受该残余）。
     ///
-    /// Same invocation contract as [`Self::get_connection_auth`]. A non-empty result fully
-    /// replaces the opening headers on reconnect; an empty result cannot clear the previous set
-    /// (upstream limitation).
+    /// Same invocation contract as [`Self::get_connection_auth`] (thread-safe, fast,
+    /// non-blocking, non-panicking, no re-entrant calls). A non-empty result fully replaces the
+    /// opening headers on reconnect; an empty result cannot clear the previous set (upstream
+    /// limitation accepted for v0.5.2).
     fn get_connection_headers(&self) -> HashMap<String, String> {
         HashMap::new()
     }

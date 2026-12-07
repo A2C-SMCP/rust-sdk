@@ -82,6 +82,8 @@ struct CapturedConnect {
     auth: Value,
     /// `x-route` 开场 header——验证重连时 `ReconnectSettings::opening_header` 被重新求值。
     route: Option<String>,
+    /// 本次 namespace 会话的 sid——自动重连必须产生新会话。
+    sid: String,
 }
 
 /// 可事件驱动观测 CONNECT auth 与 `server:join_office`、并能用**真实 TCP 中断**触发自动重连的服务端。
@@ -220,6 +222,7 @@ async fn start_capture_server(
                     let _ = auth_tx.send(CapturedConnect {
                         auth: value.clone(),
                         route,
+                        sid: _socket.id.to_string(),
                     });
                 }
                 if disconnect_on_reconnect && connections.fetch_add(1, Ordering::SeqCst) > 0 {
@@ -752,17 +755,39 @@ async fn transport_reconnect_replays_join_and_restores_membership() {
     server.shutdown();
 }
 
-/// #309：token / 开场 header 随「代次」切换的 provider。
+/// `RotatingAuthProvider` 的测试控制柄。
+struct RotatingControls {
+    generation: Arc<AtomicUsize>,
+    auth_samples: Arc<AtomicUsize>,
+    /// 最近一次 auth 采样读取到的代次——用于确定某次尝试实际带的是哪一代 token。
+    last_generation: Arc<AtomicUsize>,
+    /// 下一次 `get_connection_auth` 注入 panic（模拟 provider 内部异常）。
+    panic_next: Arc<AtomicBool>,
+    /// false 时 `get_connection_headers` 返回空（验证 headers 清除的上游限制）。
+    headers_enabled: Arc<AtomicBool>,
+    /// true 时 `get_connection_auth` 返回 `None`（模拟登出 / 刷新失败）。
+    auth_none: Arc<AtomicBool>,
+}
+
+/// #309：token / 开场 header 随「代次」切换、可注入 None / panic / 空 headers 的 provider。
 struct RotatingAuthProvider {
     config: AgentConfig,
     generation: Arc<AtomicUsize>,
     auth_samples: Arc<AtomicUsize>,
+    last_generation: Arc<AtomicUsize>,
+    panic_next: Arc<AtomicBool>,
+    headers_enabled: Arc<AtomicBool>,
+    auth_none: Arc<AtomicBool>,
 }
 
 impl RotatingAuthProvider {
-    fn new(agent: &str, office: &str) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    fn new(agent: &str, office: &str) -> (Self, RotatingControls) {
         let generation = Arc::new(AtomicUsize::new(1));
         let auth_samples = Arc::new(AtomicUsize::new(0));
+        let last_generation = Arc::new(AtomicUsize::new(0));
+        let panic_next = Arc::new(AtomicBool::new(false));
+        let headers_enabled = Arc::new(AtomicBool::new(true));
+        let auth_none = Arc::new(AtomicBool::new(false));
         (
             Self {
                 config: AgentConfig {
@@ -771,9 +796,19 @@ impl RotatingAuthProvider {
                 },
                 generation: Arc::clone(&generation),
                 auth_samples: Arc::clone(&auth_samples),
+                last_generation: Arc::clone(&last_generation),
+                panic_next: Arc::clone(&panic_next),
+                headers_enabled: Arc::clone(&headers_enabled),
+                auth_none: Arc::clone(&auth_none),
             },
-            generation,
-            auth_samples,
+            RotatingControls {
+                generation,
+                auth_samples,
+                last_generation,
+                panic_next,
+                headers_enabled,
+                auth_none,
+            },
         )
     }
 }
@@ -784,12 +819,22 @@ impl AuthProvider for RotatingAuthProvider {
     }
 
     fn get_connection_auth(&self) -> Option<Value> {
+        if self.panic_next.swap(false, Ordering::SeqCst) {
+            panic!("RotatingAuthProvider: injected panic (test)");
+        }
         let generation = self.generation.load(Ordering::SeqCst);
+        self.last_generation.store(generation, Ordering::SeqCst);
         self.auth_samples.fetch_add(1, Ordering::SeqCst);
+        if self.auth_none.load(Ordering::SeqCst) {
+            return None;
+        }
         Some(json!({ "token": format!("token-{generation}") }))
     }
 
     fn get_connection_headers(&self) -> HashMap<String, String> {
+        if !self.headers_enabled.load(Ordering::SeqCst) {
+            return HashMap::new();
+        }
         let generation = self.generation.load(Ordering::SeqCst);
         HashMap::from([("x-route".to_string(), format!("route-{generation}"))])
     }
@@ -804,7 +849,7 @@ async fn reconnect_refreshes_auth_and_headers_from_auth_provider() {
     let _ = tracing_subscriber::fmt::try_init();
     let mut server = start_rejoin_capture_server(policy(|_| JoinOutcome::Accept), None).await;
     server.require_token("token-1");
-    let (provider, generation, auth_samples) =
+    let (provider, controls) =
         RotatingAuthProvider::new("agent-auth-refresh", "office-auth-refresh");
     let mut agent = AsyncSmcpAgent::new(provider, default_config());
 
@@ -820,7 +865,7 @@ async fn reconnect_refreshes_auth_and_headers_from_auth_provider() {
         "首次连接必须携带 provider 当前开场 header"
     );
     assert_eq!(
-        auth_samples.load(Ordering::SeqCst),
+        controls.auth_samples.load(Ordering::SeqCst),
         1,
         "首次连接只应求值一次 auth"
     );
@@ -831,7 +876,7 @@ async fn reconnect_refreshes_auth_and_headers_from_auth_provider() {
         .expect("initial join");
     let _ = server.next_join().await;
 
-    generation.store(2, Ordering::SeqCst);
+    controls.generation.store(2, Ordering::SeqCst);
     server.require_token("token-2");
     server.force_network_disconnect();
 
@@ -845,9 +890,14 @@ async fn reconnect_refreshes_auth_and_headers_from_auth_provider() {
         Some("route-2"),
         "重连开场 header MUST 重新求值（ReconnectSettings::opening_header）"
     );
-    assert!(
-        auth_samples.load(Ordering::SeqCst) >= 2,
-        "provider 必须在重连时也被求值"
+    assert_ne!(
+        reconnect.sid, initial.sid,
+        "自动重连必须建立新的 namespace 会话"
+    );
+    assert_eq!(
+        controls.auth_samples.load(Ordering::SeqCst),
+        2,
+        "一次成功的重连尝试只能求值一次 auth（exact-once）"
     );
 
     let replay = server.next_join().await;
@@ -865,7 +915,7 @@ async fn reconnect_refreshes_auth_and_headers_from_auth_provider() {
     assert_eq!(result["content"][0]["text"], "ok");
 
     // 第二次自动重连：证明回调在**每次**重连尝试都被重新调用，而非一次性生效。
-    generation.store(3, Ordering::SeqCst);
+    controls.generation.store(3, Ordering::SeqCst);
     server.require_token("token-3");
     server.force_network_disconnect();
     let second = server.next_connect().await;
@@ -878,11 +928,212 @@ async fn reconnect_refreshes_auth_and_headers_from_auth_provider() {
         Some("route-3"),
         "第二次重连的开场 header MUST 同步刷新"
     );
+    assert_ne!(
+        second.sid, reconnect.sid,
+        "第二次自动重连同样必须建立新会话"
+    );
+    assert_eq!(
+        controls.auth_samples.load(Ordering::SeqCst),
+        3,
+        "第二次成功重连同样只应求值一次 auth"
+    );
     let replay_again = server.next_join().await;
     assert_eq!(replay_again["office_id"], "office-auth-refresh");
     wait_until(
         || agent.office_membership() == joined("office-auth-refresh"),
         "office membership restored after second credential refresh",
+    )
+    .await;
+
+    server.shutdown();
+}
+
+/// #309 核心失败语义：provider 返回 `None`（登出 / 刷新失败）时，重连 MUST NOT 回放旧 token；
+/// fail-closed 为空 auth dict，由服务端拒绝，且不得以旧凭据维持 Office 成员关系。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_with_none_auth_fails_closed_without_replaying_stale_token() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let mut server = start_rejoin_capture_server(policy(|_| JoinOutcome::Accept), None).await;
+    server.require_token("token-1");
+    let (provider, controls) = RotatingAuthProvider::new("agent-auth-none", "office-auth-none");
+    let mut agent = AsyncSmcpAgent::new(provider, default_config());
+
+    agent.connect(&server.url).await.expect("connect agent");
+    let initial = server.next_connect().await;
+    assert_eq!(initial.auth["token"], "token-1");
+    agent
+        .join_office("agent-auth-none")
+        .await
+        .expect("initial join");
+    let _ = server.next_join().await;
+
+    controls.auth_none.store(true, Ordering::SeqCst);
+    server.force_network_disconnect();
+
+    let reconnect = server.next_connect().await;
+    assert!(
+        reconnect.auth.get("token").is_none(),
+        "provider None MUST fail closed as an empty auth dict, never replay stale token-1; got {:?}",
+        reconnect.auth
+    );
+    // 服务端只接受 token-1：空 auth 被拒绝 ⇒ 不得以旧凭据恢复 Office。
+    server.assert_no_join_for(Duration::from_millis(500)).await;
+    wait_until(
+        || agent.office_membership() != joined("office-auth-none"),
+        "stale credentials must not keep the office membership alive",
+    )
+    .await;
+
+    server.shutdown();
+}
+
+/// #309：单次重连窗口内先失败一次、再成功——每次内层尝试都必须重新求值，最终携带最新值。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_resamples_on_each_inner_attempt_and_uses_latest_value() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let mut server = start_rejoin_capture_server(policy(|_| JoinOutcome::Accept), None).await;
+    server.require_token("token-1");
+    let (provider, controls) = RotatingAuthProvider::new("agent-auth-retry", "office-auth-retry");
+    let mut agent = AsyncSmcpAgent::new(provider, default_config());
+
+    agent.connect(&server.url).await.expect("connect agent");
+    let _ = server.next_connect().await;
+    agent
+        .join_office("agent-auth-retry")
+        .await
+        .expect("initial join");
+    let _ = server.next_join().await;
+    assert_eq!(controls.auth_samples.load(Ordering::SeqCst), 1);
+
+    controls.generation.store(2, Ordering::SeqCst);
+    server.reject_connections.store(true, Ordering::SeqCst);
+    server.force_network_disconnect();
+    timeout(
+        Duration::from_secs(15),
+        server.rejected_connection.notified(),
+    )
+    .await
+    .expect("the rejected reconnect attempt must reach the proxy");
+    assert!(
+        controls.auth_samples.load(Ordering::SeqCst) >= 2,
+        "a rejected inner attempt must still sample the provider"
+    );
+
+    controls.generation.store(3, Ordering::SeqCst);
+    server.require_token("token-3");
+    // 串行重连下，等下一次采样实际读取到代次 3：这证明上一 token-2 尝试已结束，
+    // 此时仍在拒绝代理连接，随后放行的连接只会携带 token-3。
+    wait_until(
+        || controls.last_generation.load(Ordering::SeqCst) == 3,
+        "provider must be sampled after rotating to the next generation",
+    )
+    .await;
+    server.reject_connections.store(false, Ordering::SeqCst);
+
+    let reconnect = server.next_connect().await;
+    assert_eq!(
+        reconnect.auth["token"], "token-3",
+        "the successful attempt must carry the newest provider value"
+    );
+    assert_eq!(reconnect.route.as_deref(), Some("route-3"));
+    assert!(
+        controls.auth_samples.load(Ordering::SeqCst) >= 3,
+        "every inner attempt (including the rejected one) must be sampled"
+    );
+    let _ = server.next_join().await;
+    wait_until(
+        || agent.office_membership() == joined("office-auth-retry"),
+        "office membership restored after a failed inner attempt",
+    )
+    .await;
+
+    server.shutdown();
+}
+
+/// #309：provider panic 必须被兜底为 fail-closed settings，下一次重连恢复；不得静默终止自动重连。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_panic_is_caught_and_next_attempt_recovers() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let mut server = start_rejoin_capture_server(policy(|_| JoinOutcome::Accept), None).await;
+    server.require_token("token-1");
+    let (provider, controls) = RotatingAuthProvider::new("agent-auth-panic", "office-auth-panic");
+    let mut agent = AsyncSmcpAgent::new(provider, default_config());
+
+    agent.connect(&server.url).await.expect("connect agent");
+    let _ = server.next_connect().await;
+    agent
+        .join_office("agent-auth-panic")
+        .await
+        .expect("initial join");
+    let _ = server.next_join().await;
+
+    controls.generation.store(2, Ordering::SeqCst);
+    controls.panic_next.store(true, Ordering::SeqCst);
+    server.require_token("token-2");
+    // 让 panic 之后的连接在传输层被拒（不触达服务端 namespace），重连循环必须继续；
+    // 若 panic 逃逸杀死了 reader task，就不会再有后续尝试被采样。
+    server.reject_connections.store(true, Ordering::SeqCst);
+    server.force_network_disconnect();
+    wait_until(
+        || controls.last_generation.load(Ordering::SeqCst) == 2,
+        "a later reconnect attempt must be sampled after the provider panic",
+    )
+    .await;
+    server.reject_connections.store(false, Ordering::SeqCst);
+
+    let reconnect = server.next_connect().await;
+    assert_eq!(
+        reconnect.auth["token"], "token-2",
+        "the attempt after the panic must recover with the current provider value"
+    );
+    assert_eq!(reconnect.route.as_deref(), Some("route-2"));
+    let _ = server.next_join().await;
+    wait_until(
+        || agent.office_membership() == joined("office-auth-panic"),
+        "office membership restored after provider panic recovery",
+    )
+    .await;
+
+    server.shutdown();
+}
+
+/// #309 已知限制（架构裁决 v0.5.2）：tf `ReconnectSettings` 无法清空 opening headers；
+/// provider 返回空集合时保留上一次的值。跟踪项由架构师另立 follow-up。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_keeps_previous_opening_headers_when_provider_returns_empty_known_limitation() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let mut server = start_rejoin_capture_server(policy(|_| JoinOutcome::Accept), None).await;
+    server.require_token("token-1");
+    let (provider, controls) =
+        RotatingAuthProvider::new("agent-auth-empty-headers", "office-auth-empty-headers");
+    let mut agent = AsyncSmcpAgent::new(provider, default_config());
+
+    agent.connect(&server.url).await.expect("connect agent");
+    let initial = server.next_connect().await;
+    assert_eq!(initial.route.as_deref(), Some("route-1"));
+    agent
+        .join_office("agent-auth-empty-headers")
+        .await
+        .expect("initial join");
+    let _ = server.next_join().await;
+
+    controls.headers_enabled.store(false, Ordering::SeqCst);
+    server.force_network_disconnect();
+
+    let reconnect = server.next_connect().await;
+    assert_eq!(
+        reconnect.auth["token"], "token-1",
+        "auth stays valid in this scenario"
+    );
+    assert_eq!(
+        reconnect.route.as_deref(),
+        Some("route-1"),
+        "known upstream limitation: ReconnectSettings cannot clear opening headers; tracked as a follow-up"
+    );
+    let _ = server.next_join().await;
+    wait_until(
+        || agent.office_membership() == joined("office-auth-empty-headers"),
+        "office membership restored while headers remain from the previous generation",
     )
     .await;
 
