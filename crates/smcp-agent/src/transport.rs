@@ -8,6 +8,7 @@
 * 描述: SMCP Agent传输层实现 / SMCP Agent transport layer implementation
 */
 
+use crate::auth::AuthProvider;
 use crate::error::{Result, SmcpAgentError};
 use futures_util::FutureExt;
 use serde_json::Value;
@@ -16,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tf_rust_socketio::{
-    asynchronous::{Client, ClientBuilder},
+    asynchronous::{Client, ClientBuilder, ReconnectSettings},
     CloseReason, Event, Payload, TransportType,
 };
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -192,12 +193,59 @@ impl SocketIoTransport {
     ///
     /// Call invalidation is always registered; `lifecycle` optionally also forwards events
     /// to the Agent membership state machine.
+    ///
+    /// 自动重连沿用 `auth` / `headers` 的当次快照。`AsyncSmcpAgent` 内部使用 crate 私有的逐次
+    /// 求值入口；直接调用本方法的低层使用者如需动态凭证，应在每次 `connect()` 重新构建 transport。
     pub async fn connect_with_handlers_and_lifecycle(
         url: &str,
         namespace: &str,
         auth: Option<Value>,
         headers: HashMap<String, String>,
         lifecycle: Option<mpsc::UnboundedSender<TransportLifecycle>>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<NotificationMessage>)> {
+        Self::connect_with_handlers_and_lifecycle_inner(
+            url, namespace, auth, headers, lifecycle, None,
+        )
+        .await
+    }
+
+    /// #309：与 [`connect_with_handlers_and_lifecycle`](Self::connect_with_handlers_and_lifecycle)
+    /// 相同，但注册 `on_reconnect`——每次自动重连尝试都从 `auth_provider` 重新求值 CONNECT auth
+    /// 与 opening headers，token 轮换后重连不再复用过期快照。
+    ///
+    /// 首次连接仍使用调用方传入的 `auth` / `headers` 快照；4900→polling 受控重试也复用该快照。
+    ///
+    /// # 契约
+    ///
+    /// - provider 方法在 tf-rust-socketio 的 reader task 上**同步**执行：必须快速、非阻塞、不 panic。
+    /// - tf 的 `ReconnectSettings` 只能设置值、不能清除：provider 返回 `None` auth 或空 headers 时，
+    ///   上一次的值会被保留（上游 API 限制）。返回非空 headers 会**整体替换**开场 headers。
+    pub(crate) async fn connect_with_handlers_and_lifecycle_and_auth_provider(
+        url: &str,
+        namespace: &str,
+        auth: Option<Value>,
+        headers: HashMap<String, String>,
+        lifecycle: Option<mpsc::UnboundedSender<TransportLifecycle>>,
+        auth_provider: Arc<dyn AuthProvider>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<NotificationMessage>)> {
+        Self::connect_with_handlers_and_lifecycle_inner(
+            url,
+            namespace,
+            auth,
+            headers,
+            lifecycle,
+            Some(auth_provider),
+        )
+        .await
+    }
+
+    async fn connect_with_handlers_and_lifecycle_inner(
+        url: &str,
+        namespace: &str,
+        auth: Option<Value>,
+        headers: HashMap<String, String>,
+        lifecycle: Option<mpsc::UnboundedSender<TransportLifecycle>>,
+        auth_provider: Option<Arc<dyn AuthProvider>>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<NotificationMessage>)> {
         info!(
             "Connecting to SMCP server at {} with namespace {}",
@@ -377,6 +425,25 @@ impl SocketIoTransport {
         // 设置头部
         for (key, value) in &headers {
             builder = builder.opening_header(key.clone(), value.clone());
+        }
+
+        // #309：自动重连逐次求值凭据。tf 在 builder 写锁外串行调用该回调，并在每次重连前用
+        // `ReconnectSettings` 覆盖 CONNECT auth / opening headers；首次连接仍走上方快照。
+        if let Some(provider) = auth_provider {
+            builder = builder.on_reconnect(move || {
+                let provider = Arc::clone(&provider);
+                async move {
+                    let mut settings = ReconnectSettings::new();
+                    if let Some(auth) = provider.get_connection_auth() {
+                        settings.auth(auth);
+                    }
+                    for (key, value) in provider.get_connection_headers() {
+                        settings.opening_header(key, value);
+                    }
+                    settings
+                }
+                .boxed()
+            });
         }
 
         // 连接服务器（polling-first 已设；分类版本握手错误，4900 时改 polling 取 4008）

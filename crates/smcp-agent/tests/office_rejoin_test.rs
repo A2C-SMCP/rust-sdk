@@ -23,6 +23,7 @@
 * 错误码接线，这边钉**恢复路径的状态机**。
 */
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -75,10 +76,20 @@ impl serde::Serialize for ZeroArgAck {
     }
 }
 
+/// 一次 namespace CONNECT 捕获：`auth` dict + 开场 HTTP header（#309）。
+#[derive(Debug, Clone)]
+struct CapturedConnect {
+    auth: Value,
+    /// `x-route` 开场 header——验证重连时 `ReconnectSettings::opening_header` 被重新求值。
+    route: Option<String>,
+}
+
 /// 可事件驱动观测 CONNECT auth 与 `server:join_office`、并能用**真实 TCP 中断**触发自动重连的服务端。
 struct RejoinCaptureServer {
     url: String,
-    auth_rx: mpsc::UnboundedReceiver<Value>,
+    auth_rx: mpsc::UnboundedReceiver<CapturedConnect>,
+    /// #309：非 `None` 时强校验 CONNECT `auth.token`；不匹配立即断开会话（模拟 token 过期拒绝）。
+    required_token: Arc<Mutex<Option<String>>>,
     join_rx: mpsc::UnboundedReceiver<Value>,
     calls_rx: mpsc::UnboundedReceiver<()>,
     sockets_rx: mpsc::UnboundedReceiver<SocketRef>,
@@ -94,11 +105,21 @@ struct RejoinCaptureServer {
 
 impl RejoinCaptureServer {
     /// 等下一次 namespace CONNECT（每次自动重连都会产生一次）。
-    async fn next_auth(&mut self) -> Value {
+    async fn next_connect(&mut self) -> CapturedConnect {
         timeout(Duration::from_secs(15), self.auth_rx.recv())
             .await
             .expect("timed out waiting for Socket.IO CONNECT")
             .expect("capture server stopped before receiving auth")
+    }
+
+    /// 既有用例只关心 auth dict：保留原入口，避免改动全部调用点。
+    async fn next_auth(&mut self) -> Value {
+        self.next_connect().await.auth
+    }
+
+    /// #309：设置服务端当前有效 token；之后不匹配的 CONNECT 会被断开。
+    fn require_token(&self, token: impl Into<String>) {
+        *self.required_token.lock().unwrap() = Some(token.into());
     }
 
     /// 等下一次 `server:join_office` 载荷。
@@ -165,6 +186,8 @@ async fn start_capture_server(
     let (sockets_tx, sockets_rx) = mpsc::unbounded_channel();
     let ack_tools = Arc::new(AtomicBool::new(false));
     let handler_ack_tools = ack_tools.clone();
+    let required_token = Arc::new(Mutex::new(None::<String>));
+    let handler_required_token = Arc::clone(&required_token);
     let connections = Arc::new(AtomicUsize::new(0));
     let (room_events_tx, room_events_rx) = mpsc::unbounded_channel();
     let join_attempts = Arc::new(AtomicUsize::new(0));
@@ -177,18 +200,41 @@ async fn start_capture_server(
             let calls_tx = calls_tx.clone();
             let sockets_tx = sockets_tx.clone();
             let ack_tools = handler_ack_tools.clone();
+            let required_token = Arc::clone(&handler_required_token);
             let connections = connections.clone();
             let join_tx = join_tx.clone();
             let room_events_tx = room_events_tx.clone();
             let join_attempts = Arc::clone(&join_attempts);
             let policy = Arc::clone(&policy);
             async move {
-                if let Ok(value) = auth {
-                    let _ = auth_tx.send(value);
+                // #309：先捕获（auth + 开场 header）再校验 token——即使随后拒绝，测试也能断言
+                // 本次 CONNECT 实际携带了什么，红态是断言失败而非超时。
+                let route = _socket
+                    .req_parts()
+                    .headers
+                    .get("x-route")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                let auth_value = auth.ok();
+                if let Some(value) = auth_value.as_ref() {
+                    let _ = auth_tx.send(CapturedConnect {
+                        auth: value.clone(),
+                        route,
+                    });
                 }
                 if disconnect_on_reconnect && connections.fetch_add(1, Ordering::SeqCst) > 0 {
                     _socket.disconnect().unwrap();
                     return;
+                }
+                if let Some(expected) = required_token.lock().unwrap().clone() {
+                    let actual = auth_value
+                        .as_ref()
+                        .and_then(|value| value.get("token"))
+                        .and_then(Value::as_str);
+                    if actual != Some(expected.as_str()) {
+                        let _ = _socket.disconnect();
+                        return;
+                    }
                 }
                 // 故意不返回 ACK：用于验证旧连接关闭时在途调用被唤醒。
                 _socket.on(
@@ -203,6 +249,17 @@ async fn start_capture_server(
                                     .unwrap();
                             }
                         }
+                    },
+                );
+                // #309：重连后的工具调用往返——证明 namespace 恢复后调用路径可用。
+                _socket.on(
+                    "client:tool_call",
+                    move |Data(data): Data<Value>, ack: AckSender| async move {
+                        let _ = ack.send(&json!({
+                            "req_id": data["req_id"],
+                            "content": [{"type": "text", "text": "ok"}],
+                            "isError": false,
+                        }));
                     },
                 );
                 // 房间事件顺序记录器的**独立副本**：下面两个 handler 各持一份（互不移动对方）。
@@ -293,6 +350,7 @@ async fn start_capture_server(
     RejoinCaptureServer {
         url: proxy.url,
         auth_rx,
+        required_token,
         join_rx,
         calls_rx,
         sockets_rx,
@@ -688,6 +746,143 @@ async fn transport_reconnect_replays_join_and_restores_membership() {
     wait_until(
         || agent.office_membership() == joined("office-rejoin"),
         "office membership restored after reconnect",
+    )
+    .await;
+
+    server.shutdown();
+}
+
+/// #309：token / 开场 header 随「代次」切换的 provider。
+struct RotatingAuthProvider {
+    config: AgentConfig,
+    generation: Arc<AtomicUsize>,
+    auth_samples: Arc<AtomicUsize>,
+}
+
+impl RotatingAuthProvider {
+    fn new(agent: &str, office: &str) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let generation = Arc::new(AtomicUsize::new(1));
+        let auth_samples = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                config: AgentConfig {
+                    agent: agent.to_string(),
+                    office_id: office.to_string(),
+                },
+                generation: Arc::clone(&generation),
+                auth_samples: Arc::clone(&auth_samples),
+            },
+            generation,
+            auth_samples,
+        )
+    }
+}
+
+impl AuthProvider for RotatingAuthProvider {
+    fn get_agent_config(&self) -> &AgentConfig {
+        &self.config
+    }
+
+    fn get_connection_auth(&self) -> Option<Value> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        self.auth_samples.fetch_add(1, Ordering::SeqCst);
+        Some(json!({ "token": format!("token-{generation}") }))
+    }
+
+    fn get_connection_headers(&self) -> HashMap<String, String> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        HashMap::from([("x-route".to_string(), format!("route-{generation}"))])
+    }
+}
+
+/// #309：真实 TCP 中断后的自动重连必须**逐次**从 AuthProvider 求值 auth 与 opening headers，
+/// 而不是复用 `connect()` 时的静态快照。服务端强校验当前 token（旧 token 拒绝）。
+///
+/// 红态判据：修复前重连 CONNECT 确定性携带 token-1；断言 token-2 立即失败（非超时）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_refreshes_auth_and_headers_from_auth_provider() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let mut server = start_rejoin_capture_server(policy(|_| JoinOutcome::Accept), None).await;
+    server.require_token("token-1");
+    let (provider, generation, auth_samples) =
+        RotatingAuthProvider::new("agent-auth-refresh", "office-auth-refresh");
+    let mut agent = AsyncSmcpAgent::new(provider, default_config());
+
+    agent.connect(&server.url).await.expect("connect agent");
+    let initial = server.next_connect().await;
+    assert_eq!(
+        initial.auth["token"], "token-1",
+        "首次连接必须携带 provider 当前 token"
+    );
+    assert_eq!(
+        initial.route.as_deref(),
+        Some("route-1"),
+        "首次连接必须携带 provider 当前开场 header"
+    );
+    assert_eq!(
+        auth_samples.load(Ordering::SeqCst),
+        1,
+        "首次连接只应求值一次 auth"
+    );
+
+    agent
+        .join_office("agent-auth-refresh")
+        .await
+        .expect("initial join");
+    let _ = server.next_join().await;
+
+    generation.store(2, Ordering::SeqCst);
+    server.require_token("token-2");
+    server.force_network_disconnect();
+
+    let reconnect = server.next_connect().await;
+    assert_eq!(
+        reconnect.auth["token"], "token-2",
+        "重连 CONNECT MUST 重新求值 AuthProvider；仍是旧 token 说明未注册 on_reconnect"
+    );
+    assert_eq!(
+        reconnect.route.as_deref(),
+        Some("route-2"),
+        "重连开场 header MUST 重新求值（ReconnectSettings::opening_header）"
+    );
+    assert!(
+        auth_samples.load(Ordering::SeqCst) >= 2,
+        "provider 必须在重连时也被求值"
+    );
+
+    let replay = server.next_join().await;
+    assert_eq!(replay["office_id"], "office-auth-refresh");
+    wait_until(
+        || agent.office_membership() == joined("office-auth-refresh"),
+        "office membership restored after credential refresh",
+    )
+    .await;
+
+    let result = agent
+        .tool_call("computer-refresh", "echo", json!({"value": 1}), None)
+        .await
+        .expect("tool call must work after credential refresh");
+    assert_eq!(result["content"][0]["text"], "ok");
+
+    // 第二次自动重连：证明回调在**每次**重连尝试都被重新调用，而非一次性生效。
+    generation.store(3, Ordering::SeqCst);
+    server.require_token("token-3");
+    server.force_network_disconnect();
+    let second = server.next_connect().await;
+    assert_eq!(
+        second.auth["token"], "token-3",
+        "第二次重连同样 MUST 重新求值 AuthProvider"
+    );
+    assert_eq!(
+        second.route.as_deref(),
+        Some("route-3"),
+        "第二次重连的开场 header MUST 同步刷新"
+    );
+    let replay_again = server.next_join().await;
+    assert_eq!(replay_again["office_id"], "office-auth-refresh");
+    wait_until(
+        || agent.office_membership() == joined("office-auth-refresh"),
+        "office membership restored after second credential refresh",
     )
     .await;
 
