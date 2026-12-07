@@ -66,9 +66,9 @@ use crate::settings::schema::{SettingsScope, FIELD_LANDING_ROOT};
 use crate::settings::scope::{resolve_settings, EnvMap, ResolveSettingsArgs};
 use crate::skills::{
     resolve_skill_home, resolve_skill_view, stage_user_skills, user_dropin_root, AsyncCallback,
-    CallbackResult, McpSkillRefreshReport, McpSkillRefresher, McpSkillServerOutcome, OnChange,
-    SkillEventDebouncer, SkillFileWatcher, SkillRegistry, SkillResourceView, SkillSandboxError,
-    SkillSourceConflict, MCP_SKILL_DISCOVERY_TIMEOUT, SOURCE_USER,
+    CallbackResult, McpSkillRefreshReport, McpSkillRefresher, OnChange, SkillEventDebouncer,
+    SkillFileWatcher, SkillRegistry, SkillResourceView, SkillSandboxError, SkillSourceConflict,
+    MCP_SKILL_DISCOVERY_TIMEOUT, SOURCE_USER,
 };
 use smcp::utils::env_truthy;
 use smcp::A2CSkillRef;
@@ -1032,13 +1032,16 @@ impl<S: Session> Computer<S> {
             &skill_home,
             &socketio_client,
         ));
-        // #308：刷新引擎持 manager `Weak`（断 sender 自持环）+ 共享 registry/home/debouncer。
+        // #308：刷新引擎持 manager `Weak`（断 sender 自持环）+ 共享 registry/home/debouncer，
+        // 并直接向 RuntimeStatus 落 SDK-local 刷新诊断。
         let mcp_manager: Arc<RwLock<Option<MCPServerManager>>> = Arc::new(RwLock::new(None));
+        let status = Arc::new(RuntimeStatus::new());
         let skill_refresher = Arc::new(McpSkillRefresher::new(
             Arc::downgrade(&mcp_manager),
             Arc::clone(&skill_registry),
             Arc::clone(&skill_home),
-            Arc::clone(&skill_debouncer),
+            Arc::downgrade(&skill_debouncer),
+            Arc::clone(&status),
         ));
 
         Self {
@@ -1093,7 +1096,7 @@ impl<S: Session> Computer<S> {
             config_dir: None,
             config_env: None,
             // #114 S7：初始生命周期 = Created（尚未 boot 初始化本地资源）/ status starts at Created。
-            status: Arc::new(RuntimeStatus::new()),
+            status,
         }
     }
 
@@ -2663,21 +2666,13 @@ impl<S: Session> Computer<S> {
     /// #308：全量刷新 MCP 源 SKILL，等待完成并返回结构化结果（成功空集合 / 完整成功 / 部分失败 /
     /// 整体失败 / Superseded 可区分，失败按 bundle 定位）。
     pub async fn refresh_mcp_skills(&self) -> McpSkillRefreshReport {
-        let report = self.skill_refresher.refresh(None).await;
-        self.record_refresh_diagnostics(&report);
-        report
+        // 诊断由刷新引擎统一落 RuntimeStatus（惰性/后台/reactor 路径同源），此处只返回报告。
+        self.skill_refresher.refresh(None).await
     }
 
     /// #308：定向刷新单个 server 的 MCP 源 SKILL（等待完成，结构化结果同上）。
     pub async fn refresh_mcp_skills_for(&self, bundle_id: &str) -> McpSkillRefreshReport {
-        let report = self.skill_refresher.refresh(Some(bundle_id)).await;
-        self.record_refresh_diagnostics(&report);
-        report
-    }
-
-    /// #308：把刷新结果落到 SDK-local 诊断（按 bundle 定位；成功清除、失败记 Degraded）。
-    fn record_refresh_diagnostics(&self, report: &McpSkillRefreshReport) {
-        record_refresh_report_diagnostics(&self.status, report);
+        self.skill_refresher.refresh(Some(bundle_id)).await
     }
 
     /// #308：`client:get_skills` 的惰性首装兜底——对「已连接但尚未枚举」的 source 触发枚举并在
@@ -2707,7 +2702,8 @@ impl<S: Session> Computer<S> {
             .refresh_wait(Some(id.as_str()), MCP_SKILL_DISCOVERY_TIMEOUT)
             .await
         {
-            Some(report) => self.record_refresh_diagnostics(&report),
+            // 引擎已在 refresh 内部记录诊断；成功/部分失败均无需再处理。
+            Some(_) => {}
             None => self.status.record_diagnostic(
                 RuntimeDiagnostic::new(
                     DiagnosticCode::McpSkillRefreshFailed,
@@ -4804,18 +4800,19 @@ impl<S: Session> Computer<S> {
         };
         // Only an actual start changes the tool projection. An idempotent start does not resolve
         // inputs and does not publish a spurious capability revision.
-        if matches!(result, Ok(true)) {
+        let started = matches!(&result, Ok(true));
+        if started {
             self.on_capability_changed().await;
-            // #308：连接建立即 eager 首装（有界等待；超时 start 仍成功、后台继续）。
-            self.refresh_mcp_skills_after_connect(id).await;
         }
-        // #162：任一 start 成功（真启动或幂等已运行）= 该 bundle 恢复 → 清其全部诊断；
+        // #162：任一 start 成功（真启动或幂等已运行）= 该 bundle 恢复 → 清其全部诊断（保留 SKILL
+        // 刷新诊断——它由随后的 eager 首装重新落定，不能被 `Ok` 立即擦除）。
         // 真实操作失败（manager 侧错，非前置 InvalidState 误用）→ 记 Degraded 结构化诊断
         // （部分能力受限；retryable/transient 由启发式补充）。
         match &result {
-            Ok(_) => self
-                .status
-                .clear_diagnostics_where(|d| d.target == DiagnosticTarget::Bundle(id.clone())),
+            Ok(_) => self.status.clear_diagnostics_where(|d| {
+                d.target == DiagnosticTarget::Bundle(id.clone())
+                    && d.code != DiagnosticCode::McpSkillRefreshFailed
+            }),
             Err(e) if !matches!(e, ComputerError::InvalidState(_)) => {
                 let (retryable, transient) = classify_recovery(e);
                 self.status.record_diagnostic(
@@ -4831,6 +4828,27 @@ impl<S: Session> Computer<S> {
                 );
             }
             Err(_) => {}
+        }
+        // #308：start 失败且该 bundle 已不活跃（stale 条目退役后 connect 失败）→ 补标孤儿，
+        // 避免其技能继续以「活跃」出现在 get_skills。
+        if let Err(error) = &result {
+            if !matches!(error, ComputerError::InvalidState(_)) {
+                let active = match self.current_manager().await {
+                    Some(manager) => manager.is_client_active(id).await,
+                    None => false,
+                };
+                if !active {
+                    self.mark_mcp_skills_orphaned_after_disconnect(id);
+                }
+            }
+        }
+        // #308：释放生命周期锁/启动许可后再做有界 eager 等待——慢 provider 最多让 start 回执慢 3s，
+        // 但不得阻塞同 bundle 的并发 stop/remove（它们需要 per-bundle lifecycle 锁）。
+        drop(_lifecycle_guard);
+        drop(_global_lifecycle);
+        drop(_start_permit);
+        if started {
+            self.refresh_mcp_skills_after_connect(id).await;
         }
         result.map(|_| ())
     }
@@ -4945,27 +4963,13 @@ impl<S: Session> Computer<S> {
         if capability_changed {
             self.on_capability_changed().await;
         }
+        // #162：restart 成功 = 该 bundle 恢复 → 清其全部诊断（保留 SKILL 刷新诊断，由随后 eager
+        // 首装重新落定）；失败 → 记 McpRestartFailed（Degraded）。
         match &result {
-            Ok(()) => {
-                // #308：重连成功 → eager 首装（恢复孤儿；成功全量列表仍具移除权威）。
-                self.refresh_mcp_skills_after_connect(id).await;
-            }
-            Err(_) => {
-                // 重启失败：若已不再活跃（stop 成功、start 失败），按确认断开标孤儿。
-                let active = match self.current_manager().await {
-                    Some(manager) => manager.is_client_active(id).await,
-                    None => false,
-                };
-                if !active {
-                    self.mark_mcp_skills_orphaned_after_disconnect(id);
-                }
-            }
-        }
-        // #162：restart 成功 = 该 bundle 恢复 → 清其全部诊断；失败 → 记 McpRestartFailed（Degraded）。
-        match &result {
-            Ok(()) => self
-                .status
-                .clear_diagnostics_where(|d| d.target == DiagnosticTarget::Bundle(id.clone())),
+            Ok(()) => self.status.clear_diagnostics_where(|d| {
+                d.target == DiagnosticTarget::Bundle(id.clone())
+                    && d.code != DiagnosticCode::McpSkillRefreshFailed
+            }),
             Err(e) if !matches!(e, ComputerError::InvalidState(_)) => {
                 let (retryable, transient) = classify_recovery(e);
                 self.status.record_diagnostic(
@@ -4981,6 +4985,23 @@ impl<S: Session> Computer<S> {
                 );
             }
             Err(_) => {}
+        }
+        // #308：重启失败且已不再活跃（stop 成功、start 失败）→ 按确认断开标孤儿。
+        if result.is_err() {
+            let active = match self.current_manager().await {
+                Some(manager) => manager.is_client_active(id).await,
+                None => false,
+            };
+            if !active {
+                self.mark_mcp_skills_orphaned_after_disconnect(id);
+            }
+        }
+        // #308：释放生命周期锁/启动许可后再做有界 eager 等待（同 start）。
+        drop(_lifecycle_guard);
+        drop(_global_lifecycle);
+        drop(_start_permit);
+        if result.is_ok() {
+            self.refresh_mcp_skills_after_connect(id).await;
         }
         result
     }
@@ -5068,11 +5089,15 @@ impl<S: Session> Computer<S> {
         };
         if result.is_ok() {
             self.on_capability_changed().await;
-            // #308：全部停止 = 全部确认断开 → 各声明 bundle 标孤儿（refresh 收敛 registry 不可见性）。
+            // #308：全部停止 = 全部确认断开 → 各声明 bundle 标孤儿。全量对账放后台（不得让
+            // stop_all 等待可能慢的枚举/物化而无限阻塞 shutdown）。
             for bundle_id in self.enabled_mcp_bundle_ids().await {
                 self.mark_mcp_skills_orphaned_after_disconnect(&bundle_id);
             }
-            let _ = self.skill_refresher.refresh(None).await;
+            let refresher = Arc::clone(&self.skill_refresher);
+            tokio::spawn(async move {
+                let _ = refresher.refresh(None).await;
+            });
         }
         result
     }
@@ -6063,36 +6088,6 @@ async fn broadcast_tool_list_update(slot: &Arc<RwLock<Option<Arc<SmcpComputerCli
     }
 }
 
-/// #308：刷新报告 → SDK-local 诊断（成功清除、失败按 bundle 记 Degraded）。
-fn record_refresh_report_diagnostics(status: &RuntimeStatus, report: &McpSkillRefreshReport) {
-    for server in &report.servers {
-        match &server.outcome {
-            McpSkillServerOutcome::Failed { category, message } => {
-                status.record_diagnostic(
-                    RuntimeDiagnostic::new(
-                        DiagnosticCode::McpSkillRefreshFailed,
-                        DiagnosticSeverity::Degraded,
-                        DiagnosticSource::Mcp,
-                        DiagnosticOperation::RefreshMcpSkills,
-                        DiagnosticTarget::Bundle(server.bundle_id.clone()),
-                        format!("MCP SKILL enumeration failed ({category:?}): {message}"),
-                    )
-                    .with_recovery(true, true),
-                );
-            }
-            McpSkillServerOutcome::Success { .. }
-            | McpSkillServerOutcome::NoResourcesCapability
-            | McpSkillServerOutcome::Inactive => {
-                status.clear_diagnostics_where(|d| {
-                    d.target == DiagnosticTarget::Bundle(server.bundle_id.clone())
-                        && d.code == DiagnosticCode::McpSkillRefreshFailed
-                });
-            }
-            McpSkillServerOutcome::Superseded => {}
-        }
-    }
-}
-
 /// MCP 运行期变化的单一反应器（#106）：把一条 [`McpServerNotification`] 转成对应的刷新/emit 动作。
 ///
 /// **持锁/断环设计**：持 `Weak` 管理器 cell —— 变化通知的 sender 存于 `MCPServerManager.change_tx`，消费任务
@@ -6209,8 +6204,8 @@ impl McpChangeReactor {
     /// #308：统一走刷新引擎——枚举/物化不在 reactor 内持 `mcp_manager` 读锁；仅 registry 实际变化才
     /// `mark_skills_dirty`（去抖 emit_update_skills）。
     async fn on_skills_changed(&self, bundle_id: Option<&str>) {
-        let report = self.skill_refresher.refresh(bundle_id).await;
-        record_refresh_report_diagnostics(&self.status, &report);
+        // 诊断由刷新引擎统一落 RuntimeStatus。
+        let _ = self.skill_refresher.refresh(bundle_id).await;
     }
 
     /// `bundle_id` = 通知来源 server 的唯一身份（[`McpServerNotification::server`]，#127）。

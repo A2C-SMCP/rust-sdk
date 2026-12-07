@@ -22,8 +22,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use smcp::A2CSkillRef;
 use tokio::sync::{Mutex, RwLock};
-use tracing::debug;
+use tracing::{debug, warn};
 
+use crate::diagnostics::{
+    DiagnosticCode, DiagnosticOperation, DiagnosticSeverity, DiagnosticSource, DiagnosticTarget,
+    RuntimeDiagnostic,
+};
 use crate::mcp_clients::manager::MCPServerManager;
 use crate::mcp_clients::model::{
     BundleId, SkillEnumerationErrorCategory, SkillServerEnumerationOutcome,
@@ -31,6 +35,7 @@ use crate::mcp_clients::model::{
 use crate::skills::debouncer::SkillEventDebouncer;
 use crate::skills::registry::SkillRegistry;
 use crate::skills::staging::{stage_mcp_skills_from_resources, McpResource, SkillStaleGate};
+use crate::status::RuntimeStatus;
 
 /// `client:get_skills` 惰性首装总等待预算 / total wait budget for lazy first-install（协议要求 SDK 自选
 /// 并**文档化**）。与 start/restart eager 回执的等待预算一致（#308 UX 决策：有界等待约 3s）。
@@ -40,8 +45,13 @@ pub const MCP_SKILL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 /// 文档化）。与既有 SKILL 去抖 `DEFAULT_DEBOUNCE_MS`（300ms）对齐。
 pub const MCP_SKILL_ORPHAN_DEBOUNCE: Duration = Duration::from_millis(300);
 
+/// 单轮物化总超时 / total materialization timeout：防止 provider 对 `resources/read` 永不响应时，
+/// 刷新串行链路被无限拖住（进而阻塞 stop_all/shutdown 等生命周期调用）。
+pub const MCP_SKILL_STAGING_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// 刷新作用域 / refresh scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum McpSkillRefreshScope {
     /// 全部活跃 source / all active sources.
     All,
@@ -52,6 +62,7 @@ pub enum McpSkillRefreshScope {
 /// 刷新整体状态 / overall refresh status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum McpSkillRefreshStatus {
     /// 完整成功且集合非空 / complete success with a non-empty set.
     Success,
@@ -70,6 +81,7 @@ pub enum McpSkillRefreshStatus {
 /// 单 server 的结果 / per-server outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum McpSkillServerOutcome {
     /// 成功完成的全量枚举（`resources` = 枚举到的 skill:// 资源条数）/ successful full enumeration.
     Success { resources: usize },
@@ -136,7 +148,11 @@ pub(crate) struct McpSkillRefresher {
     manager: Weak<RwLock<Option<MCPServerManager>>>,
     registry: Arc<RwLock<SkillRegistry>>,
     home: Arc<StdRwLock<Option<PathBuf>>>,
-    debouncer: Arc<SkillEventDebouncer>,
+    /// 仅持 `Weak`：去抖器强持 socketio 槽，refresher 若强持会经 handler clone 形成
+    /// client → ops → refresher → debouncer → socketio → client 的强引用环。
+    debouncer: Weak<SkillEventDebouncer>,
+    /// SDK-local 诊断出口（惰性/后台/生命周期路径的失败均在此落诊断）。
+    status: Arc<RuntimeStatus>,
     /// per-bundle 代际（生命周期变化 bump）/ per-bundle generation.
     generations: StdMutex<HashMap<String, u64>>,
     /// 已**权威枚举成功**（含 no-capability）的活跃 source；断开即移除 / authoritatively enumerated sources.
@@ -150,13 +166,15 @@ impl McpSkillRefresher {
         manager: Weak<RwLock<Option<MCPServerManager>>>,
         registry: Arc<RwLock<SkillRegistry>>,
         home: Arc<StdRwLock<Option<PathBuf>>>,
-        debouncer: Arc<SkillEventDebouncer>,
+        debouncer: Weak<SkillEventDebouncer>,
+        status: Arc<RuntimeStatus>,
     ) -> Self {
         Self {
             manager,
             registry,
             home,
             debouncer,
+            status,
             generations: StdMutex::new(HashMap::new()),
             enumerated: StdMutex::new(HashSet::new()),
             refresh_lock: Mutex::new(()),
@@ -209,7 +227,7 @@ impl McpSkillRefresher {
             return Vec::new();
         };
         manager
-            .active_bundle_ids()
+            .connected_bundle_ids()
             .await
             .into_iter()
             .filter(|bundle_id| !self.is_enumerated(bundle_id.as_str()))
@@ -335,6 +353,7 @@ impl McpSkillRefresher {
                     skills_orphaned: orphaned,
                     materialization_failures: Vec::new(),
                 });
+                record_refresh_report_diagnostics(&self.status, &report);
                 return report;
             }
         }
@@ -429,15 +448,59 @@ impl McpSkillRefresher {
             refresher: self,
             snapshot: generation_snapshot.clone(),
         };
-        let staging = stage_mcp_skills_from_resources(
-            &manager,
-            &self.registry,
-            &home,
-            pairs,
-            Some(&gate),
-            None,
+        let staging = match tokio::time::timeout(
+            MCP_SKILL_STAGING_TIMEOUT,
+            stage_mcp_skills_from_resources(
+                &manager,
+                &self.registry,
+                &home,
+                pairs,
+                Some(&gate),
+                None,
+            ),
         )
-        .await;
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // 物化超时：不写 Registry、不标孤儿、不标记已枚举；保留既有 refs 并报告失败。
+                warn!(
+                    ?scope,
+                    "MCP SKILL materialization timed out; keeping existing refs"
+                );
+                let servers: Vec<McpSkillServerRefresh> = servers
+                    .into_iter()
+                    .map(|mut server| {
+                        if matches!(
+                            server.outcome,
+                            McpSkillServerOutcome::Success { .. }
+                                | McpSkillServerOutcome::NoResourcesCapability
+                        ) {
+                            server.outcome = McpSkillServerOutcome::Failed {
+                                category: SkillEnumerationErrorCategory::Timeout,
+                                message: "SKILL materialization timed out".to_string(),
+                            };
+                        }
+                        server
+                    })
+                    .collect();
+                let report = McpSkillRefreshReport {
+                    scope: scope_enum,
+                    status: if authoritative.is_empty() {
+                        McpSkillRefreshStatus::AllServersFailed
+                    } else {
+                        McpSkillRefreshStatus::PartialSuccess
+                    },
+                    servers,
+                    skills_registered: Vec::new(),
+                    skills_removed: Vec::new(),
+                    skills_orphaned: Vec::new(),
+                    registry_changed: false,
+                };
+                record_refresh_report_diagnostics(&self.status, &report);
+                return report;
+            }
+        };
 
         // 过期 bundle：outcome 改 Superseded，且不参与对账。
         for server in &mut servers {
@@ -528,7 +591,14 @@ impl McpSkillRefresher {
 
         // 权威成功的 source 标记为已枚举（失败保持未枚举 → 下次 get_skills 惰性重试）。
         for bundle_id in &authoritative {
+            // 存在物化失败时不标记「已枚举」：静态 provider 不会补发 list_changed，必须让后续
+            // `client:get_skills` 的惰性兜底继续重试该 source（验收 #1：物化进入活跃 registry）。
+            let has_materialization_failure = staging
+                .materialization_failures
+                .iter()
+                .any(|failure| failure.bundle_id == *bundle_id);
             if !staging.skipped_stale_bundles.contains(bundle_id.as_str())
+                && !has_materialization_failure
                 && generation_snapshot.get(bundle_id).copied().unwrap_or(0)
                     == self.generation_of(bundle_id)
             {
@@ -539,7 +609,7 @@ impl McpSkillRefresher {
         let after = self.snapshot_mcp_refs(scope).await;
         let changed = before != after;
         if changed {
-            self.debouncer.mark_dirty();
+            self.mark_dirty();
         }
 
         // 填充 per-server 明细。
@@ -617,7 +687,7 @@ impl McpSkillRefresher {
             McpSkillRefreshStatus::Success
         };
 
-        McpSkillRefreshReport {
+        let report = McpSkillRefreshReport {
             scope: scope_enum,
             status,
             servers,
@@ -625,7 +695,9 @@ impl McpSkillRefresher {
             skills_removed: removed,
             skills_orphaned: orphaned,
             registry_changed: changed,
-        }
+        };
+        record_refresh_report_diagnostics(&self.status, &report);
+        report
     }
 
     /// 作用域内 `mcp:` 源 ref 快照（含孤儿位）——变更检测用 / snapshot for change detection.
@@ -664,9 +736,16 @@ impl McpSkillRefresher {
     async fn orphan_bundle_and_notify(&self, bundle_id: &str) -> Vec<String> {
         let changed = self.orphan_bundle(bundle_id).await;
         if !changed.is_empty() {
-            self.debouncer.mark_dirty();
+            self.mark_dirty();
         }
         changed
+    }
+
+    /// 去抖器仅 `Weak` 持有：Computer drop 后不再尝试 emit。
+    fn mark_dirty(&self) {
+        if let Some(debouncer) = self.debouncer.upgrade() {
+            debouncer.mark_dirty();
+        }
     }
 
     /// 确认断开后按文档化去抖窗口标孤儿；窗口内若代际变化（重连/新生命周期）则放弃。
@@ -680,6 +759,39 @@ impl McpSkillRefresher {
             }
             let _ = this.orphan_bundle_and_notify(bundle_id.as_str()).await;
         });
+    }
+}
+
+/// #308：刷新报告 → SDK-local 诊断（成功清除、失败按 bundle 记 Degraded）。
+pub(crate) fn record_refresh_report_diagnostics(
+    status: &RuntimeStatus,
+    report: &McpSkillRefreshReport,
+) {
+    for server in &report.servers {
+        match &server.outcome {
+            McpSkillServerOutcome::Failed { category, message } => {
+                status.record_diagnostic(
+                    RuntimeDiagnostic::new(
+                        DiagnosticCode::McpSkillRefreshFailed,
+                        DiagnosticSeverity::Degraded,
+                        DiagnosticSource::Mcp,
+                        DiagnosticOperation::RefreshMcpSkills,
+                        DiagnosticTarget::Bundle(server.bundle_id.clone()),
+                        format!("MCP SKILL enumeration failed ({category:?}): {message}"),
+                    )
+                    .with_recovery(true, true),
+                );
+            }
+            McpSkillServerOutcome::Success { .. }
+            | McpSkillServerOutcome::NoResourcesCapability
+            | McpSkillServerOutcome::Inactive => {
+                status.clear_diagnostics_where(|d| {
+                    d.target == DiagnosticTarget::Bundle(server.bundle_id.clone())
+                        && d.code == DiagnosticCode::McpSkillRefreshFailed
+                });
+            }
+            McpSkillServerOutcome::Superseded => {}
+        }
     }
 }
 

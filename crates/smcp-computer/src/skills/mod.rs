@@ -84,7 +84,7 @@ pub(crate) use refresh::McpSkillRefresher;
 pub use refresh::{
     McpSkillMaterializationFailure, McpSkillRefreshReport, McpSkillRefreshScope,
     McpSkillRefreshStatus, McpSkillServerOutcome, McpSkillServerRefresh,
-    MCP_SKILL_DISCOVERY_TIMEOUT, MCP_SKILL_ORPHAN_DEBOUNCE,
+    MCP_SKILL_DISCOVERY_TIMEOUT, MCP_SKILL_ORPHAN_DEBOUNCE, MCP_SKILL_STAGING_TIMEOUT,
 };
 
 pub use debouncer::{

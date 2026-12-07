@@ -67,6 +67,7 @@ pub enum McpChangeKind {
 /// SKILL 枚举失败分类（#308）。仅 SDK-local 部分失败诊断，**不**进 wire / 协议错误码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SkillEnumerationErrorCategory {
     /// server 未声明 `resources` capability（权威：该 source 无 SKILL）/ capability not declared.
     MissingResourcesCapability,

@@ -2475,18 +2475,20 @@ pub async fn stage_mcp_skills_from_resources(
             let mode = res.meta.get("source").and_then(Value::as_str).unwrap_or(""); // partition_roots 已保证 ∈ MCP_SOURCE_MODES
             let root_uri = res.uri.as_str();
             let leaf = uri_leaf(root_uri);
-            if leaf.is_empty() {
+            // 拒绝空 leaf 与 `.`/`..`（防畸形 URI 把落点/删除面放大到父目录）。
+            if leaf.is_empty() || leaf == "." || leaf == ".." {
                 tracing::error!(
                     uri = root_uri,
-                    "skill root URI has no path segment, skipped"
+                    "skill root URI has no safe path segment, skipped"
                 );
                 continue;
             }
             let staged = mcp_skill_dir(home, bid, leaf);
-            // #308：代际预检（不持 Registry 锁）——过期结果不再物化。
+            // #308：代际预检（不持 Registry 锁）——过期结果只**跳过**，绝不删除 `staged`：
+            // 当 URI leaf == frontmatter.name 时它就是当前已注册技能的真实安装目录（finalize 不 rename），
+            // 删除会让 registry active ref 悬空并破坏「孤儿/断开不删文件」约束。
             if gate.is_some_and(|g| !g.is_current(bid)) {
                 outcome.skipped_stale_bundles.insert(bid.clone());
-                let _ = std::fs::remove_dir_all(&staged);
                 continue;
             }
             // phase 1（不持 Registry 锁）：物化到 staged——archive 网络下载 / resources MCP read_resource。
@@ -2518,10 +2520,10 @@ pub async fn stage_mcp_skills_from_resources(
             // 网络，并严格保持 per-SKILL materialize→finalize 交错（维持 rename 冲突的跨 SDK 边界）。
             let mut reg = registry.write().await;
             // #308：写锁内二次校验，关闭「枚举后、finalize 前发生 stop/remove」的竞态。
+            // 同样只跳过、不删除（staged 可能就是已安装目录；旧目录/半成品由后续成功物化覆盖）。
             if gate.is_some_and(|g| !g.is_current(bid)) {
                 outcome.skipped_stale_bundles.insert(bid.clone());
                 drop(reg);
-                let _ = std::fs::remove_dir_all(&staged);
                 continue;
             }
             match finalize_and_register(

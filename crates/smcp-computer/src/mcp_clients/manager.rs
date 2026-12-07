@@ -2735,8 +2735,15 @@ impl MCPServerManager {
                 .await
                 .map_err(|e| {
                     let category = match &e {
-                        MCPClientError::CapabilityNotSupported(_) => {
+                        // 仅「首页未读到任何 skill:// 且无既有页」才是权威空集；翻页中途的
+                        // capability 错误不得当成功空列表（否则会移除既有 refs）。
+                        MCPClientError::CapabilityNotSupported(_)
+                            if pages == 0 && out.is_empty() =>
+                        {
                             SkillEnumerationErrorCategory::MissingResourcesCapability
+                        }
+                        MCPClientError::CapabilityNotSupported(_) => {
+                            SkillEnumerationErrorCategory::Protocol
                         }
                         MCPClientError::ConnectionError(_) => {
                             SkillEnumerationErrorCategory::Connection
@@ -2781,9 +2788,21 @@ impl MCPServerManager {
         }
     }
 
-    /// 当前活跃（已连接）client 的 bundle_id 集（惰性首装 / 对账用）。
+    /// 当前活跃（含 Error 待重连）client 的 bundle_id 集（对账用）。
     pub(crate) async fn active_bundle_ids(&self) -> Vec<BundleId> {
         self.active_clients.read().await.keys().cloned().collect()
+    }
+
+    /// 当前**已连接**（`ClientState::Connected`）的 bundle_id 集——惰性首装只覆盖已连接 source
+    /// （协议 skill.md §5/§8.4：不启动/不枚举未连接 server）。
+    pub(crate) async fn connected_bundle_ids(&self) -> Vec<BundleId> {
+        self.active_clients
+            .read()
+            .await
+            .iter()
+            .filter(|(_, client)| client.state() == ClientState::Connected)
+            .map(|(bundle_id, _)| bundle_id.clone())
+            .collect()
     }
 
     /// 单页透传指定 MCP Server 的 `resources/list`（`client:get_resources` 路由层）。
@@ -3529,12 +3548,19 @@ impl SkillResourceManager for MCPServerManager {
         let key = BundleId::try_from(bundle_id).map_err(|e| {
             SkillStagingError(format!("read_resource '{uri}' from '{bundle_id}': {e}"))
         })?;
-        let result = self
-            .read_resource_by_id(&key, resource)
-            .await
-            .map_err(|e| {
-                SkillStagingError(format!("read_resource '{uri}' from '{bundle_id}': {e}"))
-            })?;
+        // #308：单资源读取加超时——防止 provider 对 `resources/read` 永不响应时物化无限挂起
+        // （刷新串行化下会拖死后续 stop_all/shutdown）。
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.read_resource_by_id(&key, resource),
+        )
+        .await
+        .map_err(|_| {
+            SkillStagingError(format!(
+                "read_resource '{uri}' from '{bundle_id}': timed out after 5s"
+            ))
+        })?
+        .map_err(|e| SkillStagingError(format!("read_resource '{uri}' from '{bundle_id}': {e}")))?;
 
         // 拼接 content blocks → 字节：文本按 UTF-8，二进制按 base64（MCP 标准编码）解码。
         // Concatenate content blocks → bytes: text as UTF-8, blob as standard-base64.

@@ -24,8 +24,8 @@ use tempfile::TempDir;
 use smcp_computer::computer::{Computer, SilentSession};
 use smcp_computer::mcp_clients::model::{
     make_resource, BundleId, CallToolResult, ClientState, MCPClientError, MCPClientProtocol,
-    MCPServerConfig, ReadResourceResult, Resource, ResourceContents, StdioServerConfig,
-    StdioServerParameters, Tool,
+    MCPServerConfig, McpChangeKind, McpServerNotification, ReadResourceResult, Resource,
+    ResourceContents, StdioServerConfig, StdioServerParameters, Tool,
 };
 use smcp_computer::skills::{McpSkillRefreshStatus, MCP_SKILL_ORPHAN_DEBOUNCE};
 
@@ -565,6 +565,47 @@ async fn stop_during_refresh_discards_stale_generation() {
     assert!(
         !has_skill(&computer.get_skills().await, SKILL_NAME),
         "stop 后旧刷新不得回写/复活技能"
+    );
+    // 旧代刷新被丢弃时不得删除已安装技能文件（🔴 审查发现：staged 与安装目录可能同一路径）。
+    assert!(
+        td.path()
+            .join("skills/mcp/eshop/greeter/SKILL.md")
+            .is_file(),
+        "stale 刷新不得删除已安装技能目录"
+    );
+    computer.shutdown().await.unwrap();
+}
+
+/// 传输层确认断开/重连事件（ConnectionStateChanged）→ 孤儿 / 恢复。
+#[tokio::test]
+async fn connection_state_event_orphans_and_reconnects() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    let (computer, bundle_id) = boot_single(&td, client).await;
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    assert!(has_skill(&computer.get_skills().await, SKILL_NAME));
+
+    computer
+        .handle_mcp_notification(McpServerNotification {
+            server: bundle_id.clone(),
+            kind: McpChangeKind::ConnectionStateChanged { connected: false },
+        })
+        .await;
+    tokio::time::sleep(MCP_SKILL_ORPHAN_DEBOUNCE + Duration::from_millis(100)).await;
+    assert!(
+        !has_skill(&computer.get_skills().await, SKILL_NAME),
+        "确认断开事件后技能必须不可见"
+    );
+
+    computer
+        .handle_mcp_notification(McpServerNotification {
+            server: bundle_id.clone(),
+            kind: McpChangeKind::ConnectionStateChanged { connected: true },
+        })
+        .await;
+    assert!(
+        wait_until(|| async { has_skill(&computer.get_skills().await, SKILL_NAME) }).await,
+        "重连事件后必须恢复孤儿技能"
     );
     computer.shutdown().await.unwrap();
 }
