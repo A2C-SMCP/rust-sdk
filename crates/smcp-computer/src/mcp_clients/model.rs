@@ -50,6 +50,7 @@ pub use smcp::utils::bundle_id::BundleId;
 /// 经 [`ClientNotifyCtx`] 的 channel 上报给 Computer 的单消费者任务，触发对应的 emit / 回拉链。
 /// 生产端**只发 channel、不做任何 peer 请求**（避免在通知回调上下文里重入；见 stdio handler 注释）。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum McpChangeKind {
     /// `notifications/tools/list_changed` —— 工具集变化 / tool set changed。
     ToolListChanged,
@@ -57,6 +58,58 @@ pub enum McpChangeKind {
     ResourceListChanged,
     /// `notifications/resources/updated` —— 指定 URI 内容更新 / a specific resource's content updated。
     ResourceUpdated { uri: String },
+    /// Computer↔MCP 传输层连接状态确认变化（#308）：`true` = 重连成功，`false` = 确认断开
+    /// （含 `Error` / `AuthorizationRequired` / OAuth retire）。**非** Socket.IO 重连。
+    /// Confirmed Computer↔MCP transport state change (`true` = reconnected, `false` = confirmed down).
+    ConnectionStateChanged { connected: bool },
+}
+
+/// SKILL 枚举失败分类（#308）。仅 SDK-local 部分失败诊断，**不**进 wire / 协议错误码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillEnumerationErrorCategory {
+    /// server 未声明 `resources` capability（权威：该 source 无 SKILL）/ capability not declared.
+    MissingResourcesCapability,
+    /// 连接 / 传输错误 / connection or transport error.
+    Connection,
+    /// 认证 / 授权失败 / authentication or authorization failure.
+    Authentication,
+    /// 协议/JSON-RPC 错误 / protocol or JSON-RPC error.
+    Protocol,
+    /// 枚举超时 / enumeration timed out.
+    Timeout,
+    /// 翻页未终止（超过上限）/ non-terminating cursor (page cap exceeded).
+    CursorExhausted,
+    /// 其它 / other.
+    Other,
+}
+
+/// 单 server 的 SKILL 枚举结果（#308）。失败**不**构成权威空集。
+#[derive(Debug, Clone)]
+pub enum SkillServerEnumerationOutcome {
+    /// 成功完成的全量 `skill://` 列表（移除权威）/ successfully completed full list (removal authority).
+    Resources(Vec<Resource>),
+    /// 未声明 `resources` capability（权威空集）/ capability absent (authoritative empty).
+    NoResourcesCapability,
+    /// 枚举失败/超时（保留既有 active refs）/ enumeration failed (retain existing active refs).
+    Failed {
+        category: SkillEnumerationErrorCategory,
+        message: String,
+    },
+}
+
+/// 单个 server 的枚举归属。
+#[derive(Debug, Clone)]
+pub struct SkillServerEnumeration {
+    pub bundle_id: BundleId,
+    pub outcome: SkillServerEnumerationOutcome,
+}
+
+/// 一轮 SKILL 枚举报告（#308）/ one SKILL enumeration report.
+#[derive(Debug, Clone, Default)]
+pub struct SkillEnumerationReport {
+    pub servers: Vec<SkillServerEnumeration>,
+    pub servers_attempted: usize,
 }
 
 /// 携带来源 server 身份的 MCP 变化通知 / An MCP change notification tagged with its origin server。

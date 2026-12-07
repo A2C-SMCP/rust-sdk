@@ -34,7 +34,7 @@
 //! trait 抽象、归档拉取经 [`ArchiveFetcher`] trait（默认 [`DefaultArchiveFetcher`] 用 reqwest）——三者由
 //! 各自完成方注入，本模块不耦合其实现。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -184,6 +184,33 @@ pub trait SkillResourceManager: Send + Sync {
     /// 读取单个资源的字节（content 块已拼接；**按 `bundle_id` 寻址**）/ Read a resource's bytes by bundle_id。
     async fn read_resource(&self, bundle_id: &str, uri: &str)
         -> Result<Vec<u8>, SkillStagingError>;
+}
+
+/// 单 SKILL 物化/注册失败（#308）：保留该 URI 既有版本，不参与「成功全量列表缺席」移除。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillMaterializationFailure {
+    pub bundle_id: String,
+    pub uri: String,
+    pub message: String,
+}
+
+/// 刷新代际守卫（#308）：在 `registry.write()` 内**同步**检查该 bundle 的枚举结果是否仍为当前代，
+/// 防止旧全量刷新晚于新状态完成并回写、复活已 stop/remove 的来源。
+pub trait SkillStaleGate: Send + Sync {
+    fn is_current(&self, bundle_id: &str) -> bool;
+}
+
+/// 一轮 MCP SKILL 物化结果（#308）。
+#[derive(Debug, Clone, Default)]
+pub struct SkillStagingOutcome {
+    /// 成功注册/更新的 name（保持 per-SKILL 交错次序）。
+    pub registered: Vec<String>,
+    /// 按 bundle 分组注册的 name（移除对账用）。
+    pub registered_by_bundle: HashMap<String, Vec<String>>,
+    /// 物化/注册失败（该 URI 既有版本保留）。
+    pub materialization_failures: Vec<SkillMaterializationFailure>,
+    /// 因代际过期被跳过的 bundle（不写 Registry）。
+    pub skipped_stale_bundles: HashSet<String>,
 }
 
 /// `known_marketplaces.json` 物化记录入参 / Inputs for recording a known marketplace。
@@ -2397,16 +2424,35 @@ pub async fn stage_mcp_skills(
     bundle_id: Option<&str>,
     fetcher: Option<&dyn ArchiveFetcher>,
 ) -> Result<Vec<String>, SkillStagingError> {
+    let pairs = manager.list_skill_resources(bundle_id).await?;
+    let outcome =
+        stage_mcp_skills_from_resources(manager, registry, home, pairs, None, fetcher).await;
+    Ok(outcome.registered)
+}
+
+/// 由**已枚举**的 `(bundle_id, resource)` 物化并注册（#308 刷新引擎入口）。
+///
+/// 与 [`stage_mcp_skills`] 的区别：枚举由调用方完成（需保留 per-server 成败语义——成功全量列表是
+/// 移除权威，失败/超时保留既有 refs），本函数只负责物化 + finalize；`gate` 在写锁内**同步**校验
+/// 代际，过期 bundle 不写 Registry。返回结构化 outcome（注册分组 / 失败 URI / 过期 bundle）供刷新
+/// 引擎对账。
+pub async fn stage_mcp_skills_from_resources(
+    manager: &dyn SkillResourceManager,
+    registry: &RwLock<SkillRegistry>,
+    home: &Path,
+    pairs: Vec<(String, McpResource)>,
+    gate: Option<&dyn SkillStaleGate>,
+    fetcher: Option<&dyn ArchiveFetcher>,
+) -> SkillStagingOutcome {
     let default_fetcher = DefaultArchiveFetcher;
     let fetch: &dyn ArchiveFetcher = fetcher.unwrap_or(&default_fetcher);
 
-    let pairs = manager.list_skill_resources(bundle_id).await?;
     let mut by_server: indexmap::IndexMap<String, Vec<McpResource>> = indexmap::IndexMap::new();
     for (bid, res) in pairs {
         by_server.entry(bid).or_default().push(res);
     }
 
-    let mut registered = Vec::new();
+    let mut outcome = SkillStagingOutcome::default();
     let mut seen_this_run: HashSet<String> = HashSet::new();
     for (bid, resources) in &by_server {
         // #188：先按 URI 前缀归属切分——被其他根覆盖的资源（provider 在非根资源上多声明了
@@ -2437,6 +2483,12 @@ pub async fn stage_mcp_skills(
                 continue;
             }
             let staged = mcp_skill_dir(home, bid, leaf);
+            // #308：代际预检（不持 Registry 锁）——过期结果不再物化。
+            if gate.is_some_and(|g| !g.is_current(bid)) {
+                outcome.skipped_stale_bundles.insert(bid.clone());
+                let _ = std::fs::remove_dir_all(&staged);
+                continue;
+            }
             // phase 1（不持 Registry 锁）：物化到 staged——archive 网络下载 / resources MCP read_resource。
             let materialize = match mode {
                 "mounted" => materialize_mounted(&res.meta, &staged),
@@ -2452,13 +2504,27 @@ pub async fn stage_mcp_skills(
             };
             if let Err(e) = materialize {
                 tracing::error!(uri = root_uri, mode, error = %e, "materialize failed, skipped");
+                outcome
+                    .materialization_failures
+                    .push(SkillMaterializationFailure {
+                        bundle_id: bid.clone(),
+                        uri: root_uri.to_string(),
+                        message: e.to_string(),
+                    });
                 let _ = std::fs::remove_dir_all(&staged);
                 continue;
             }
             // phase 2（短持写锁）：finalize（FS rename + 内存注册，同步无 await）。写锁不跨 materialize
             // 网络，并严格保持 per-SKILL materialize→finalize 交错（维持 rename 冲突的跨 SDK 边界）。
             let mut reg = registry.write().await;
-            if let Some(name) = finalize_and_register(
+            // #308：写锁内二次校验，关闭「枚举后、finalize 前发生 stop/remove」的竞态。
+            if gate.is_some_and(|g| !g.is_current(bid)) {
+                outcome.skipped_stale_bundles.insert(bid.clone());
+                drop(reg);
+                let _ = std::fs::remove_dir_all(&staged);
+                continue;
+            }
+            match finalize_and_register(
                 bid,
                 &res.meta,
                 &staged,
@@ -2467,12 +2533,26 @@ pub async fn stage_mcp_skills(
                 &mut reg,
                 &mut seen_this_run,
             ) {
-                registered.push(name);
+                Some(name) => {
+                    outcome.registered.push(name.clone());
+                    outcome
+                        .registered_by_bundle
+                        .entry(bid.clone())
+                        .or_default()
+                        .push(name);
+                }
+                None => outcome
+                    .materialization_failures
+                    .push(SkillMaterializationFailure {
+                        bundle_id: bid.clone(),
+                        uri: root_uri.to_string(),
+                        message: "finalize failed".to_string(),
+                    }),
             }
             drop(reg);
         }
     }
-    Ok(registered)
+    outcome
 }
 
 #[cfg(test)]

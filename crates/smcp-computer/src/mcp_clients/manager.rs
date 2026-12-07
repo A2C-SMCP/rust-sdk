@@ -2672,6 +2672,120 @@ impl MCPServerManager {
         results
     }
 
+    /// 带结构化诊断的 SKILL 枚举（#308）：按 server 并发、单 server 独立超时；任一页失败 / 翻页超限 →
+    /// `Failed`（**绝不**当作权威空集）；缺 `resources` capability → `NoResourcesCapability`（权威空）。
+    ///
+    /// 与旧 [`list_skill_resources`](Self::list_skill_resources)（有损投影，仅保留成功页）不同：调用方
+    /// （刷新引擎）据此区分「成功空集合 / 失败」并落实「枚举失败保留既有 refs」语义。
+    pub async fn enumerate_skill_resources_with_diagnostics(
+        &self,
+        bundle_id: Option<&str>,
+    ) -> SkillEnumerationReport {
+        let clients: Vec<(BundleId, StdArc<dyn MCPClientProtocol>)> = self
+            .active_clients
+            .read()
+            .await
+            .iter()
+            .filter(|(bid, _)| bundle_id.is_none() || bundle_id == Some(bid.as_str()))
+            .map(|(bid, client)| (bid.clone(), client.clone()))
+            .collect();
+        let servers_attempted = clients.len();
+        let servers =
+            futures::future::join_all(clients.into_iter().map(|(bid, client)| async move {
+                let outcome = match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    Self::enumerate_skill_resources_one(client.as_ref()),
+                )
+                .await
+                {
+                    Err(_) => SkillServerEnumerationOutcome::Failed {
+                        category: SkillEnumerationErrorCategory::Timeout,
+                        message: "SKILL enumeration timed out".to_string(),
+                    },
+                    Ok(Ok(resources)) => SkillServerEnumerationOutcome::Resources(resources),
+                    Ok(Err((SkillEnumerationErrorCategory::MissingResourcesCapability, _))) => {
+                        SkillServerEnumerationOutcome::NoResourcesCapability
+                    }
+                    Ok(Err((category, message))) => {
+                        SkillServerEnumerationOutcome::Failed { category, message }
+                    }
+                };
+                SkillServerEnumeration {
+                    bundle_id: bid,
+                    outcome,
+                }
+            }))
+            .await;
+        SkillEnumerationReport {
+            servers,
+            servers_attempted,
+        }
+    }
+
+    /// 枚举单个 server 的全量 `skill://` 资源（翻页穷举）；失败带分类返回。
+    async fn enumerate_skill_resources_one(
+        client: &dyn MCPClientProtocol,
+    ) -> Result<Vec<Resource>, (SkillEnumerationErrorCategory, String)> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        loop {
+            let (page, next) = client
+                .list_resources_page(cursor.clone())
+                .await
+                .map_err(|e| {
+                    let category = match &e {
+                        MCPClientError::CapabilityNotSupported(_) => {
+                            SkillEnumerationErrorCategory::MissingResourcesCapability
+                        }
+                        MCPClientError::ConnectionError(_) => {
+                            SkillEnumerationErrorCategory::Connection
+                        }
+                        MCPClientError::HttpAuthentication(_) => {
+                            SkillEnumerationErrorCategory::Authentication
+                        }
+                        MCPClientError::ProtocolError(_) => SkillEnumerationErrorCategory::Protocol,
+                        MCPClientError::TimeoutError(_) => SkillEnumerationErrorCategory::Timeout,
+                        _ => SkillEnumerationErrorCategory::Other,
+                    };
+                    (category, e.to_string())
+                })?;
+            out.extend(
+                page.into_iter()
+                    .filter(|resource| resource.uri.starts_with(SKILL_URI_PREFIX)),
+            );
+            pages += 1;
+            match next {
+                Some(c) => cursor = Some(c),
+                None => return Ok(out),
+            }
+            if pages >= MAX_SKILL_LIST_PAGES {
+                return Err((
+                    SkillEnumerationErrorCategory::CursorExhausted,
+                    format!(
+                        "server exceeded {MAX_SKILL_LIST_PAGES} pages (non-terminating cursor?)"
+                    ),
+                ));
+            }
+        }
+    }
+
+    /// 发布 Computer↔MCP 传输层连接状态确认变化（#308）：重连成功 / 确认 down，经既有通知 channel
+    /// 交给 Computer 的单一消费者（reactor），用于孤儿标记与重连恢复。
+    pub(crate) async fn notify_connection_state(&self, bundle_id: &BundleId, connected: bool) {
+        if let Some(tx) = self.change_tx.read().await.as_ref() {
+            let _ = tx.send(McpServerNotification {
+                server: bundle_id.clone(),
+                kind: McpChangeKind::ConnectionStateChanged { connected },
+            });
+        }
+    }
+
+    /// 当前活跃（已连接）client 的 bundle_id 集（惰性首装 / 对账用）。
+    pub(crate) async fn active_bundle_ids(&self) -> Vec<BundleId> {
+        self.active_clients.read().await.keys().cloned().collect()
+    }
+
     /// 单页透传指定 MCP Server 的 `resources/list`（`client:get_resources` 路由层）。
     /// Single-page passthrough of a server's `resources/list` (the `client:get_resources` router)。
     ///
@@ -3189,6 +3303,8 @@ impl MCPServerManager {
                                         MCPServerConnectionState::Connected,
                                     );
                                     manager_ref.fire_projected_if_changed(&bundle_id).await;
+                                    // #308：重连成功 → 通知 reactor 做 scoped 首装/恢复孤儿。
+                                    manager_ref.notify_connection_state(&bundle_id, true).await;
                                     // 重置重试计数 / Reset retry count
                                     retry_counts.write().await.remove(&bundle_id);
                                 }
@@ -3208,6 +3324,10 @@ impl MCPServerManager {
                                             MCPServerConnectionState::AuthorizationRequired,
                                         );
                                         manager_ref.fire_projected_if_changed(&bundle_id).await;
+                                        // #308：认证边界属确认 down（数据面已退役）→ 标孤儿。
+                                        manager_ref
+                                            .notify_connection_state(&bundle_id, false)
+                                            .await;
                                         let mut clients = active_clients.write().await;
                                         if clients
                                             .get(&bundle_id)
@@ -3237,6 +3357,10 @@ impl MCPServerManager {
                                             MCPServerConnectionState::Error,
                                         );
                                         manager_ref.fire_projected_if_changed(&bundle_id).await;
+                                        // #308：连接已确认失败（Error）→ 标孤儿（SDK 文档化窗口内）。
+                                        manager_ref
+                                            .notify_connection_state(&bundle_id, false)
+                                            .await;
                                         retry_counts
                                             .write()
                                             .await
@@ -3250,6 +3374,8 @@ impl MCPServerManager {
                                 max_retries = policy.max_retries,
                                 "Max retries reached for MCP server, giving up"
                             );
+                            // #308：重试耗尽 = 确认 down → 标孤儿。
+                            manager_ref.notify_connection_state(&bundle_id, false).await;
                             // 可以考虑从活动客户端中移除 / Consider removing from active clients
                         }
                     } else {

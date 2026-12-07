@@ -58,6 +58,8 @@ async fn wait_for_tool_and_resource(
                 McpChangeKind::ToolListChanged => tools = true,
                 McpChangeKind::ResourceListChanged => resources = true,
                 McpChangeKind::ResourceUpdated { .. } => {}
+                // #308：连接状态事件不属本用例断言面（enum non_exhaustive）。
+                _ => {}
             },
             _ => break,
         }
