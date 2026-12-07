@@ -44,6 +44,32 @@ pub trait AuthProvider: Send + Sync {
     /// 连接时的 Socket.IO `auth` dict（#86 连接面鉴权唯一信道）。
     /// 默认把 [`Self::get_api_key`] 包成 `{ get_auth_field_name(): api_key }`。
     /// Connection-time Socket.IO `auth` dict (sole connection-auth channel since #86).
+    ///
+    /// # 自动重连契约 / Reconnect contract
+    ///
+    /// 由 `AsyncSmcpAgent` 使用时，本方法在首次连接前调用一次，并在**每次自动重连尝试前**由
+    /// transport reader task **同步**重新调用：实现必须线程安全，且快速、非阻塞、不 panic（阻塞会
+    /// 拖住重连驱动；panic 虽被兜底为 fail-closed，但属于缺陷）。**禁止**在回调内调用同一
+    /// Agent/Client 的连接或事件方法，**禁止**无界阻塞等待本连接的响应——reader task 会自死锁。
+    ///
+    /// 返回 `None` 表示当前无认证：首次连接不发送 auth；自动重连时若此前下发过 auth，则以空
+    /// auth dict (`{}`) 发送，fail-closed 地清除旧凭据（底层 `ReconnectSettings` 无法表达
+    /// 「无 auth」）；从未下发过 auth 时继续保持不发送。
+    ///
+    /// **自动重连回调内**的 panic 由 transport 兜底为 fail-closed settings；panic payload 会经
+    /// 全局 panic hook 输出，provider **不得**在 panic 消息中携带 secret。首次连接路径不在兜底
+    /// 范围：provider panic 仍会向 `connect()` 传播。
+    ///
+    /// When used by `AsyncSmcpAgent`, this is called once before the first connect and then
+    /// **synchronously before every automatic reconnect attempt** from the transport reader
+    /// task. Implementations must be thread-safe, fast, non-blocking and non-panicking; do not
+    /// call back into the same Agent/Client or block waiting for a response on this connection
+    /// (the reader task would self-deadlock). `None` means no auth: the first connect sends no
+    /// auth; on reconnect an empty auth dict (`{}`) is sent only if auth was previously sent, to
+    /// fail closed instead of replaying stale credentials. Panics raised **inside the automatic
+    /// reconnect callback** are caught by the transport, but the payload still goes through the
+    /// global panic hook: never include secrets in panic messages. The initial connect path is
+    /// not guarded — provider panics there propagate to `connect()`.
     fn get_connection_auth(&self) -> Option<serde_json::Value> {
         self.get_api_key().map(|key| {
             let mut map = serde_json::Map::new();
@@ -57,6 +83,19 @@ pub trait AuthProvider: Send + Sync {
 
     /// 连接时的路由 HTTP headers（**非鉴权**；默认空，自定义 provider 可加 `X-TF-*` 等路由头）。
     /// Connection-time routing HTTP headers (NOT auth; empty by default).
+    ///
+    /// # 自动重连契约 / Reconnect contract
+    ///
+    /// 与 [`Self::get_connection_auth`] 相同：首次连接前一次、每次自动重连尝试前同步重新求值；
+    /// 必须线程安全、快速、非阻塞、不 panic，禁止回调同一 Agent/Client 或等待本连接响应。
+    /// 返回非空集合会**整体替换**开场 headers；返回空集合时底层无法表达「清除」，上一次的值会被
+    /// 保留（上游 API 限制；v0.5.2 架构裁决接受该残余）。非法 header 名/值会被脱敏记录并跳过，
+    /// 不会 panic。
+    ///
+    /// Same invocation contract as [`Self::get_connection_auth`] (thread-safe, fast,
+    /// non-blocking, non-panicking, no re-entrant calls). A non-empty result fully replaces the
+    /// opening headers on reconnect; an empty result cannot clear the previous set (upstream
+    /// limitation accepted for v0.5.2).
     fn get_connection_headers(&self) -> HashMap<String, String> {
         HashMap::new()
     }
