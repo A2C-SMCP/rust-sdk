@@ -124,6 +124,11 @@ impl RejoinCaptureServer {
         *self.required_token.lock().unwrap() = Some(token.into());
     }
 
+    /// 关闭 token 强校验（用于让 fail-closed 的空 auth 进入 namespace 以观测 headers）。
+    fn allow_any_token(&self) {
+        *self.required_token.lock().unwrap() = None;
+    }
+
     /// 等下一次 `server:join_office` 载荷。
     async fn next_join(&mut self) -> Value {
         timeout(Duration::from_secs(15), self.join_rx.recv())
@@ -785,7 +790,7 @@ struct RotatingControls {
     last_generation: Arc<AtomicUsize>,
     /// 下一次 `get_connection_auth` 注入 panic（模拟 provider 内部异常）。
     panic_next: Arc<AtomicBool>,
-    /// false 时 `get_connection_headers` 返回空（验证 headers 清除的上游限制）。
+    /// false 时 `get_connection_headers` 返回空（验证 #312 空集合清空旧 headers）。
     headers_enabled: Arc<AtomicBool>,
     /// true 时 `get_connection_headers` 额外返回一个非法 header（验证 N3 预校验）。
     invalid_header: Arc<AtomicBool>,
@@ -1223,22 +1228,91 @@ async fn provider_panic_is_caught_and_next_attempt_recovers() {
     server.shutdown();
 }
 
-/// #309 已知限制（架构裁决 v0.5.2）：tf `ReconnectSettings` 无法清空 opening headers；
-/// provider 返回空集合时保留上一次的值。跟踪项由架构师另立 follow-up。
+/// #312：provider panic 的 fail-closed 兜底也必须清空上一轮 headers（不能沿用 stale 路由头）；
+/// 恢复后下一轮重连重新下发当前 headers（空→非空迁移）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reconnect_keeps_previous_opening_headers_when_provider_returns_empty_known_limitation() {
+async fn provider_panic_fails_closed_clears_headers_and_later_readds() {
     let _ = tracing_subscriber::fmt::try_init();
     let mut server = start_rejoin_capture_server(policy(|_| JoinOutcome::Accept), None).await;
     server.require_token("token-1");
     let (provider, controls) =
-        RotatingAuthProvider::new("agent-auth-empty-headers", "office-auth-empty-headers");
+        RotatingAuthProvider::new("agent-panic-headers", "office-panic-headers");
     let mut agent = AsyncSmcpAgent::new(provider, default_config());
 
     agent.connect(&server.url).await.expect("connect agent");
     let initial = server.next_connect().await;
     assert_eq!(initial.route.as_deref(), Some("route-1"));
     agent
-        .join_office("agent-auth-empty-headers")
+        .join_office("agent-panic-headers")
+        .await
+        .expect("initial join");
+    let _ = server.next_join().await;
+
+    controls.generation.store(2, Ordering::SeqCst);
+    controls.panic_next.store(true, Ordering::SeqCst);
+    // 关闭 token 校验，让 fail-closed 的空 auth 进入 namespace 以观测 headers。
+    server.allow_any_token();
+    server.force_network_disconnect();
+
+    let panic_attempt = server.next_connect().await;
+    assert_eq!(
+        panic_attempt.auth,
+        json!({}),
+        "panic fallback must fail closed on auth"
+    );
+    assert!(
+        panic_attempt.route.is_none(),
+        "panic fallback MUST clear previous opening headers; server still received {:?}",
+        panic_attempt.route
+    );
+    let _ = server.next_join().await;
+    wait_until(
+        || agent.office_membership() == joined("office-panic-headers"),
+        "membership restored on the fail-closed panic attempt",
+    )
+    .await;
+
+    // 恢复后：下一轮重连重新下发当前 headers（空→非空）。
+    server.require_token("token-2");
+    server.force_network_disconnect();
+    let recovered = server.next_connect().await;
+    assert_eq!(recovered.auth["token"], "token-2");
+    assert_eq!(
+        recovered.route.as_deref(),
+        Some("route-2"),
+        "a later reconnect must re-add the current provider headers after a cleared generation"
+    );
+    let _ = server.next_join().await;
+    wait_until(
+        || agent.office_membership() == joined("office-panic-headers"),
+        "membership restored after headers were re-added",
+    )
+    .await;
+
+    server.shutdown();
+}
+
+/// #312（follow-up #309）：provider 返回空 headers 时，自动重连必须清空旧 opening headers。
+///
+/// 服务端从 `req_parts().headers` 实收断言 `x-route` **不存在**（不是只断言客户端未发送）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_clears_opening_headers_when_provider_returns_empty() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let mut server = start_rejoin_capture_server(policy(|_| JoinOutcome::Accept), None).await;
+    server.require_token("token-1");
+    let (provider, controls) =
+        RotatingAuthProvider::new("agent-clear-headers", "office-clear-headers");
+    let mut agent = AsyncSmcpAgent::new(provider, default_config());
+
+    agent.connect(&server.url).await.expect("connect agent");
+    let initial = server.next_connect().await;
+    assert_eq!(
+        initial.route.as_deref(),
+        Some("route-1"),
+        "first connect must carry the provider header"
+    );
+    agent
+        .join_office("agent-clear-headers")
         .await
         .expect("initial join");
     let _ = server.next_join().await;
@@ -1251,15 +1325,15 @@ async fn reconnect_keeps_previous_opening_headers_when_provider_returns_empty_kn
         reconnect.auth["token"], "token-1",
         "auth stays valid in this scenario"
     );
-    assert_eq!(
-        reconnect.route.as_deref(),
-        Some("route-1"),
-        "known upstream limitation: ReconnectSettings cannot clear opening headers; tracked as a follow-up"
+    assert!(
+        reconnect.route.is_none(),
+        "a reconnect with empty provider headers must clear the previous opening headers; server still received {:?}",
+        reconnect.route
     );
     let _ = server.next_join().await;
     wait_until(
-        || agent.office_membership() == joined("office-auth-empty-headers"),
-        "office membership restored while headers remain from the previous generation",
+        || agent.office_membership() == joined("office-clear-headers"),
+        "office membership restored after headers were cleared",
     )
     .await;
 

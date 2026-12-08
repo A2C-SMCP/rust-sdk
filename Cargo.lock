@@ -5241,9 +5241,9 @@ dependencies = [
 
 [[package]]
 name = "tf-rust-engineio"
-version = "0.9.3"
+version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a399999f9ee32189714628d02c3b554ac0a19a7428bf3af383f4b8ec8ceb7c73"
+checksum = "e46f875015c43cf6372d6c78ef1f0b98ebb096f4b011c176f174de8cae24d223"
 dependencies = [
  "adler32",
  "async-stream",
@@ -5265,9 +5265,9 @@ dependencies = [
 
 [[package]]
 name = "tf-rust-socketio"
-version = "0.9.3"
+version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61005cdd79fb705b488f856df35678191f615d34c7f24c0748bfa529c40b5d4a"
+checksum = "b4e0d42c8c570698593a94924b3d4738b811e4bb908bc1bb1bea8dc94f576750"
 dependencies = [
  "adler32",
  "async-stream",
