@@ -59,6 +59,55 @@ pub enum McpChangeKind {
     ResourceUpdated { uri: String },
 }
 
+/// SKILL 枚举失败分类（#308）。仅 SDK-local 部分失败诊断，**不**进 wire / 协议错误码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SkillEnumerationErrorCategory {
+    /// server 未声明 `resources` capability（权威：该 source 无 SKILL）/ capability not declared.
+    MissingResourcesCapability,
+    /// 连接 / 传输错误 / connection or transport error.
+    Connection,
+    /// 认证 / 授权失败 / authentication or authorization failure.
+    Authentication,
+    /// 协议/JSON-RPC 错误 / protocol or JSON-RPC error.
+    Protocol,
+    /// 枚举超时 / enumeration timed out.
+    Timeout,
+    /// 翻页未终止（超过上限）/ non-terminating cursor (page cap exceeded).
+    CursorExhausted,
+    /// 其它 / other.
+    Other,
+}
+
+/// 单 server 的 SKILL 枚举结果（#308）。失败**不**构成权威空集。
+#[derive(Debug, Clone)]
+pub enum SkillServerEnumerationOutcome {
+    /// 成功完成的全量 `skill://` 列表（移除权威）/ successfully completed full list (removal authority).
+    Resources(Vec<Resource>),
+    /// 未声明 `resources` capability（权威空集）/ capability absent (authoritative empty).
+    NoResourcesCapability,
+    /// 枚举失败/超时（保留既有 active refs）/ enumeration failed (retain existing active refs).
+    Failed {
+        category: SkillEnumerationErrorCategory,
+        message: String,
+    },
+}
+
+/// 单个 server 的枚举归属。
+#[derive(Debug, Clone)]
+pub struct SkillServerEnumeration {
+    pub bundle_id: BundleId,
+    pub outcome: SkillServerEnumerationOutcome,
+}
+
+/// 一轮 SKILL 枚举报告（#308）/ one SKILL enumeration report.
+#[derive(Debug, Clone, Default)]
+pub struct SkillEnumerationReport {
+    pub servers: Vec<SkillServerEnumeration>,
+    pub servers_attempted: usize,
+}
+
 /// 携带来源 server 身份的 MCP 变化通知 / An MCP change notification tagged with its origin server。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerNotification {
