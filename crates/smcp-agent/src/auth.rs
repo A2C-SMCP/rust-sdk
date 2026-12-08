@@ -88,14 +88,18 @@ pub trait AuthProvider: Send + Sync {
     ///
     /// 与 [`Self::get_connection_auth`] 相同：首次连接前一次、每次自动重连尝试前同步重新求值；
     /// 必须线程安全、快速、非阻塞、不 panic，禁止回调同一 Agent/Client 或等待本连接响应。
-    /// 返回非空集合会**整体替换**开场 headers；返回空集合时底层无法表达「清除」，上一次的值会被
-    /// 保留（上游 API 限制；v0.5.2 架构裁决接受该残余）。非法 header 名/值会被脱敏记录并跳过，
-    /// 不会 panic。
+    /// 返回集合是重连开场 headers 的**完整权威**：非空时整体替换，空集合时**清空**旧 headers
+    /// （#312）。非法 header 名/值会被脱敏记录并跳过，不会 panic。
+    ///
+    /// headers 求值期 panic 与 auth 走**同一兜底**：本次重连不发送任何 opening headers，下一次
+    /// 尝试重新求值；panic payload 同样经全局 panic hook 输出，不得携带 secret。
     ///
     /// Same invocation contract as [`Self::get_connection_auth`] (thread-safe, fast,
-    /// non-blocking, non-panicking, no re-entrant calls). A non-empty result fully replaces the
-    /// opening headers on reconnect; an empty result cannot clear the previous set (upstream
-    /// limitation accepted for v0.5.2).
+    /// non-blocking, non-panicking, no re-entrant calls). The returned map is the complete
+    /// authority for reconnect opening headers: non-empty replaces them wholesale, empty clears
+    /// the previous set (#312). A panic while evaluating headers is caught by the same guard:
+    /// this reconnect sends no opening headers at all and the next attempt re-evaluates; the
+    /// payload still goes through the global panic hook — never include secrets.
     fn get_connection_headers(&self) -> HashMap<String, String> {
         HashMap::new()
     }

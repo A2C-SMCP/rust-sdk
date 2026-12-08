@@ -82,10 +82,14 @@ fn build_reconnect_plan(provider: &dyn AuthProvider, had_auth: &mut bool) -> Rec
 }
 
 /// 把求值结果写入 tf 的 `ReconnectSettings`。
+///
+/// #312：先用 `clear_opening_headers()` 清空旧集合，再逐 key 添加——provider 当前值（含空集合）
+/// 是本次重连的完整权威，不沿用首连或上一轮 headers。
 fn apply_reconnect_plan(mut settings: ReconnectSettings, plan: ReconnectPlan) -> ReconnectSettings {
     if let Some(auth) = plan.auth {
         settings.auth(auth);
     }
+    settings.clear_opening_headers();
     for (name, value) in plan.headers {
         settings.opening_header(name, value);
     }
@@ -286,8 +290,8 @@ impl SocketIoTransport {
     /// - provider 方法在 tf-rust-socketio 的 reader task 上**同步**执行：必须快速、非阻塞、不 panic；
     ///   panic 会被兜底为 fail-closed settings，但依赖它属于缺陷而非正常路径。
     /// - provider 返回 `None` auth 时发送空 auth dict（fail-closed，绝不回放旧凭据）。
-    /// - tf 的 `ReconnectSettings` 无法**清除**空 headers：provider 返回空集合时上一次的 headers 会被
-    ///   保留（上游 API 限制，架构裁决 v0.5.2 接受该残余）。返回非空 headers 会**整体替换**开场 headers。
+    /// - headers 以 provider 当前集合为权威：每次重连先 `clear_opening_headers()` 再逐 key 添加，
+    ///   空集合会**清空**旧开场 headers，非空集合会整体替换；不沿用首连或上一轮 headers。
     pub(crate) async fn connect_with_handlers_and_lifecycle_and_auth_provider(
         url: &str,
         namespace: &str,
@@ -521,6 +525,9 @@ impl SocketIoTransport {
                         if had_auth {
                             settings.auth(serde_json::json!({}));
                         }
+                        // #312：panic 兜底同样以「无 headers」为权威，清空上一轮的路由头，
+                        // 避免 provider 恢复前每次 panic 重连都回放已撤销的 headers。
+                        settings.clear_opening_headers();
                         settings
                     }
                 };
