@@ -790,6 +790,8 @@ struct RotatingControls {
     last_generation: Arc<AtomicUsize>,
     /// 下一次 `get_connection_auth` 注入 panic（模拟 provider 内部异常）。
     panic_next: Arc<AtomicBool>,
+    /// 下一次 `get_connection_headers` 注入 panic（验证 headers 求值期兜底）。
+    panic_headers_next: Arc<AtomicBool>,
     /// false 时 `get_connection_headers` 返回空（验证 #312 空集合清空旧 headers）。
     headers_enabled: Arc<AtomicBool>,
     /// true 时 `get_connection_headers` 额外返回一个非法 header（验证 N3 预校验）。
@@ -805,6 +807,7 @@ struct RotatingAuthProvider {
     auth_samples: Arc<AtomicUsize>,
     last_generation: Arc<AtomicUsize>,
     panic_next: Arc<AtomicBool>,
+    panic_headers_next: Arc<AtomicBool>,
     headers_enabled: Arc<AtomicBool>,
     invalid_header: Arc<AtomicBool>,
     auth_none: Arc<AtomicBool>,
@@ -816,6 +819,7 @@ impl RotatingAuthProvider {
         let auth_samples = Arc::new(AtomicUsize::new(0));
         let last_generation = Arc::new(AtomicUsize::new(0));
         let panic_next = Arc::new(AtomicBool::new(false));
+        let panic_headers_next = Arc::new(AtomicBool::new(false));
         let headers_enabled = Arc::new(AtomicBool::new(true));
         let invalid_header = Arc::new(AtomicBool::new(false));
         let auth_none = Arc::new(AtomicBool::new(false));
@@ -829,6 +833,7 @@ impl RotatingAuthProvider {
                 auth_samples: Arc::clone(&auth_samples),
                 last_generation: Arc::clone(&last_generation),
                 panic_next: Arc::clone(&panic_next),
+                panic_headers_next: Arc::clone(&panic_headers_next),
                 headers_enabled: Arc::clone(&headers_enabled),
                 invalid_header: Arc::clone(&invalid_header),
                 auth_none: Arc::clone(&auth_none),
@@ -838,6 +843,7 @@ impl RotatingAuthProvider {
                 auth_samples,
                 last_generation,
                 panic_next,
+                panic_headers_next,
                 headers_enabled,
                 invalid_header,
                 auth_none,
@@ -865,6 +871,9 @@ impl AuthProvider for RotatingAuthProvider {
     }
 
     fn get_connection_headers(&self) -> HashMap<String, String> {
+        if self.panic_headers_next.swap(false, Ordering::SeqCst) {
+            panic!("RotatingAuthProvider: injected headers panic (test)");
+        }
         let generation = self.generation.load(Ordering::SeqCst);
         if self.invalid_header.load(Ordering::SeqCst) {
             return HashMap::from([
@@ -1286,6 +1295,68 @@ async fn provider_panic_fails_closed_clears_headers_and_later_readds() {
     wait_until(
         || agent.office_membership() == joined("office-panic-headers"),
         "membership restored after headers were re-added",
+    )
+    .await;
+
+    server.shutdown();
+}
+
+/// #312：headers 求值期 panic 必须被同一兜底捕获——本次重连不发送任何 opening headers
+/// （不能回放旧 x-route），下一次尝试重新求值并恢复。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_headers_panic_fails_closed_without_stale_headers() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let mut server = start_rejoin_capture_server(policy(|_| JoinOutcome::Accept), None).await;
+    server.require_token("token-1");
+    let (provider, controls) =
+        RotatingAuthProvider::new("agent-panic-headers-eval", "office-panic-headers-eval");
+    let mut agent = AsyncSmcpAgent::new(provider, default_config());
+
+    agent.connect(&server.url).await.expect("connect agent");
+    let initial = server.next_connect().await;
+    assert_eq!(initial.route.as_deref(), Some("route-1"));
+    agent
+        .join_office("agent-panic-headers-eval")
+        .await
+        .expect("initial join");
+    let _ = server.next_join().await;
+
+    controls.generation.store(2, Ordering::SeqCst);
+    controls.panic_headers_next.store(true, Ordering::SeqCst);
+    server.allow_any_token();
+    server.force_network_disconnect();
+
+    let panic_attempt = server.next_connect().await;
+    assert_eq!(
+        panic_attempt.auth,
+        json!({}),
+        "headers panic fallback must fail closed on auth"
+    );
+    assert!(
+        panic_attempt.route.is_none(),
+        "headers panic fallback MUST not send any opening headers; server still received {:?}",
+        panic_attempt.route
+    );
+    let _ = server.next_join().await;
+    wait_until(
+        || agent.office_membership() == joined("office-panic-headers-eval"),
+        "membership restored on the headers-panic fail-closed attempt",
+    )
+    .await;
+
+    server.require_token("token-2");
+    server.force_network_disconnect();
+    let recovered = server.next_connect().await;
+    assert_eq!(recovered.auth["token"], "token-2");
+    assert_eq!(
+        recovered.route.as_deref(),
+        Some("route-2"),
+        "the next attempt must re-evaluate headers after the panic"
+    );
+    let _ = server.next_join().await;
+    wait_until(
+        || agent.office_membership() == joined("office-panic-headers-eval"),
+        "membership restored after headers re-evaluation",
     )
     .await;
 
