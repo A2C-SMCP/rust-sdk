@@ -395,6 +395,29 @@ fn strip_path_root_prefixes(path: &str) -> &str {
     }
 }
 
+/// plugin id（`<plugin>@<marketplace>`）展示值：按首个 `@` 拆两段分别脱敏。
+///
+/// plugin 段对任意解码形态的 `:`/`@` fail-closed（无 host 的 `user:pass` 片段也属凭据）；
+/// marketplace 段走名字漏斗。无 `@` 时整值走名字漏斗（与 python `redact_plugin_id_for_display` 同口径，
+/// 保留可读 plugin 名）。
+pub(crate) fn redact_plugin_id_for_display(pid: &str) -> String {
+    match pid.split_once('@') {
+        Some((plugin, marketplace)) => {
+            let scrubbed = scrub_diagnostic_chars(plugin);
+            let plugin_shown =
+                if decode_chain_any(&scrubbed, |form| form.contains(':') || form.contains('@')) {
+                    REDACTED_GIT_SOURCE.to_string()
+                } else {
+                    scrubbed
+                };
+            let marketplace_shown =
+                scrub_diagnostic_chars(&untrusted_name_for_display(marketplace));
+            format!("{plugin_shown}@{marketplace_shown}")
+        }
+        None => scrub_diagnostic_chars(&untrusted_name_for_display(pid)),
+    }
+}
+
 /// serde 错误消息 → reason 展示值（`{prefix}: {error}` 形态）。
 ///
 /// serde 把不可信值裸放进反引号；值内嵌反引号会破坏 token 配对（编码凭据被拆成两段逃过
@@ -605,19 +628,62 @@ fn reason_token_needs_redaction(shown: &str, raw: &str) -> bool {
     if decode_chain_has_credential_shape(authority) || decode_chain_has_credential_shape(rest) {
         return true;
     }
-    // authority 任一解码形态含 `:`（端口/伪 authority）时，回查原始 token authority 的 `@`
-    // （展示漏斗可能已剥掉字面 userinfo；编码 authority 的 `@` 不能随之静默放行）。
-    let authority_has_colon = credential_decode_forms(authority)
+    // 合法 bracket IPv6 authority：冒号是地址语法，不是 userinfo 信号（python #328 负对照）。
+    let Some(authority_host) = authority_host_for_colon_check(authority) else {
+        return false;
+    };
+    // authority 任一解码形态含 `:`（端口已剥）时，复核原始 token 的 authority 主体 + 完整 rest
+    // （path/query/fragment）。展示漏斗可能已剥掉字面 userinfo/query；跨段凭据形态
+    // （编码 `:` 在 authority、`@` 在 rest，如 `ssh://alice%3Ahunter2:22/x@example.com`）
+    // 合并后 `:` 先于 `@` 即 fail-closed。
+    let authority_has_colon = credential_decode_forms(authority_host)
         .iter()
         .any(|form| form.contains(':'));
     if !authority_has_colon {
         return false;
     }
     let raw_after = raw.find("://").map_or(raw, |index| &raw[index + 3..]);
-    let raw_authority = raw_after.split(['/', '?', '#']).next().unwrap_or_default();
-    credential_decode_forms(raw_authority)
-        .iter()
-        .any(|form| form.contains('@'))
+    let raw_authority_end = raw_after.find(['/', '?', '#']).unwrap_or(raw_after.len());
+    let raw_authority = &raw_after[..raw_authority_end];
+    let raw_rest = &raw_after[raw_authority_end..];
+    let merged = format!("{}{}", strip_numeric_port(raw_authority), raw_rest);
+    decode_chain_has_credential_shape(&merged)
+}
+
+/// authority 去端口后的主体；合法 bracket IPv6 literal 返回 `None`（冒号豁免）。
+fn authority_host_for_colon_check(authority: &str) -> Option<&str> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((literal, after)) = rest.split_once(']') else {
+            return Some(authority);
+        };
+        // `%zone` 后缀不参与 IPv6 地址解析。
+        let literal = literal.split('%').next().unwrap_or(literal);
+        let valid_ipv6 = literal.parse::<std::net::Ipv6Addr>().is_ok();
+        let port_ok = after.is_empty()
+            || after.strip_prefix(':').is_some_and(|port| {
+                !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+            });
+        if valid_ipv6 && port_ok {
+            return None;
+        }
+        return Some(authority);
+    }
+    Some(strip_numeric_port(authority))
+}
+
+/// 去掉 authority 末尾的纯数字端口（`host:8443` → `host`）。
+fn strip_numeric_port(authority: &str) -> &str {
+    match authority.rfind(':') {
+        Some(index)
+            if index + 1 < authority.len()
+                && authority[index + 1..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit()) =>
+        {
+            &authority[..index]
+        }
+        _ => authority,
+    }
 }
 
 /// 脱敏散文中的完整 Git source token；用于 Git stderr、公开错误等上游诊断文本。
@@ -1172,6 +1238,47 @@ mod tests {
         assert_eq!(
             sanitize_serde_error_reason("invalid MCP server config", "missing field `command`"),
             "invalid MCP server config: missing field `command`"
+        );
+    }
+
+    /// 架构师审查 🔴：URL 跨段凭据（编码 `:` 在 authority、`@` 在 rest）必须 fail-closed。
+    #[test]
+    fn reason_url_cross_segment_credentials_fail_closed() {
+        for raw in [
+            "ssh://alice%3Ahunter2:22/x@example.com",
+            "ssh://alice%3Ahunter2:22/x@example.com?redir=a%40b",
+            "ssh://alice%3Ahunter2:22/x@example.com#frag@a",
+            "git://alice%3Ahunter2:22/x@example.com",
+            "https://alice%3Ahunter2:443/x@example.com",
+            "https://example.com/team/alice%3Ahunter2/x@example.com",
+        ] {
+            let reason = format!("bad: {raw}");
+            let got = sanitize_settings_reason(&reason);
+            assert!(
+                !got.contains("hunter2") && !got.contains('%'),
+                "{raw} -> {got}"
+            );
+        }
+        // python #328 负对照：字面 userinfo + IPv6 + 端口 + query `@` → 保留 host/path。
+        let got = sanitize_settings_reason("bad: https://bob:t0ken@[::1]:8443/repo?x=a@b");
+        assert_eq!(got, "bad: https://[::1]:8443/repo");
+    }
+
+    /// plugin id 展示：按首个 `@` 拆两段，plugin 段对 `:`/`@` 形态 fail-closed，marketplace 段走名字漏斗。
+    #[test]
+    fn redact_plugin_id_for_display_splits_and_redacts() {
+        assert_eq!(redact_plugin_id_for_display("figma@acme"), "figma@acme");
+        assert_eq!(
+            redact_plugin_id_for_display("figma@alice%3Apw%40mp"),
+            "figma@<redacted-git-source>"
+        );
+        assert_eq!(
+            redact_plugin_id_for_display("alice%3Apw@acme"),
+            "<redacted-git-source>@acme"
+        );
+        assert_eq!(
+            redact_plugin_id_for_display("alice%3Apw%40host@acme"),
+            "<redacted-git-source>@acme"
         );
     }
 

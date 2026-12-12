@@ -29,6 +29,8 @@ use serde_json::{json, Map, Value};
 
 use crate::mcp_clients::model::BundleId;
 
+use crate::settings::redaction::{redact_plugin_id_for_display, untrusted_name_for_display};
+
 use super::{
     file_store, msg_dim, msg_err, ok_msg, print_json, resolved_settings, Confirm, EXIT_OK,
     EXIT_USER_ERROR,
@@ -474,14 +476,20 @@ pub fn plugin_list(
         let mut scopes: Vec<String> = records.iter().map(|r| scope_of(r).to_string()).collect();
         scopes.sort();
         scopes.dedup();
+        // #314：手编 ledger 的 pid / bundled server 名是展示面不可信值——输出前过漏斗
+        // （plugin id 按 `@` 两段拆分；bundled 名走名字漏斗）。
         let mut bundled: Vec<String> = records
             .iter()
-            .flat_map(|r| r.mcp_servers.iter().map(|b| b.as_str().to_string()))
+            .flat_map(|r| {
+                r.mcp_servers
+                    .iter()
+                    .map(|b| untrusted_name_for_display(b.as_str()))
+            })
             .collect();
         bundled.sort();
         bundled.dedup();
         rows.push(json!({
-            "id": pid,
+            "id": redact_plugin_id_for_display(pid),
             "enabled": enabled,
             "scopes": scopes,
             "bundledMcpServers": bundled,
@@ -519,6 +527,22 @@ pub fn plugin_list(
     EXIT_OK
 }
 
+/// `records` 序列化体中的 `mcpServers` 展示值过名字漏斗（手编 ledger 是不可信输入）。
+fn redact_record_mcp_servers(records: &mut Value) {
+    let Some(records) = records.as_array_mut() else {
+        return;
+    };
+    for record in records {
+        if let Some(servers) = record.get_mut("mcpServers").and_then(Value::as_array_mut) {
+            for server in servers {
+                if let Some(name) = server.as_str() {
+                    *server = Value::String(untrusted_name_for_display(name));
+                }
+            }
+        }
+    }
+}
+
 /// plugin 详情：scope / installPath / version / commitSha / enabled / bundledMcpServers / installedAt。
 pub fn plugin_info(
     home: &Path,
@@ -542,10 +566,16 @@ pub fn plugin_info(
     let enabled = enabled_plugins_view(cwd, env).get(plugin_id) == Some(&Value::Bool(true));
 
     if json_output {
-        print_json(&json!({ "id": plugin_id, "enabled": enabled, "records": records }));
+        let mut records_json = serde_json::to_value(&records).unwrap_or(Value::Null);
+        redact_record_mcp_servers(&mut records_json);
+        print_json(&json!({
+            "id": redact_plugin_id_for_display(plugin_id),
+            "enabled": enabled,
+            "records": records_json,
+        }));
         return EXIT_OK;
     }
-    println!("Plugin · {plugin_id}");
+    println!("Plugin · {}", redact_plugin_id_for_display(plugin_id));
     println!("  enabled: {}", if enabled { "✓" } else { "—" });
     let multi = records.len() > 1;
     for rec in &records {
@@ -562,7 +592,7 @@ pub fn plugin_info(
                 "  {prefix}bundledMcpServers: {}",
                 rec.mcp_servers
                     .iter()
-                    .map(|b| b.as_str())
+                    .map(|b| untrusted_name_for_display(b.as_str()))
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -695,6 +725,15 @@ mod tests {
         assert_eq!(split_plugin_id("figma"), None);
         assert_eq!(split_plugin_id("@acme"), None);
         assert_eq!(split_plugin_id("figma@"), None);
+    }
+
+    /// #314：`plugin info` 的 `records[].mcpServers` 展示值过名字漏斗（手编 ledger 不可信）。
+    #[test]
+    fn record_mcp_servers_display_is_redacted() {
+        let mut value = json!([{ "mcpServers": ["figma-mcp", "alice%3Apw%40host"] }]);
+        redact_record_mcp_servers(&mut value);
+        assert_eq!(value[0]["mcpServers"][0], "figma-mcp");
+        assert_eq!(value[0]["mcpServers"][1], "<redacted-git-source>");
     }
 
     #[test]

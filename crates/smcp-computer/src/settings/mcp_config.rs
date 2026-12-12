@@ -64,7 +64,7 @@ use crate::settings::config::snapshot::ProvenanceScope;
 use crate::settings::policy::{LINUX_MANAGED_DIR, MACOS_MANAGED_DIR, WINDOWS_MANAGED_DIR};
 use crate::settings::raw_write;
 use crate::settings::redaction::{
-    sanitize_serde_error_reason, sanitize_untrusted_value_for_reason,
+    sanitize_serde_error_reason, sanitize_source_path, sanitize_untrusted_value_for_reason,
 };
 use crate::settings::schema::{
     sanitize_settings_error_for_display, SettingsScope, SettingsValidationError,
@@ -247,7 +247,8 @@ fn err(
         scope,
         field: field.to_string(),
         reason: reason.to_string(),
-        source_path: source.map(String::from),
+        // #314：公共 load 边界同样走 source_path 漏斗（凭据形态整值 fail-closed，幂等）。
+        source_path: source.map(sanitize_source_path),
     }
 }
 
@@ -1188,6 +1189,28 @@ mod tests {
             "{reason}"
         );
         assert!(reason.contains("details redacted"), "{reason}");
+    }
+
+    /// #314：公共 `load_mcp_config_file` 的错误构造（`err`）同样净化 source_path。
+    #[test]
+    fn err_sanitizes_credential_shaped_source_path() {
+        let dirty = err(
+            SettingsScope::User,
+            "servers.x",
+            "r",
+            Some("/tmp/alice:pw@host/mcp.json"),
+        );
+        assert_eq!(dirty.source_path.as_deref(), Some("<redacted-git-source>"));
+        let clean = err(
+            SettingsScope::User,
+            "servers.x",
+            "r",
+            Some("/tmp/alice@corp/mcp.json"),
+        );
+        assert_eq!(
+            clean.source_path.as_deref(),
+            Some("/tmp/alice@corp/mcp.json")
+        );
     }
 
     #[test]

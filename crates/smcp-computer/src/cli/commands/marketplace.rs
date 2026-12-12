@@ -740,11 +740,13 @@ pub fn marketplace_migrate(
                             untrusted_name_for_display(name)
                         ));
                     }
+                    // #314：note/warning 是散文（可能含处置指令与 `:`/`@`），走散文漏斗；
+                    // 名字漏斗会把「冒号先于 @」的整条指令误判为凭据并整条占位。
                     for note in &report.notes {
-                        eprintln!("note: {}", untrusted_name_for_display(note));
+                        eprintln!("note: {}", redact_git_urls_in_text(note));
                     }
                     for warning in &report.warnings {
-                        eprintln!("warning: {}", untrusted_name_for_display(warning));
+                        eprintln!("warning: {}", redact_git_urls_in_text(warning));
                     }
                 }
                 if report.warnings.is_empty() {
@@ -952,7 +954,8 @@ fn emit_migration_report(
             );
         }
         for warning in &report.warnings {
-            eprintln!("warning: {}", untrusted_name_for_display(warning));
+            // #314：warning 是散文，走散文漏斗（名字漏斗会误伤含 `:`/`@` 的处置指令）。
+            eprintln!("warning: {}", redact_git_urls_in_text(warning));
         }
         if let Some(backup) = &report.backup {
             msg_dim(&format!(

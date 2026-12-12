@@ -135,18 +135,9 @@ pub(crate) fn sanitized_marketplace_error(
 }
 
 /// 保留 `extraKnownMarketplaces` 前缀，只对前缀之后的子串脱敏（前缀本身含 `.`，整体喂给 URL 脱敏器会
-/// 被误判为 scheme 的一部分）。前缀用常量，无法剥离时整段脱敏（fail-safe）。
+/// 被误判为 scheme 的一部分）。
 fn sanitize_marketplace_field(field: &str) -> String {
-    match field
-        .strip_prefix(FIELD_EXTRA_KNOWN_MARKETPLACES)
-        .and_then(|rest| rest.strip_prefix('.'))
-    {
-        Some(rest) => format!(
-            "{FIELD_EXTRA_KNOWN_MARKETPLACES}.{}",
-            sanitize_marketplace_text(rest)
-        ),
-        None => sanitize_marketplace_text(field),
-    }
+    sanitize_prefixed_name_field(field, &[FIELD_EXTRA_KNOWN_MARKETPLACES])
 }
 
 /// 不可信文本 → 诊断展示值：Git URL 凭据剥离 + 控制/格式字符替换为空格。
