@@ -1640,26 +1640,28 @@ async fn materialization_retry_attempts_accumulate_across_lazy_retries() {
     assert!(has_skill(&computer.get_skills().await, SKILL_NAME));
     let _ = wait_list_calls_stable(&client).await;
 
-    let (attempts_first, _) = computer
+    let (attempts_first, delay_first, _) = computer
         .mcp_skill_materialization_retry_probe("eshop")
         .expect("首次物化失败应记退避");
-    assert!(attempts_first >= 1);
+    assert_eq!(attempts_first, 1, "首次失败 attempts=1");
+    assert_eq!(delay_first, Duration::from_millis(30), "首次退避=base");
 
-    // 退避到期 → 惰性重试再次失败 → attempts 必须递增（而非重置回 1）。
+    // 退避到期 → 惰性重试再次失败 → attempts 必须递增、退避时长必须翻倍（确定性探针）。
     tokio::time::sleep(Duration::from_millis(50)).await;
     let before = client.list_calls();
     let _ = computer.get_skills_with_lazy_discovery().await;
     assert!(client.list_calls() > before, "退避到期后应重试");
-    let (attempts_second, remaining) = computer
+    let (attempts_second, delay_second, _) = computer
         .mcp_skill_materialization_retry_probe("eshop")
         .expect("第二次失败应记退避");
-    assert!(
-        attempts_second >= attempts_first + 1,
-        "连续失败 attempts 必须累计（{attempts_first} → {attempts_second}）"
+    assert_eq!(
+        attempts_second, 2,
+        "连续失败 attempts 必须累计（而非被重置回 1）"
     );
-    assert!(
-        remaining <= Duration::from_millis(60),
-        "第二次退避应约 2×base（≤60ms）: {remaining:?}"
+    assert_eq!(
+        delay_second,
+        Duration::from_millis(60),
+        "第二次退避必须翻倍（60ms），而非固定 base"
     );
     computer.shutdown().await.unwrap();
 }
@@ -1696,6 +1698,11 @@ async fn mixed_timeout_with_healthy_source_reports_partial_success() {
     computer.start_mcp_client(&slow_id).await.unwrap();
 
     let report = computer.refresh_mcp_skills().await;
+    // 钉住杀旧逻辑的关键前提：本轮 registry 未变化（旧逻辑仅凭 changed 判 AllServersFailed）。
+    assert!(
+        !report.registry_changed,
+        "本用例前提：registry 未变化（旧逻辑仅凭 changed 判 AllServersFailed）"
+    );
     assert_eq!(
         report.status,
         McpSkillRefreshStatus::PartialSuccess,

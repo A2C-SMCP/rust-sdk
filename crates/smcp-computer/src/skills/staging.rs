@@ -2253,10 +2253,16 @@ fn uri_leaf(uri: &str) -> &str {
 /// 非法 leaf（空 / `.` / `..`）的健康 source 不应被降级或退避。
 pub(crate) fn has_materializable_skill_roots(resources: &[McpResource]) -> bool {
     let (roots, _covered) = partition_roots(resources);
-    roots.iter().any(|res| {
-        let leaf = uri_leaf(res.uri.as_str());
-        !leaf.is_empty() && leaf != "." && leaf != ".."
-    })
+    roots
+        .iter()
+        .any(|res| is_safe_root_leaf(uri_leaf(res.uri.as_str())))
+}
+
+/// SKILL 根 URI 的 leaf 是否可安全用作 staging 目录名（拒绝空 leaf 与 `.`/`..`，
+/// 防畸形 URI 把落点/删除面放大到父目录）。staging 主循环与
+/// [`has_materializable_skill_roots`] 共用同一规则（#318，避免两处分叉）。
+fn is_safe_root_leaf(leaf: &str) -> bool {
+    !leaf.is_empty() && leaf != "." && leaf != ".."
 }
 
 /// 真前缀归属：`uri` 位于 `root_uri` 之下（以 `root_uri + "/"` 为界，全 URI 串口径）。
@@ -2604,7 +2610,7 @@ pub async fn stage_mcp_skills_from_resources(
             let root_uri = res.uri.as_str();
             let leaf = uri_leaf(root_uri);
             // 拒绝空 leaf 与 `.`/`..`（防畸形 URI 把落点/删除面放大到父目录）。
-            if leaf.is_empty() || leaf == "." || leaf == ".." {
+            if !is_safe_root_leaf(leaf) {
                 tracing::error!(
                     uri = root_uri,
                     "skill root URI has no safe path segment, skipped"

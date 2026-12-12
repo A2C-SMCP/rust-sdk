@@ -2742,12 +2742,12 @@ impl<S: Session> Computer<S> {
         self.skill_refresher.inflight_waiter_count()
     }
 
-    /// #318（测试接缝）：物化退避状态探针 `(attempts, 剩余退避时间)`。
+    /// #318（测试接缝）：物化退避状态探针 `(attempts, 本次退避时长, 剩余退避时间)`。
     #[doc(hidden)]
     pub fn mcp_skill_materialization_retry_probe(
         &self,
         bundle_id: &str,
-    ) -> Option<(u32, std::time::Duration)> {
+    ) -> Option<(u32, std::time::Duration, std::time::Duration)> {
         self.skill_refresher.materialization_retry_probe(bundle_id)
     }
 

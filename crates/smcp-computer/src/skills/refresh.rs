@@ -176,10 +176,12 @@ impl McpSkillRefreshReport {
     }
 }
 
-/// 物化失败退避状态（#318）：`attempts` 连续失败次数，`next_attempt_at` 下次允许惰性重试的时刻。
+/// 物化失败退避状态（#318）：`attempts` 连续失败次数，`next_attempt_at` 下次允许惰性重试的时刻，
+/// `delay` 为本次排程的退避时长（确定性测试探针）。
 struct MaterializationRetry {
     attempts: u32,
     next_attempt_at: Instant,
+    delay: Duration,
 }
 
 /// per-source 惰性首装 in-flight 记录（#318）：`done` 为 level-triggered 完成信号。
@@ -353,12 +355,14 @@ impl McpSkillRefresher {
             .get(bundle_id)
             .map_or(0, |retry| retry.attempts)
             + 1;
-        let next_attempt_at = Instant::now() + retry_delay(base, attempts);
+        let delay = retry_delay(base, attempts);
+        let next_attempt_at = Instant::now() + delay;
         state.materialization_retry.insert(
             bundle_id.to_string(),
             MaterializationRetry {
                 attempts,
                 next_attempt_at,
+                delay,
             },
         );
     }
@@ -410,12 +414,18 @@ impl McpSkillRefresher {
             .sum()
     }
 
-    /// 物化退避状态探针（测试接缝）：`(attempts, 距下次允许重试的剩余时间)`。
-    pub(crate) fn materialization_retry_probe(&self, bundle_id: &str) -> Option<(u32, Duration)> {
+    /// 物化退避状态探针（测试接缝）：`(attempts, 本次退避时长, 距下次允许重试的剩余时间)`。
+    ///
+    /// `delay` 是确定性值（不受调度抖动影响），用于自证指数增长；`remaining` 仅供调试。
+    pub(crate) fn materialization_retry_probe(
+        &self,
+        bundle_id: &str,
+    ) -> Option<(u32, Duration, Duration)> {
         let state = self.state.lock().expect("skill refresh state poisoned");
         let retry = state.materialization_retry.get(bundle_id)?;
         Some((
             retry.attempts,
+            retry.delay,
             retry
                 .next_attempt_at
                 .saturating_duration_since(Instant::now()),
@@ -881,22 +891,8 @@ impl McpSkillRefresher {
                     .iter()
                     .filter(|server| matches!(server.outcome, McpSkillServerOutcome::Superseded))
                     .count();
-                let status = if success == 0 && superseded > 0 {
-                    McpSkillRefreshStatus::Superseded
-                } else if success == 0 && failed > 0 {
-                    McpSkillRefreshStatus::AllServersFailed
-                } else if success == 0 && active_after > 0 {
-                    // 无 per-server 成功明细但 registry 仍有活跃 ref：结果不完整，不可报 SuccessEmpty。
-                    McpSkillRefreshStatus::Superseded
-                } else if success == 0 {
-                    McpSkillRefreshStatus::SuccessEmpty
-                } else if failed > 0 || superseded > 0 || changed {
-                    McpSkillRefreshStatus::PartialSuccess
-                } else if active_after == 0 {
-                    McpSkillRefreshStatus::SuccessEmpty
-                } else {
-                    McpSkillRefreshStatus::Success
-                };
+                let status =
+                    derive_refresh_status(success, failed, superseded, active_after, changed);
                 let report = McpSkillRefreshReport {
                     scope: scope_enum,
                     status,
@@ -1098,22 +1094,13 @@ impl McpSkillRefresher {
             .count();
         let materialization_failed = !staging.materialization_failures.is_empty();
 
-        let status = if success == 0 && superseded > 0 {
-            McpSkillRefreshStatus::Superseded
-        } else if success == 0 && failed > 0 {
-            McpSkillRefreshStatus::AllServersFailed
-        } else if success == 0 && active_skill_count > 0 {
-            // 无 per-server 成功明细但 registry 仍有活跃 ref：结果不完整，不报 SuccessEmpty。
-            McpSkillRefreshStatus::Superseded
-        } else if success == 0 {
-            McpSkillRefreshStatus::SuccessEmpty
-        } else if failed > 0 || superseded > 0 || materialization_failed {
-            McpSkillRefreshStatus::PartialSuccess
-        } else if active_skill_count == 0 {
-            McpSkillRefreshStatus::SuccessEmpty
-        } else {
-            McpSkillRefreshStatus::Success
-        };
+        let status = derive_refresh_status(
+            success,
+            failed,
+            superseded,
+            active_skill_count,
+            materialization_failed,
+        );
 
         let report = McpSkillRefreshReport {
             scope: scope_enum,
@@ -1190,6 +1177,36 @@ impl McpSkillRefresher {
             }
             let _ = this.orphan_bundle_and_notify(bundle_id.as_str()).await;
         });
+    }
+}
+
+/// #318：刷新整体状态统一推导（主路径与 staging 超时路径共用，避免两处分叉——上轮
+/// `AllServersFailed` 误报正是分叉产物）。
+///
+/// - `incomplete`：主路径传「存在物化失败」，超时路径传「registry 已部分变化」。
+/// - `active_count`：作用域内活跃 ref 数（无成功明细时用于区分 Superseded / SuccessEmpty）。
+fn derive_refresh_status(
+    success: usize,
+    failed: usize,
+    superseded: usize,
+    active_count: usize,
+    incomplete: bool,
+) -> McpSkillRefreshStatus {
+    if success == 0 && superseded > 0 {
+        McpSkillRefreshStatus::Superseded
+    } else if success == 0 && failed > 0 {
+        McpSkillRefreshStatus::AllServersFailed
+    } else if success == 0 && active_count > 0 {
+        // 无 per-server 成功明细但 registry 仍有活跃 ref：结果不完整，不报 SuccessEmpty。
+        McpSkillRefreshStatus::Superseded
+    } else if success == 0 {
+        McpSkillRefreshStatus::SuccessEmpty
+    } else if failed > 0 || superseded > 0 || incomplete {
+        McpSkillRefreshStatus::PartialSuccess
+    } else if active_count == 0 {
+        McpSkillRefreshStatus::SuccessEmpty
+    } else {
+        McpSkillRefreshStatus::Success
     }
 }
 
