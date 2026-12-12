@@ -74,6 +74,9 @@ pub enum SkillEnumerationErrorCategory {
     Protocol,
     /// 枚举超时 / enumeration timed out.
     Timeout,
+    /// 枚举成功但物化未在总预算内完成（#318；既有 refs 保留并进入退避）/
+    /// enumeration succeeded but materialization exceeded the total budget.
+    MaterializationTimeout,
     /// 翻页未终止（超过上限）/ non-terminating cursor (page cap exceeded).
     CursorExhausted,
     /// 其它 / other.

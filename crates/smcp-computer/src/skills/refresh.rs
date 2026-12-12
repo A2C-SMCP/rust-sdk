@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -184,6 +184,8 @@ struct MaterializationRetry {
 /// per-source 惰性首装 in-flight 记录（#318）：`done` 为 level-triggered 完成信号。
 struct InflightRefresh {
     done: CancellationToken,
+    /// 加入该 in-flight 的等待方数量（测试接缝；不参与判定）。
+    waiters: AtomicUsize,
 }
 
 /// per-source 惰性首装 in-flight 守卫：任务结束（正常 / panic / abort）时移除登记并兑现完成信号。
@@ -365,10 +367,12 @@ impl McpSkillRefresher {
     fn register_lazy(&self, bundle_id: &str) -> (Arc<InflightRefresh>, bool) {
         let mut state = self.state.lock().expect("skill refresh state poisoned");
         if let Some(existing) = state.inflight.get(bundle_id) {
+            existing.waiters.fetch_add(1, Ordering::Relaxed);
             return (Arc::clone(existing), false);
         }
         let entry = Arc::new(InflightRefresh {
             done: CancellationToken::new(),
+            waiters: AtomicUsize::new(0),
         });
         state
             .inflight
@@ -383,6 +387,16 @@ impl McpSkillRefresher {
             .expect("skill refresh state poisoned")
             .inflight
             .len()
+    }
+
+    /// 当前 in-flight 惰性首装的等待方总数（测试接缝；消除固定 sleep）。
+    pub(crate) fn inflight_waiter_count(&self) -> usize {
+        let state = self.state.lock().expect("skill refresh state poisoned");
+        state
+            .inflight
+            .values()
+            .map(|entry| entry.waiters.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// 活跃但尚未权威枚举、且不在物化退避窗口内的 source（惰性首装触发面）。
@@ -691,6 +705,12 @@ impl McpSkillRefresher {
             }
         }
 
+        // #318：本轮实际有 SKILL 待物化的 source（staging 超时只归因/退避这些 source，
+        // 不惩罚无资源的健康 source）。
+        let bundles_with_pairs: HashSet<String> = pairs
+            .iter()
+            .map(|(bundle_id, _)| bundle_id.clone())
+            .collect();
         let gate = GenerationGate {
             refresher: self,
             snapshot: generation_snapshot.clone(),
@@ -751,24 +771,30 @@ impl McpSkillRefresher {
                     self.mark_dirty();
                 }
                 // #318：物化未完成（超时）同样进入退避——否则每次 `get_skills` 都会再触发一轮
-                // 长物化。仅记录生成代际未变的权威 source（旧代失败不污染新代）。
-                for bundle_id in &authoritative {
+                // 长物化。只归因/退避**本轮有 SKILL 待物化**的权威 source（无资源的健康 source
+                // 不受牵连），且仅限生成代际未变的 source（旧代失败不污染新代）。
+                for bundle_id in authoritative.intersection(&bundles_with_pairs) {
                     if generation_snapshot.get(bundle_id).copied().unwrap_or(0)
                         == self.generation_of(bundle_id)
                     {
+                        self.clear_enumerated(bundle_id);
                         self.record_materialization_failure(bundle_id);
                     }
                 }
                 let mut servers: Vec<McpSkillServerRefresh> = servers
                     .into_iter()
                     .map(|mut server| {
-                        if matches!(
-                            server.outcome,
-                            McpSkillServerOutcome::Success { .. }
-                                | McpSkillServerOutcome::NoResourcesCapability
-                        ) {
+                        if bundles_with_pairs.contains(server.bundle_id.as_str())
+                            && matches!(
+                                server.outcome,
+                                McpSkillServerOutcome::Success { .. }
+                                    | McpSkillServerOutcome::NoResourcesCapability
+                            )
+                        {
+                            // 物化阶段超时（枚举本身已完成）：使用独立 category，诊断落
+                            // McpSkillMaterializationFailed，避免误报枚举失败。
                             server.outcome = McpSkillServerOutcome::Failed {
-                                category: SkillEnumerationErrorCategory::Timeout,
+                                category: SkillEnumerationErrorCategory::MaterializationTimeout,
                                 message: "SKILL materialization timed out".to_string(),
                             };
                         }
@@ -905,8 +931,9 @@ impl McpSkillRefresher {
         }
 
         // 权威成功的 source：无物化失败 → 标记已枚举；有失败 → 进入惰性重试退避（#318）。
-        // 失败仍保持未枚举：静态 provider 不会补发 list_changed，必须让后续触发继续重试该 source；
-        // 退避只限制重试频率，不阻断恢复窗口（到期后的下一次 `get_skills` 会重试）。
+        // 失败必须保持「未枚举」：静态 provider 不会补发 list_changed，必须让后续触发继续重试该
+        // source；退避只限制重试频率，不阻断恢复窗口（到期后的下一次 `get_skills` 会重试）。
+        // 注意：已枚举 source 的后续物化失败也要清枚举，否则惰性路径短路、退避成为死状态。
         for bundle_id in &authoritative {
             if staging.skipped_stale_bundles.contains(bundle_id.as_str())
                 || generation_snapshot.get(bundle_id).copied().unwrap_or(0)
@@ -919,6 +946,8 @@ impl McpSkillRefresher {
                 .iter()
                 .any(|failure| failure.bundle_id == *bundle_id);
             if has_materialization_failure {
+                // clear_enumerated 同时清退避 → 先清再记，保证本轮尝试计数连续。
+                self.clear_enumerated(bundle_id);
                 self.record_materialization_failure(bundle_id);
             } else {
                 self.mark_enumerated(bundle_id);
@@ -1107,6 +1136,15 @@ pub(crate) fn record_refresh_report_diagnostics(
     for server in &report.servers {
         let target = DiagnosticTarget::Bundle(server.bundle_id.clone());
         let failure = match &server.outcome {
+            McpSkillServerOutcome::Failed {
+                category: SkillEnumerationErrorCategory::MaterializationTimeout,
+                message,
+            } => Some((
+                DiagnosticCode::McpSkillMaterializationFailed,
+                format!("MCP SKILL materialization timed out: {message}"),
+                true, // retryable：下一次触发/显式刷新可重试
+                true, // transient：慢 provider 可能恢复
+            )),
             McpSkillServerOutcome::Failed { category, message } => Some((
                 DiagnosticCode::McpSkillRefreshFailed,
                 format!("MCP SKILL enumeration failed ({category:?}): {message}"),
@@ -1169,11 +1207,11 @@ fn materialization_failure_message(failures: &[McpSkillMaterializationFailure]) 
         .iter()
         .take(3)
         .map(|failure| {
-            let uri = failure
-                .uri
-                .strip_prefix("skill://")
-                .unwrap_or(failure.uri.as_str());
-            format!("{uri}: {}", failure.message)
+            format!(
+                "{}: {}",
+                skill_uri_for_diagnostic(&failure.uri),
+                failure.message
+            )
         })
         .collect::<Vec<_>>()
         .join("; ");
@@ -1184,8 +1222,32 @@ fn materialization_failure_message(failures: &[McpSkillMaterializationFailure]) 
     };
     format!(
         "MCP SKILL materialization failed for {total} resource(s); \
-         previous versions retained: {shown}{more}"
+         existing versions (if any) retained: {shown}{more}"
     )
+}
+
+/// 诊断文案中的 skill 资源展示串（#318）：
+///
+/// - 去掉 `skill://` scheme（`RuntimeDiagnostic::new` 的脱敏只放行 git 类 scheme，未知 scheme
+///   会被整体替换为占位符，无法定位）；
+/// - authority 含 `@`（userinfo 形态）→ fail-closed 为 `<redacted>`；
+/// - 剥离 query / fragment，避免 `?token=…` 原样进入诊断（去 scheme 后不再经过 URL 脱敏）。
+///
+/// 精确 URI 仍由报告 `McpSkillServerRefresh.materialization_failures` 承载。
+fn skill_uri_for_diagnostic(uri: &str) -> String {
+    let rest = uri.strip_prefix("skill://").unwrap_or(uri);
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let authority = if authority.contains('@') {
+        "<redacted>"
+    } else {
+        authority
+    };
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    if path.is_empty() {
+        authority.to_string()
+    } else {
+        format!("{authority}/{path}")
+    }
 }
 
 /// 代际守卫：finalize 写锁内同步比较快照 / generation gate checked synchronously under registry write.
@@ -1228,5 +1290,25 @@ mod tests {
             retry_delay(base, u32::MAX),
             MCP_SKILL_MATERIALIZATION_RETRY_MAX
         );
+    }
+
+    #[test]
+    fn skill_uri_for_diagnostic_strips_scheme_and_strips_query_fragment_userinfo() {
+        assert_eq!(
+            skill_uri_for_diagnostic("skill://eshop/greeter"),
+            "eshop/greeter"
+        );
+        // query/fragment 不得进入诊断（脱敏 choke point 对去 scheme 文本不再处理）。
+        assert_eq!(
+            skill_uri_for_diagnostic("skill://eshop/greeter?token=SECRET#frag"),
+            "eshop/greeter"
+        );
+        // userinfo 形态 fail-closed。
+        assert_eq!(
+            skill_uri_for_diagnostic("skill://alice:pw@host/greeter"),
+            "<redacted>/greeter"
+        );
+        // 非 skill scheme：只剥离 query/fragment；残留 `://` 仍由脱敏 choke point 兜底。
+        assert_eq!(skill_uri_for_diagnostic("other://x/y?z=1"), "other://x/y");
     }
 }

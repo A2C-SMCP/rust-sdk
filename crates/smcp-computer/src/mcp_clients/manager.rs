@@ -621,12 +621,7 @@ impl MCPServerManager {
     pub async fn remove_server_by_id(&self, bundle_id: &BundleId) -> Result<bool, ComputerError> {
         let lifecycle = self.lifecycle_lock(bundle_id);
         let _lifecycle_guard = lifecycle.lock().await;
-        let exists = self
-            .server_declarations
-            .read()
-            .await
-            .contains_key(bundle_id)
-            || self.servers_config.read().await.contains_key(bundle_id);
+        let exists = self.is_known_bundle(bundle_id).await;
         if !exists {
             self.refresh_structural_tool_routes().await?;
             return Ok(false);
@@ -789,13 +784,7 @@ impl MCPServerManager {
         let lifecycle = self.lifecycle_lock(bundle_id);
         let _lifecycle_guard = lifecycle.lock().await;
 
-        if !self
-            .server_declarations
-            .read()
-            .await
-            .contains_key(bundle_id)
-            && !self.servers_config.read().await.contains_key(bundle_id)
-        {
+        if !self.is_known_bundle(bundle_id).await {
             return Err(ComputerError::InvalidConfiguration(format!(
                 "Unknown server bundle_id: {bundle_id}"
             )));
@@ -1217,13 +1206,7 @@ impl MCPServerManager {
     {
         let lifecycle = self.lifecycle_lock(bundle_id);
         let _lifecycle_guard = lifecycle.lock().await;
-        if !self
-            .server_declarations
-            .read()
-            .await
-            .contains_key(bundle_id)
-            && !self.servers_config.read().await.contains_key(bundle_id)
-        {
+        if !self.is_known_bundle(bundle_id).await {
             return Err(ComputerError::InvalidConfiguration(format!(
                 "Unknown server bundle_id: {bundle_id}"
             )));

@@ -26,8 +26,8 @@ use smcp_computer::diagnostics::{DiagnosticCode, DiagnosticTarget};
 use smcp_computer::mcp_clients::model::{
     make_resource, BundleId, CallToolResult, ClientState, HealthCheckResult,
     HttpAuthenticationError, MCPClientError, MCPClientProtocol, MCPServerConfig,
-    MCPServerConnectionState, ReadResourceResult, Resource, ResourceContents, StdioServerConfig,
-    StdioServerParameters, Tool,
+    MCPServerConnectionState, McpChangeKind, McpServerNotification, ReadResourceResult, Resource,
+    ResourceContents, StdioServerConfig, StdioServerParameters, Tool,
 };
 use smcp_computer::skills::{McpSkillRefreshStatus, McpSkillServerOutcome};
 
@@ -50,16 +50,19 @@ struct FakeSkillClient {
     hold_list: AtomicBool,
     list_started: tokio::sync::Notify,
     release_list: tokio::sync::Notify,
-    /// #318：list future 被 drop（任务取消）时置真（由 [`ListDropFlag`] 写入）。
+    /// #318：list future 被 drop（任务取消）时置真（由 [`FutureDropFlag`] 写入）。
     list_dropped: Arc<AtomicBool>,
+    /// #318：`resources/read`（staging）开始/被 drop 的观测（shutdown-mid-staging 用例）。
+    read_started: tokio::sync::Notify,
+    read_dropped: Arc<AtomicBool>,
     /// #318：health check 失败且重连返回 `OAuthRequired`（health retire e2e）。
     connect_should_oauth: AtomicBool,
 }
 
-/// #318：list future 的 drop 观测器——future 在 await 点被取消时置位。
-struct ListDropFlag(Arc<AtomicBool>);
+/// #318：future 的 drop 观测器——future 在 await 点被取消时置位。
+struct FutureDropFlag(Arc<AtomicBool>);
 
-impl Drop for ListDropFlag {
+impl Drop for FutureDropFlag {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
     }
@@ -80,6 +83,8 @@ impl FakeSkillClient {
             list_started: tokio::sync::Notify::new(),
             release_list: tokio::sync::Notify::new(),
             list_dropped: Arc::new(AtomicBool::new(false)),
+            read_started: tokio::sync::Notify::new(),
+            read_dropped: Arc::new(AtomicBool::new(false)),
             connect_should_oauth: AtomicBool::new(false),
         }
     }
@@ -98,6 +103,14 @@ impl FakeSkillClient {
 
     fn list_dropped(&self) -> bool {
         self.list_dropped.load(Ordering::SeqCst)
+    }
+
+    async fn wait_read_started(&self) {
+        self.read_started.notified().await;
+    }
+
+    fn read_dropped(&self) -> bool {
+        self.read_dropped.load(Ordering::SeqCst)
     }
 
     fn set_connect_should_oauth(&self, should: bool) {
@@ -240,7 +253,7 @@ impl MCPClientProtocol for FakeSkillClient {
         self.list_calls.fetch_add(1, Ordering::SeqCst);
         if self.hold_list.load(Ordering::SeqCst) {
             // #318：hold 期间若 future 被取消（任务 abort / shutdown），DropFlag 置位。
-            let _drop_flag = ListDropFlag(Arc::clone(&self.list_dropped));
+            let _drop_flag = FutureDropFlag(Arc::clone(&self.list_dropped));
             self.list_started.notify_one();
             self.release_list.notified().await;
         }
@@ -275,6 +288,9 @@ impl MCPClientProtocol for FakeSkillClient {
         // 先取值再 await（不持 std MutexGuard 跨 await，保持 future: Send）。
         let read_delay = self.read_delays.lock().unwrap().get(&uri).copied();
         if let Some(delay_ms) = read_delay {
+            // #318：读 future 被取消（shutdown-mid-staging）时可观测。
+            let _drop_flag = FutureDropFlag(Arc::clone(&self.read_dropped));
+            self.read_started.notify_one();
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
         let body = self
@@ -839,6 +855,22 @@ async fn partial_registration_then_staging_timeout_notifies() {
         wait_until(|| async { computer.skill_settlement_pending() }).await,
         "部分注册超时后必须补发 SKILL 变化通知"
     );
+    // #318：物化阶段超时落物化诊断（不得误报为枚举失败）。
+    let snapshot = computer.status().await;
+    assert!(
+        snapshot.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == DiagnosticCode::McpSkillMaterializationFailed
+                && diagnostic.target == DiagnosticTarget::Bundle(bundle_id.clone())
+        }),
+        "staging 超时必须落 McpSkillMaterializationFailed 诊断"
+    );
+    assert!(
+        snapshot
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code != DiagnosticCode::McpSkillRefreshFailed),
+        "staging 超时不得误报枚举失败"
+    );
     computer.shutdown().await.unwrap();
 }
 
@@ -1246,6 +1278,52 @@ async fn materialization_failure_records_degraded_diagnostic_and_clears_on_recov
     computer.shutdown().await.unwrap();
 }
 
+/// #318：eager 预算超时兜底记枚举码前必须清物化码（两码互斥，反方向）。
+#[tokio::test]
+async fn eager_timeout_fallback_keeps_skill_diagnostics_mutually_exclusive() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    client.add_bad_skill("eshop", "broken");
+    let (computer, bundle_id) = boot_single(&td, client.clone()).await;
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    assert!(
+        wait_until(|| async {
+            computer
+                .status()
+                .await
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == DiagnosticCode::McpSkillMaterializationFailed)
+        })
+        .await,
+        "首次 start 应落物化失败诊断"
+    );
+
+    // restart 成功按族保留物化码；随后 eager 枚举超预算 → 兜底记枚举码前必须清物化码。
+    client.set_delay_ms(5000);
+    computer.restart_mcp_client(&bundle_id).await.unwrap();
+    let snapshot = computer.status().await;
+    let skill_codes: Vec<DiagnosticCode> = snapshot
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.target == DiagnosticTarget::Bundle(bundle_id.clone())
+                && matches!(
+                    diagnostic.code,
+                    DiagnosticCode::McpSkillRefreshFailed
+                        | DiagnosticCode::McpSkillMaterializationFailed
+                )
+        })
+        .map(|diagnostic| diagnostic.code)
+        .collect();
+    assert_eq!(
+        skill_codes,
+        vec![DiagnosticCode::McpSkillRefreshFailed],
+        "技能刷新两码必须互斥：超时兜底后只留枚举码"
+    );
+    computer.shutdown().await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // #318 — per-source single-flight + shutdown 取消（item 4）
 // ---------------------------------------------------------------------------
@@ -1268,8 +1346,11 @@ async fn concurrent_lazy_failures_merge_single_flight() {
     let second_task =
         tokio::spawn(async move { second.get_skills_with_lazy_discovery().await.len() });
     client.wait_list_started().await;
-    // 让第二个调用完成登记（同源等待者，不 spawn 第二个刷新）。
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // 等第二个调用登记为同源等待者（可观测 seam，替代固定 sleep）。
+    assert!(
+        wait_until(|| async { computer.mcp_skill_inflight_waiter_count() >= 1 }).await,
+        "第二个并发 get_skills 应登记为同源等待者"
+    );
     assert_eq!(
         computer.mcp_skill_inflight_refresh_count(),
         1,
@@ -1328,6 +1409,137 @@ async fn shutdown_cancels_inflight_lazy_refresh() {
         !has_staging_artifacts(&td.path().join("skills")),
         "取消后不得残留 .staging-* / .bak-*"
     );
+}
+
+/// #318：取消发生在 **staging 期间**（`resources/read` 持有中）——验证 shutdown 能中断物化，
+/// 且 RAII 临时目录被清理、已安装目录不受影响（使清理断言可证伪）。
+#[tokio::test]
+async fn shutdown_cancels_mid_staging_and_removes_temp_dirs() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    let (computer, bundle_id) = boot_single(&td, client.clone()).await;
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    assert!(wait_visible(&computer, SKILL_NAME).await);
+    let installed = computer
+        .get_skills()
+        .await
+        .iter()
+        .find(|skill| skill.name == SKILL_NAME)
+        .expect("技能应已注册")
+        .path
+        .clone();
+
+    // 触发一次重新物化并卡在 resources/read。
+    client.set_read_delay("skill://eshop/greeter/SKILL.md", 5000);
+    computer
+        .handle_mcp_notification(McpServerNotification {
+            server: bundle_id.clone(),
+            kind: McpChangeKind::ResourceListChanged,
+        })
+        .await;
+    client.wait_read_started().await;
+    assert!(
+        has_staging_artifacts(&td.path().join("skills")),
+        "staging 阶段应存在临时目录（清理断言的可证伪前提）"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), computer.shutdown())
+        .await
+        .expect("shutdown 不应被慢 read 阻塞")
+        .unwrap();
+    let dropped = tokio::time::timeout(Duration::from_secs(1), async {
+        while !client.read_dropped() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(
+        dropped,
+        "shutdown 后 1s 内必须取消 in-flight resources/read（staging future drop）"
+    );
+    let cleaned = tokio::time::timeout(Duration::from_secs(1), async {
+        while has_staging_artifacts(&td.path().join("skills")) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(cleaned, "取消后必须由 RAII 清理 .staging-* / .bak-*");
+    assert!(
+        std::path::Path::new(&installed).exists(),
+        "取消不得触碰已安装目录"
+    );
+}
+
+/// #318：已枚举 source 在后续刷新中物化失败必须清枚举 → 退避到期后惰性路径可自动重试
+/// （否则退避与 `retryable=true` 诊断都成为死状态）。
+#[tokio::test]
+async fn post_install_materialization_failure_retries_via_lazy() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    let computer = computer_with_retry_base(
+        &td,
+        {
+            let client = client.clone();
+            Arc::new(move |_| client.clone())
+        },
+        Duration::from_millis(30),
+    );
+    computer.boot_up().await.unwrap();
+    computer.add_or_update_server(stdio("eshop")).await.unwrap();
+    let bundle_id = BundleId::try_from("eshop").unwrap();
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    assert!(wait_visible(&computer, SKILL_NAME).await);
+    let _ = wait_list_calls_stable(&client).await;
+
+    // 已枚举后 provider 静默坏读：刷新记录物化失败。
+    client.set_read_failure("skill://eshop/greeter/SKILL.md");
+    computer
+        .handle_mcp_notification(McpServerNotification {
+            server: bundle_id.clone(),
+            kind: McpChangeKind::ResourceListChanged,
+        })
+        .await;
+    assert!(
+        wait_until(|| async {
+            computer
+                .status()
+                .await
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == DiagnosticCode::McpSkillMaterializationFailed)
+        })
+        .await,
+        "物化失败必须落 Degraded 诊断"
+    );
+    let after_failure = client.list_calls();
+
+    // 修复 + 退避到期 → 惰性路径必须重试并恢复已枚举（旧版本在此期间保留）。
+    client.clear_read_failure("skill://eshop/greeter/SKILL.md");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = computer.get_skills_with_lazy_discovery().await;
+    assert!(
+        client.list_calls() > after_failure,
+        "已枚举 source 的物化失败必须能被惰性路径重试"
+    );
+    assert!(has_skill(&computer.get_skills().await, SKILL_NAME));
+    let after_recovery = client.list_calls();
+    let _ = computer.get_skills_with_lazy_discovery().await;
+    assert_eq!(
+        client.list_calls(),
+        after_recovery,
+        "恢复后应重新标记已枚举"
+    );
+    let snapshot = computer.status().await;
+    assert!(
+        snapshot
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code != DiagnosticCode::McpSkillMaterializationFailed),
+        "恢复后物化诊断必须清除"
+    );
+    computer.shutdown().await.unwrap();
 }
 
 // ---------------------------------------------------------------------------

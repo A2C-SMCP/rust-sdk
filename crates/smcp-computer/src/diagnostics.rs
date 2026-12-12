@@ -28,7 +28,9 @@
 //!   全等（除 `occurred_at`）重复记录被去重（不 bump revision，防双接线风暴）。
 //! - **任一 MCP 生命周期操作成功 = 该 bundle 恢复/消亡 → 清其全部诊断**（`start`/`restart` 成功
 //!   清全部；`stop` 的 `Ok(false)` 精确清 `McpStopFailed`——「没停到」不等于「start 失败已恢复」）；
-//!   `unmount_server` 真摘到后同样清（否则移除的 server 诊断永久滞留）。
+//!   `unmount_server` 真摘到后同样清（否则移除的 server 诊断永久滞留）。**例外**：SKILL 刷新族
+//!   （`McpSkillRefreshFailed` / `McpSkillMaterializationFailed`）在 `start`/`restart` 成功时保留，
+//!   由随后的 eager 首装重新落定（#308/#318）。
 //! - **代际清除**：boot 开场清 `source == Boot` 的残留（重启语义）；`reconcile_governance`
 //!   开场清 `source == Governance` 后按本轮结果重记——上轮失败的 marketplace 本轮恢复即自然清除。
 //! - **MCP 源永不整源清除**（只有按 bundle target 的精确清除）。

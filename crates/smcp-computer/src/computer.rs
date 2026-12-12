@@ -2722,17 +2722,11 @@ impl<S: Session> Computer<S> {
     /// #318：同一 source 的并发惰性枚举合并为单个 in-flight 刷新（协议 §5 SHOULD）；物化失败的
     /// source 以指数退避（1s→60s 封顶）限制惰性重试频率——显式刷新、资源变更通知与重连不受退避限制。
     pub async fn get_skills_with_lazy_discovery(&self) -> Vec<A2CSkillRef> {
-        if !self
+        // #318：`ensure_lazy_discovered` 空集即早退，外层不再重复扫描（热路径只取一次状态）。
+        let _ = self
             .skill_refresher
-            .missing_active_sources()
-            .await
-            .is_empty()
-        {
-            let _ = self
-                .skill_refresher
-                .ensure_lazy_discovered(MCP_SKILL_DISCOVERY_TIMEOUT)
-                .await;
-        }
+            .ensure_lazy_discovered(MCP_SKILL_DISCOVERY_TIMEOUT)
+            .await;
         self.get_skills().await
     }
 
@@ -2740,6 +2734,12 @@ impl<S: Session> Computer<S> {
     #[doc(hidden)]
     pub fn mcp_skill_inflight_refresh_count(&self) -> usize {
         self.skill_refresher.inflight_count()
+    }
+
+    /// #318（测试接缝）：in-flight 惰性刷新的等待方数量（消除测试固定 sleep）。
+    #[doc(hidden)]
+    pub fn mcp_skill_inflight_waiter_count(&self) -> usize {
+        self.skill_refresher.inflight_waiter_count()
     }
 
     /// #308：连接建立/重连后的 eager 首装（有界等待，超时不阻塞回执；后台继续）。
@@ -2753,19 +2753,26 @@ impl<S: Session> Computer<S> {
         {
             // 引擎已在 refresh 内部记录诊断；成功/部分失败均无需再处理。
             Some(_) => {}
-            None => self.status.record_diagnostic(
-                RuntimeDiagnostic::new(
-                    DiagnosticCode::McpSkillRefreshFailed,
-                    DiagnosticSeverity::Degraded,
-                    DiagnosticSource::Mcp,
-                    DiagnosticOperation::RefreshMcpSkills,
-                    DiagnosticTarget::Bundle(id.clone()),
-                    "MCP SKILL discovery did not complete within the documented budget; \
-                     continuing in the background"
-                        .to_string(),
-                )
-                .with_recovery(true, true),
-            ),
+            None => {
+                // #318：技能刷新族两码互斥——eager 兜底记枚举码前先清物化码。
+                self.status.clear_diagnostics_where(|d| {
+                    d.target == DiagnosticTarget::Bundle(id.clone())
+                        && d.code == DiagnosticCode::McpSkillMaterializationFailed
+                });
+                self.status.record_diagnostic(
+                    RuntimeDiagnostic::new(
+                        DiagnosticCode::McpSkillRefreshFailed,
+                        DiagnosticSeverity::Degraded,
+                        DiagnosticSource::Mcp,
+                        DiagnosticOperation::RefreshMcpSkills,
+                        DiagnosticTarget::Bundle(id.clone()),
+                        "MCP SKILL discovery did not complete within the documented budget; \
+                         continuing in the background"
+                            .to_string(),
+                    )
+                    .with_recovery(true, true),
+                );
+            }
         }
     }
 
