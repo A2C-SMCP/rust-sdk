@@ -779,7 +779,7 @@ mod tests {
     /// 未知码 / 未获裁决 / 超时仍判失败；会话失效不重试也不清意图，交给生命周期事件处理。
     #[test]
     fn only_transient_room_conflicts_are_retryable() {
-        for code in TRANSIENT_ROOM_CONFLICT_CODES {
+        for &code in TRANSIENT_ROOM_CONFLICT_CODES {
             assert_eq!(
                 protocol_error(code).rejoin_verdict(),
                 RejoinVerdict::TransientConflict,

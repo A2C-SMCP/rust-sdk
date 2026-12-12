@@ -4,7 +4,8 @@
 //! 路径包含判定、环境变量真值判定。`bundle_id` 为纯静态判据（无依赖）：BundleID 字符集/合法性
 //! **单一权威**（§BundleID，`smcp-computer` 注册边界与本 crate SKILL 命名共用）。
 //! `mime` 为纯静态表（无依赖）：确定性扩展名→MIME + 文本性判据
-//! （§6.4，Computer 铸造 / Agent drain 共用单一权威）。`office_rejoin` 为纯策略（无协议依赖）：
+//! （§6.4，Computer 铸造 / Agent drain 共用单一权威）。`office_rejoin` 为纯策略（不依赖协议消息
+//! 类型，依赖 `error_codes` 数值表）：
 //! 回房可重试码白名单 + 退避曲线 + 预算判据 + 裁决（Agent / Computer 共用单一权威，协议依据
 //! error-handling.md §4101 / §建议的重试策略）。`handshake` 复用协议类型；`blob` 引入
 //! `base64` / `sha2` / `futures`（分块拉取 + 完整性自证 + 并发）。对标 Python 参考实现 /

@@ -33,7 +33,7 @@ use crate::error_codes;
 ///
 /// **`4105` 已转预留码**（protocol#66）：收到即按协议违规处理，绝不臆断重试；`4106 Already In Room`
 /// 只由客户端自身状态错误产生，同样不重试。
-pub const TRANSIENT_ROOM_CONFLICT_CODES: [i64; 1] = [error_codes::ROOM_FULL as i64];
+pub const TRANSIENT_ROOM_CONFLICT_CODES: &[i64] = &[error_codes::ROOM_FULL as i64];
 
 /// 回房重试的**初始退避间隔**（1s）。
 pub const OFFICE_REJOIN_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
@@ -118,7 +118,7 @@ mod tests {
 
     #[test]
     fn whitelist_contains_only_4101() {
-        assert_eq!(TRANSIENT_ROOM_CONFLICT_CODES, [4101]);
+        assert_eq!(TRANSIENT_ROOM_CONFLICT_CODES, [4101].as_slice());
     }
 
     #[test]

@@ -69,7 +69,7 @@ fn retry_budget_constrains_next_attempt_start() {
 
 #[test]
 fn only_4101_is_transient() {
-    for code in TRANSIENT_ROOM_CONFLICT_CODES {
+    for &code in TRANSIENT_ROOM_CONFLICT_CODES {
         assert_eq!(
             rejection(code).rejoin_verdict(),
             RejoinVerdict::TransientConflict,

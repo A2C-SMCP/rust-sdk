@@ -40,7 +40,7 @@ fn protocol_codes_classify_identically_across_crates() {
         );
     }
     // 白名单本身也逐码同判：4101 可重试，两 crate 都必须如此。
-    for code in TRANSIENT_ROOM_CONFLICT_CODES {
+    for &code in TRANSIENT_ROOM_CONFLICT_CODES {
         assert_eq!(
             agent_protocol(code).rejoin_verdict(),
             RejoinVerdict::TransientConflict
