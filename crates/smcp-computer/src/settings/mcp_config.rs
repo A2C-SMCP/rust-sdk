@@ -1235,6 +1235,29 @@ mod tests {
             );
         }
         assert!(reason.contains("<redacted-git-source>"), "{reason}");
+
+        // F1：空白劈开的 userinfo 在 field 与 reason 内都必须整值占位（不能只掩后半）。
+        let bad_split = json!({"type": "bogus"});
+        let (none, errs) =
+            validate_server("alice:my pw@host:22", &bad_split, SettingsScope::User, None);
+        assert!(none.is_none());
+        assert_eq!(errs[0].field, "servers.<redacted-git-source>");
+
+        let split_mismatch = json!({
+            "type": "stdio",
+            "name": "alice:my pw@host:22",
+            "server_parameters": {"command": "/bin/true"}
+        });
+        let (none, errs) = validate_server("clean-key", &split_mismatch, SettingsScope::User, None);
+        assert!(none.is_none());
+        let reason = &errs[0].reason;
+        for needle in ["alice", "pw", "host"] {
+            assert!(
+                !reason.contains(needle),
+                "reason 不得回显 {needle:?}: {reason}"
+            );
+        }
+        assert!(reason.contains("<redacted-git-source>"), "{reason}");
     }
 
     /// #314：公共 `load_mcp_config_file` 的错误构造（`err`）同样净化 source_path。

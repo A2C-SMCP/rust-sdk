@@ -137,17 +137,30 @@ pub(crate) fn sanitized_marketplace_error(
 /// 保留 `extraKnownMarketplaces` 前缀，只对前缀之后的子串脱敏（前缀本身含 `.`，整体喂给 URL 脱敏器会
 /// 被误判为 scheme 的一部分）。
 fn sanitize_marketplace_field(field: &str) -> String {
-    sanitize_prefixed_name_field(field, &[FIELD_EXTRA_KNOWN_MARKETPLACES])
+    sanitize_prefixed_name_field_with(
+        field,
+        &[FIELD_EXTRA_KNOWN_MARKETPLACES],
+        sanitize_marketplace_text,
+    )
 }
 
-/// 不可信名字 → 诊断展示值：名字漏斗（URL/scp-like + 编码凭据 + `?`/`#` 尾部 fail-closed）
-/// + 控制/格式字符清洗。`servers` / `inputs` / `enabledPlugins` / marketplace 名共用。
+/// marketplace 名字/URL 的展示值：保留 URL destination 可读（userinfo 剥离）+ `?`/`#` 尾 fail-closed；
+/// 不做 server 名单段的 raw 凭据整值复核（#267/#314 的 marketplace 声明展示契约）。
 pub(crate) fn sanitize_marketplace_text(text: &str) -> String {
-    super::redaction::server_name_for_display(text)
+    super::redaction::marketplace_name_for_display(text)
 }
 
 /// 保留字段前缀（`prefix.`），只对前缀之后的整段名字做名字漏斗脱敏（不按 `.` 拆分——名字可含点）。
+/// `enabledPlugins` / `servers` / `inputs` 轴走 server 名单段漏斗（含 raw 凭据复核，#319）。
 pub(crate) fn sanitize_prefixed_name_field(field: &str, prefixes: &[&str]) -> String {
+    sanitize_prefixed_name_field_with(field, prefixes, super::redaction::server_name_for_display)
+}
+
+fn sanitize_prefixed_name_field_with(
+    field: &str,
+    prefixes: &[&str],
+    funnel: fn(&str) -> String,
+) -> String {
     for prefix in prefixes {
         let Some(rest) = field
             .strip_prefix(prefix)
@@ -158,7 +171,7 @@ pub(crate) fn sanitize_prefixed_name_field(field: &str, prefixes: &[&str]) -> St
         if rest.is_empty() {
             return field.to_string();
         }
-        return format!("{prefix}.{}", sanitize_marketplace_text(rest));
+        return format!("{prefix}.{}", funnel(rest));
     }
     field.to_string()
 }

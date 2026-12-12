@@ -411,7 +411,9 @@ pub(crate) fn redact_plugin_id_for_display(pid: &str) -> String {
 /// 名字展示值 + `?`/`#` 尾部 fail-closed（手编 ledger 的 pid/名字可能带 query 形态凭据）。
 ///
 /// 任一 decode 形态（percent-decode → NFKC）出现 `?`/`#` 即整值占位——覆盖裸尾、编码尾与全角尾
-/// （仅查字面会漏 `%3F`/`%23`）。控制字符最终 scrub。
+/// （仅查字面会漏 `%3F`/`%23`）。URL/scp-like 凭据剥离与编码凭据形态由
+/// `untrusted_name_for_display` 负责；server 名单段另在 `server_name_for_display` 加 raw 复核。
+/// 控制字符最终 scrub。
 fn name_display_with_query_tail_guard(raw: &str) -> String {
     let shown = scrub_diagnostic_chars(&untrusted_name_for_display(raw));
     if decode_chain_any(raw, |form| form.contains(['?', '#'])) {
@@ -421,12 +423,23 @@ fn name_display_with_query_tail_guard(raw: &str) -> String {
     }
 }
 
+/// marketplace 名/URL 的展示值：保留 URL destination 可读（`untrusted_name_for_display` 剥离
+/// userinfo），并加 `?`/`#` 尾守卫。**不做 raw 凭据整值复核**——URL 形态的 marketplace 声明
+/// 依赖安全化后的 host/path 展示（#267/#314 口径；`marketplace_declaration_errors` 契约）。
+pub(crate) fn marketplace_name_for_display(raw: &str) -> String {
+    name_display_with_query_tail_guard(raw)
+}
+
 /// server 名单段的展示值（boot 批准提示等单段身份轴，#319）。
 ///
 /// server 名是 mcp.json map key / bundled `<name>.json` 文件 stem，合法身份不含 query/fragment
-/// 结构；任一 decode 形态出现 `?`/`#` 即整值 fail-closed。复用名字漏斗（URL/scp-like + 编码凭据
-/// 形态 + 控制字符 scrub）。合法 kebab 逐字不变；幂等。
+/// 结构；任一 decode 形态出现 `?`/`#` 即整值 fail-closed。**raw 凭据复核**：scp-like 脱敏在
+/// `@` 前有空白时可能吃掉 `@`，令 `shown` 只剩半截凭据——故对 scrub 后的 raw 再做一次凭据形态
+/// 复核，命中整值占位。合法 kebab 逐字不变；幂等。
 pub(crate) fn server_name_for_display(raw: &str) -> String {
+    if decode_chain_has_credential_shape(&scrub_diagnostic_chars(raw)) {
+        return REDACTED_GIT_SOURCE.to_string();
+    }
     name_display_with_query_tail_guard(raw)
 }
 
@@ -1137,6 +1150,14 @@ mod tests {
             for needle in ["alice", "pw", "%"] {
                 assert!(!got.contains(needle), "{raw} -> {got}");
             }
+        }
+    }
+
+    /// #319/F1：空白劈开的 userinfo（scp-like 脱敏会吃掉 `@`）必须整值占位，不能只掩后半。
+    #[test]
+    fn server_name_for_display_fails_closed_on_whitespace_split_credentials() {
+        for raw in ["alice:my pw@host:22", "x:y z@a:b", "alice:my pw@[::1]:22"] {
+            assert_eq!(server_name_for_display(raw), REDACTED_GIT_SOURCE, "{raw}");
         }
     }
 

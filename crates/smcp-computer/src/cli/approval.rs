@@ -39,7 +39,7 @@ use crate::settings::mcp_config::{
     gate_mcp_servers, reject_bundled_plugin, resolve_mcp_config, McpApprovalStatus, McpConfigError,
     ResolveMcpConfigArgs, ResolvedMcpServer,
 };
-use crate::settings::redaction::server_name_for_display;
+use crate::settings::redaction::{server_name_for_display, REDACTED_GIT_SOURCE};
 use crate::settings::SettingsScope;
 
 /// #253：把审批写入结果转成用户可见告警（Ok → `None`；Err → 可操作文案）。
@@ -79,12 +79,15 @@ fn display_server_name(name: &str) -> String {
     server_name_for_display(name)
 }
 
-/// 单引号包裹的 server 名：先转义 `\` 再转义 `'`，防止名字用 `\'` 或裸引号闭合引号伪造
+/// 单引号包裹的展示值转义：先转义 `\` 再转义 `'`，防止名字用 `\'` 或裸引号闭合引号伪造
 /// origin/选项（C 风格转义，保证引号前的反斜杠本身也被转义）。
+fn escape_quoted_name(shown: &str) -> String {
+    shown.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+/// 单引号包裹的 server 名：展示漏斗 + 引号转义。
 fn quoted_server_name(name: &str) -> String {
-    display_server_name(name)
-        .replace('\\', "\\\\")
-        .replace('\'', "\\'")
+    escape_quoted_name(&display_server_name(name))
 }
 
 fn pending_mcp_prompt(name: &str, origin: SettingsScope) -> String {
@@ -138,9 +141,17 @@ fn pending_bundled_skip_warning(bname: &str, plugin_id: &str) -> String {
 }
 
 fn pending_bundled_prompt(bname: &str, plugin_id: &str, bundle_id: &str) -> String {
+    let shown = display_server_name(bname);
+    // bundle_id 由 normalize_name 从名字派生（非字母数字→`_`），名字被整值占位时派生 id 仍可能
+    // 保留凭据字母数字段（如 `alice_ghp_TOKEN_host_x`）→ 同值占位（#319 F2，用户拍板）。
+    let shown_bundle_id = if shown == REDACTED_GIT_SOURCE {
+        REDACTED_GIT_SOURCE
+    } else {
+        bundle_id
+    };
     format!(
-        "⚠ Unapproved bundled MCP server '{}' (plugin={plugin_id})\n  bundle_id: {bundle_id}\n  [y]es approve & mount  ·  [n]o deny (disable plugin): ",
-        quoted_server_name(bname)
+        "⚠ Unapproved bundled MCP server '{}' (plugin={plugin_id})\n  bundle_id: {shown_bundle_id}\n  [y]es approve & mount  ·  [n]o deny (disable plugin): ",
+        escape_quoted_name(&shown)
     )
 }
 
@@ -553,10 +564,11 @@ mod tests {
         assert!(bundled.contains("(plugin=audit@acme)"), "{bundled}");
     }
 
-    /// #319：bundled prompt/skip 的来源名脱敏，plugin_id / bundle_id 保持。
+    /// #319：bundled prompt/skip 的来源名脱敏；名字被整值占位时派生 bundle_id 同值占位，
+    /// 干净名的 bundle_id 保持（协议指南 §4 的双显示在干净名下不受影响）。
     ///
-    /// bundle_id 是派生身份字段（协议指南 §4 要求与 display name 同显）；用户已拍板 bundle_id
-    /// 不脱敏，即使其归一化形态可能保留名字片段（`alice_3Apw_40host`）。
+    /// bundle_id 由 `normalize_name` 从名字派生（非字母数字→`_`），名字被脱敏后仍可能保留
+    /// 凭据字母数字段（`alice_ghp_TOKEN_host_x`）——#319 F2 用户拍板同值占位。
     #[test]
     fn pending_bundled_prompt_and_skip_warning_redact_bname() {
         let prompt = pending_bundled_prompt("audit-mcp", "audit@acme", "audit_mcp");
@@ -568,9 +580,22 @@ mod tests {
         assert!(dirty.contains("'<redacted-git-source>'"), "{dirty}");
         assert!(dirty.contains("(plugin=audit@acme)"), "{dirty}");
         assert!(
-            dirty.contains("bundle_id: alice_3Apw_40host"),
-            "bundle_id 是身份字段，保持可读: {dirty}"
+            dirty.contains("bundle_id: <redacted-git-source>"),
+            "派生 bundle_id 不得保留名字片段: {dirty}"
         );
+        for needle in ["alice_3Apw", "alice", "pw"] {
+            assert!(!dirty.contains(needle), "{dirty}");
+        }
+
+        let url_dirty = pending_bundled_prompt(
+            "https://alice:ghp_TOKEN@host/x",
+            "audit@acme",
+            "https_alice_ghp_TOKEN_host_x",
+        );
+        assert!(url_dirty.contains("'<redacted-git-source>'"), "{url_dirty}");
+        for needle in ["ghp_TOKEN", "alice", "host_x"] {
+            assert!(!url_dirty.contains(needle), "{url_dirty}");
+        }
 
         let skip = pending_bundled_skip_warning("alice%3Apw%40host", "audit@acme");
         assert!(
