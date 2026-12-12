@@ -37,6 +37,12 @@ type ConnectionStateSender = mpsc::UnboundedSender<(BundleId, bool)>;
 /// `list_skill_resources` (guards a non-terminating cursor)。对标 Python `_MAX_SKILL_LIST_PAGES`。
 const MAX_SKILL_LIST_PAGES: usize = 1000;
 
+/// 单 server SKILL 全量枚举超时（#318：取代散落字面量）/ per-server SKILL enumeration timeout.
+const MCP_SKILL_ENUMERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 单资源 `resources/read` 超时（#318：取代散落字面量，错误文案随之派生）。
+const MCP_RESOURCE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// SKILL 资源 URI scheme 前缀 / SKILL resource URI scheme prefix。
 const SKILL_URI_PREFIX: &str = "skill://";
 
@@ -615,12 +621,7 @@ impl MCPServerManager {
     pub async fn remove_server_by_id(&self, bundle_id: &BundleId) -> Result<bool, ComputerError> {
         let lifecycle = self.lifecycle_lock(bundle_id);
         let _lifecycle_guard = lifecycle.lock().await;
-        let exists = self
-            .server_declarations
-            .read()
-            .await
-            .contains_key(bundle_id)
-            || self.servers_config.read().await.contains_key(bundle_id);
+        let exists = self.is_known_bundle(bundle_id).await;
         if !exists {
             self.refresh_structural_tool_routes().await?;
             return Ok(false);
@@ -783,13 +784,7 @@ impl MCPServerManager {
         let lifecycle = self.lifecycle_lock(bundle_id);
         let _lifecycle_guard = lifecycle.lock().await;
 
-        if !self
-            .server_declarations
-            .read()
-            .await
-            .contains_key(bundle_id)
-            && !self.servers_config.read().await.contains_key(bundle_id)
-        {
+        if !self.is_known_bundle(bundle_id).await {
             return Err(ComputerError::InvalidConfiguration(format!(
                 "Unknown server bundle_id: {bundle_id}"
             )));
@@ -1211,13 +1206,7 @@ impl MCPServerManager {
     {
         let lifecycle = self.lifecycle_lock(bundle_id);
         let _lifecycle_guard = lifecycle.lock().await;
-        if !self
-            .server_declarations
-            .read()
-            .await
-            .contains_key(bundle_id)
-            && !self.servers_config.read().await.contains_key(bundle_id)
-        {
+        if !self.is_known_bundle(bundle_id).await {
             return Err(ComputerError::InvalidConfiguration(format!(
                 "Unknown server bundle_id: {bundle_id}"
             )));
@@ -2692,6 +2681,7 @@ impl MCPServerManager {
     ///
     /// 与旧 [`list_skill_resources`](Self::list_skill_resources)（有损投影，仅保留成功页）不同：调用方
     /// （刷新引擎）据此区分「成功空集合 / 失败」并落实「枚举失败保留既有 refs」语义。
+    #[allow(deprecated)] // #318：populate deprecated `servers_attempted` for patch compatibility.
     pub async fn enumerate_skill_resources_with_diagnostics(
         &self,
         bundle_id: Option<&str>,
@@ -2708,7 +2698,7 @@ impl MCPServerManager {
         let servers =
             futures::future::join_all(clients.into_iter().map(|(bid, client)| async move {
                 let outcome = match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
+                    MCP_SKILL_ENUMERATION_TIMEOUT,
                     Self::enumerate_skill_resources_one(client.as_ref()),
                 )
                 .await
@@ -2815,6 +2805,22 @@ impl MCPServerManager {
             .filter(|(_, client)| client.state() == ClientState::Connected)
             .map(|(bundle_id, _)| bundle_id.clone())
             .collect()
+    }
+
+    /// 该 bundle 是否**已知**（已登记声明或已有配置）/ whether the bundle is known.
+    ///
+    /// #318：与 [`Self::active_bundle_ids`]（已启动）互补——用于把「已知但未启动」与「未知 id」
+    /// 区分开（与 `remove_server_by_id` 的存在性检查同源）。
+    pub(crate) async fn is_known_bundle(&self, bundle_id: &BundleId) -> bool {
+        if self
+            .server_declarations
+            .read()
+            .await
+            .contains_key(bundle_id)
+        {
+            return true;
+        }
+        self.servers_config.read().await.contains_key(bundle_id)
     }
 
     /// 单页透传指定 MCP Server 的 `resources/list`（`client:get_resources` 路由层）。
@@ -3563,13 +3569,14 @@ impl SkillResourceManager for MCPServerManager {
         // #308：单资源读取加超时——防止 provider 对 `resources/read` 永不响应时物化无限挂起
         // （刷新串行化下会拖死后续 stop_all/shutdown）。
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            MCP_RESOURCE_READ_TIMEOUT,
             self.read_resource_by_id(&key, resource),
         )
         .await
         .map_err(|_| {
             SkillStagingError(format!(
-                "read_resource '{uri}' from '{bundle_id}': timed out after 5s"
+                "read_resource '{uri}' from '{bundle_id}': timed out after {}s",
+                MCP_RESOURCE_READ_TIMEOUT.as_secs()
             ))
         })?
         .map_err(|e| SkillStagingError(format!("read_resource '{uri}' from '{bundle_id}': {e}")))?;

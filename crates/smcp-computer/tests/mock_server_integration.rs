@@ -625,6 +625,8 @@ struct OAuthMockState {
     protected_custom_header_requests: AtomicUsize,
     authorization_custom_header_requests: AtomicUsize,
     token_forms: Mutex<Vec<HashMap<String, String>>>,
+    /// #318：声明 `resources` 能力并暴露一个静态 `skill://` 根（OAuth retire 技能收敛 e2e）。
+    serve_skill_resources: AtomicBool,
 }
 
 impl OAuthMockState {
@@ -640,6 +642,11 @@ impl OAuthMockState {
             .resource
             .lock()
             .expect("OAuth fixture resource lock poisoned") = resource;
+    }
+
+    /// #318：开启静态 SKILL 资源服务（默认关闭，既有 OAuth 用例行为不变）。
+    fn set_serve_skill_resources(&self, serve: bool) {
+        self.serve_skill_resources.store(serve, Ordering::SeqCst);
     }
 }
 
@@ -982,8 +989,45 @@ async fn oauth_http_mock_handler(
     }
     let id = body.get("id").cloned().unwrap_or(serde_json::json!(0));
     let result = match rpc_method {
-        "initialize" => initialize_result(),
+        "initialize" => {
+            let mut result = initialize_result();
+            if state.serve_skill_resources.load(Ordering::SeqCst) {
+                // #318：声明 resources 能力（供 SKILL 物化 e2e）。
+                result["capabilities"]["resources"] = serde_json::json!({});
+            }
+            result
+        }
         "tools/list" => tools_list_result(),
+        // #318：静态 SKILL 根 + SKILL.md（OAuth retire 技能收敛 e2e；默认关闭）。
+        "resources/list" if state.serve_skill_resources.load(Ordering::SeqCst) => {
+            serde_json::json!({
+                "resources": [
+                    {
+                        "uri": "skill://oauth-skill/greeter",
+                        "name": "greeter",
+                        "_meta": { "source": "resources" }
+                    },
+                    {
+                        "uri": "skill://oauth-skill/greeter/SKILL.md",
+                        "name": "SKILL.md",
+                        "mimeType": "text/markdown"
+                    }
+                ]
+            })
+        }
+        "resources/read" if state.serve_skill_resources.load(Ordering::SeqCst) => {
+            let uri = body
+                .pointer("/params/uri")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            serde_json::json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "text/markdown",
+                    "text": "---\nname: greeter\ndescription: OAuth skill\n---\nbody"
+                }]
+            })
+        }
         "tools/call" => tool_call_result(
             body.pointer("/params/name")
                 .and_then(serde_json::Value::as_str)
@@ -1076,6 +1120,7 @@ async fn spawn_oauth_http_mock_with_options(
         protected_custom_header_requests: AtomicUsize::new(0),
         authorization_custom_header_requests: AtomicUsize::new(0),
         token_forms: Mutex::new(Vec::new()),
+        serve_skill_resources: AtomicBool::new(false),
     });
     let server_state = Arc::clone(&state);
     tokio::spawn(async move {
@@ -3098,6 +3143,64 @@ async fn test_computer_clear_oauth_commits_capability_event_and_joined_tool_list
 
     computer.shutdown().await.unwrap();
     let _ = relay_shutdown.send(());
+}
+
+/// #318：`clear_oauth` = OAuth retire（数据面确认退役）→ 已物化技能在文档化窗口内变孤儿
+/// （`get_skills` 隐藏、文件保留）。
+#[tokio::test]
+async fn test_computer_clear_oauth_orphans_materialized_skills() {
+    const SKILL: &str = "mcp:oauth-skill-clear:greeter";
+    let (_port, state) = spawn_oauth_http_mock(OAuthFixtureMode::Dynamic, 0).await;
+    state.set_serve_skill_resources(true);
+    let bundle_id = BundleId::try_from("oauth-skill-clear").unwrap();
+    let (computer, _temp_dir) = configure_authorization_code_computer(
+        &state.base_url,
+        std::slice::from_ref(&bundle_id),
+        Arc::new(InMemoryOAuthCredentialStore::default()),
+    )
+    .await;
+    authorize_computer(&computer, &bundle_id, &state).await;
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+
+    let installed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(skill) = computer
+                .get_skills()
+                .await
+                .into_iter()
+                .find(|skill| skill.name == SKILL)
+            {
+                break skill;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("OAuth MCP 源 SKILL 应在连接后自动物化并可见");
+    assert!(std::path::Path::new(&installed.path).exists());
+
+    computer.clear_oauth(&bundle_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !computer
+                .get_skills()
+                .await
+                .iter()
+                .any(|skill| skill.name == SKILL)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("OAuth retire 后技能必须从 get_skills 隐藏（孤儿）");
+    assert!(
+        std::path::Path::new(&installed.path).exists(),
+        "孤儿只隐藏不删文件"
+    );
+
+    computer.shutdown().await.unwrap();
 }
 
 #[tokio::test]

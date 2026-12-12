@@ -74,6 +74,9 @@ pub enum SkillEnumerationErrorCategory {
     Protocol,
     /// 枚举超时 / enumeration timed out.
     Timeout,
+    /// 枚举成功但物化未在总预算内完成（#318；既有 refs 保留并进入退避）/
+    /// enumeration succeeded but materialization exceeded the total budget.
+    MaterializationTimeout,
     /// 翻页未终止（超过上限）/ non-terminating cursor (page cap exceeded).
     CursorExhausted,
     /// 其它 / other.
@@ -105,6 +108,11 @@ pub struct SkillServerEnumeration {
 #[derive(Debug, Clone, Default)]
 pub struct SkillEnumerationReport {
     pub servers: Vec<SkillServerEnumeration>,
+    /// 本轮尝试枚举的 server 数。
+    ///
+    /// #318：保留字段以维持 **patch 兼容**（非 `#[non_exhaustive]` struct，删除会破坏下游
+    /// 构造/读取）；刷新引擎不再读取它（`servers` 即权威），新代码请用 `servers.len()`。
+    #[deprecated(note = "use `servers.len()` instead (#318)")]
     pub servers_attempted: usize,
 }
 

@@ -28,7 +28,9 @@
 //!   全等（除 `occurred_at`）重复记录被去重（不 bump revision，防双接线风暴）。
 //! - **任一 MCP 生命周期操作成功 = 该 bundle 恢复/消亡 → 清其全部诊断**（`start`/`restart` 成功
 //!   清全部；`stop` 的 `Ok(false)` 精确清 `McpStopFailed`——「没停到」不等于「start 失败已恢复」）；
-//!   `unmount_server` 真摘到后同样清（否则移除的 server 诊断永久滞留）。
+//!   `unmount_server` 真摘到后同样清（否则移除的 server 诊断永久滞留）。**例外**：SKILL 刷新族
+//!   （`McpSkillRefreshFailed` / `McpSkillMaterializationFailed`）在 `start`/`restart` 成功时保留，
+//!   由随后的 eager 首装重新落定（#308/#318）。
 //! - **代际清除**：boot 开场清 `source == Boot` 的残留（重启语义）；`reconcile_governance`
 //!   开场清 `source == Governance` 后按本轮结果重记——上轮失败的 marketplace 本轮恢复即自然清除。
 //! - **MCP 源永不整源清除**（只有按 bundle target 的精确清除）。
@@ -80,6 +82,8 @@ pub enum DiagnosticCode {
     McpRestartFailed,
     /// MCP 源 SKILL 刷新未完整成功（枚举失败/超时/部分失败；Degraded，按 bundle 定位）。
     McpSkillRefreshFailed,
+    /// MCP 源 SKILL 物化失败（单技能未进入/替换 Registry，旧版本保留；Degraded，按 bundle 定位）。
+    McpSkillMaterializationFailed,
     /// 治理重挂 bundled server 失败（register 路径，Degraded）。
     BundledRemountFailed,
     /// marketplace 源同步失败（不可达 / clone 树缺失且 clone 失败，Degraded）。
@@ -90,6 +94,17 @@ pub enum DiagnosticCode {
     PluginNameConflict,
     /// 同名 SKILL 已被其它 source 占用（保留先到者；被拒源 Degraded）。
     SkillSourceConflict,
+}
+
+impl DiagnosticCode {
+    /// 是否属于「MCP 源 SKILL 刷新」族（#318：start/restart 成功路径按族保留，
+    /// 清另一个码时按族互斥）。
+    pub(crate) fn is_mcp_skill_refresh(self) -> bool {
+        matches!(
+            self,
+            Self::McpSkillRefreshFailed | Self::McpSkillMaterializationFailed
+        )
+    }
 }
 
 /// 严重度（TFRC-76 北极星）/ severity.
@@ -302,6 +317,11 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&DiagnosticCode::SkillSourceConflict).unwrap(),
             "\"skill_source_conflict\""
+        );
+        // #318：SKILL 物化失败独立诊断码（与枚举失败互斥）。
+        assert_eq!(
+            serde_json::to_string(&DiagnosticCode::McpSkillMaterializationFailed).unwrap(),
+            "\"mcp_skill_materialization_failed\""
         );
         assert_eq!(
             serde_json::to_string(&DiagnosticOperation::CheckPluginNameUniqueness).unwrap(),
