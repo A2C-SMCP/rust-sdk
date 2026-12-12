@@ -353,17 +353,6 @@ pub(crate) fn sanitize_settings_reason(reason: &str) -> String {
     scrub_diagnostic_chars(&out)
 }
 
-/// 单个不可信值 → reason 内嵌展示：先 scrub；整值呈凭据形态即整值占位
-/// （含空白劈开的 userinfo——值本身不再分词，构造点用它替代裸拼接）。
-pub(crate) fn sanitize_untrusted_value_for_reason(value: &str) -> String {
-    let scrubbed = scrub_diagnostic_chars(value);
-    if decode_chain_has_credential_shape(&scrubbed) {
-        REDACTED_GIT_SOURCE.to_string()
-    } else {
-        scrubbed
-    }
-}
-
 /// `source_path` 展示值：scrub + 凭据形态整值 fail-closed。
 ///
 /// 路径按路径对待：该轴已知是路径，Windows drive/device 前缀**无条件**剥除（不做用户名
@@ -405,12 +394,10 @@ pub(crate) fn redact_plugin_id_for_display(pid: &str) -> String {
         Some((plugin, marketplace)) => {
             let scrubbed = scrub_diagnostic_chars(plugin);
             let plugin_shown =
-                if decode_chain_any(&scrubbed, |form| form.contains(':') || form.contains('@'))
-                    || (path_like_has_query_tail(plugin) && scrubbed.contains(['?', '#']))
-                {
+                if decode_chain_any(&scrubbed, |form| form.contains(':') || form.contains('@')) {
                     REDACTED_GIT_SOURCE.to_string()
                 } else {
-                    scrubbed
+                    name_display_with_query_tail_guard(plugin)
                 };
             format!(
                 "{plugin_shown}@{}",
@@ -421,14 +408,39 @@ pub(crate) fn redact_plugin_id_for_display(pid: &str) -> String {
     }
 }
 
-/// 名字展示值 + 路径 `?`/`#` 尾部 fail-closed（手编 ledger 的 pid/名字可能带 query 形态凭据）。
+/// 名字展示值 + `?`/`#` 尾部 fail-closed（手编 ledger 的 pid/名字可能带 query 形态凭据）。
+///
+/// 任一 decode 形态（percent-decode → NFKC）出现 `?`/`#` 即整值占位——覆盖裸尾、编码尾与全角尾
+/// （仅查字面会漏 `%3F`/`%23`）。URL/scp-like 凭据剥离与编码凭据形态由
+/// `untrusted_name_for_display` 负责；server 名单段另在 `server_name_for_display` 加 raw 复核。
+/// 控制字符最终 scrub。
 fn name_display_with_query_tail_guard(raw: &str) -> String {
     let shown = scrub_diagnostic_chars(&untrusted_name_for_display(raw));
-    if path_like_has_query_tail(raw) && shown.contains(['?', '#']) {
+    if decode_chain_any(raw, |form| form.contains(['?', '#'])) {
         REDACTED_GIT_SOURCE.to_string()
     } else {
         shown
     }
+}
+
+/// marketplace 名/URL 的展示值：保留 URL destination 可读（`untrusted_name_for_display` 剥离
+/// userinfo），并加 `?`/`#` 尾守卫。**不做 raw 凭据整值复核**——URL 形态的 marketplace 声明
+/// 依赖安全化后的 host/path 展示（#267/#314 口径；`marketplace_declaration_errors` 契约）。
+pub(crate) fn marketplace_name_for_display(raw: &str) -> String {
+    name_display_with_query_tail_guard(raw)
+}
+
+/// server 名单段的展示值（boot 批准提示等单段身份轴，#319）。
+///
+/// server 名是 mcp.json map key / bundled `<name>.json` 文件 stem，合法身份不含 query/fragment
+/// 结构；任一 decode 形态出现 `?`/`#` 即整值 fail-closed。**raw 凭据复核**：scp-like 脱敏在
+/// `@` 前有空白时可能吃掉 `@`，令 `shown` 只剩半截凭据——故对 scrub 后的 raw 再做一次凭据形态
+/// 复核，命中整值占位。合法 kebab 逐字不变；幂等。
+pub(crate) fn server_name_for_display(raw: &str) -> String {
+    if decode_chain_has_credential_shape(&scrub_diagnostic_chars(raw)) {
+        return REDACTED_GIT_SOURCE.to_string();
+    }
+    name_display_with_query_tail_guard(raw)
 }
 
 /// serde 错误消息 → reason 展示值（`{prefix}: {error}` 形态）。
@@ -1108,6 +1120,106 @@ mod tests {
         }
     }
 
+    /// #319：server 名单段漏斗——干净 kebab / 合法 `@` / 字面 `%` 逐字不变。
+    #[test]
+    fn server_name_for_display_keeps_clean_names_verbatim() {
+        for raw in [
+            "audit-mcp",
+            "clean-server",
+            "figma.mcp",
+            "repo@2.git",
+            "alice@corp",
+            "100%25done",
+        ] {
+            assert_eq!(server_name_for_display(raw), raw, "{raw}");
+        }
+    }
+
+    /// #319：编码凭据（含多层 / NFKC / 混合）整值占位。
+    #[test]
+    fn server_name_for_display_fails_closed_on_encoded_credentials() {
+        for raw in [
+            "alice%3Apw%40host",
+            "alice%253Apw%2540host",
+            "ａｌｉｃｅ：ｐｗ＠ｍｐ",
+            "alice%3Aｐｗ%40host",
+            "x%3Apw%40host",
+        ] {
+            let got = server_name_for_display(raw);
+            assert_eq!(got, REDACTED_GIT_SOURCE, "{raw}");
+            for needle in ["alice", "pw", "%"] {
+                assert!(!got.contains(needle), "{raw} -> {got}");
+            }
+        }
+    }
+
+    /// #319/F1：空白劈开的 userinfo（scp-like 脱敏会吃掉 `@`）必须整值占位，不能只掩后半。
+    #[test]
+    fn server_name_for_display_fails_closed_on_whitespace_split_credentials() {
+        for raw in ["alice:my pw@host:22", "x:y z@a:b", "alice:my pw@[::1]:22"] {
+            assert_eq!(server_name_for_display(raw), REDACTED_GIT_SOURCE, "{raw}");
+        }
+    }
+
+    /// #319：裸 `?`/`#` 尾（含编码 / 全角）整值占位——server 名单段不应有 query/fragment 结构。
+    #[test]
+    fn server_name_for_display_fails_closed_on_query_and_fragment_tails() {
+        for raw in [
+            "serve?token=SECRET",
+            "serve#frag=SECRET",
+            "host/repo?token=SECRET",
+            "host/repo%3Ftoken%3DSECRET",
+            "serve%3Ftoken%3DSECRET",
+            "serve%23frag%3DSECRET",
+            "ｓｅｒｖｅ？ｆｒａｇ",
+        ] {
+            let got = server_name_for_display(raw);
+            assert_eq!(got, REDACTED_GIT_SOURCE, "{raw}");
+            for needle in ["SECRET", "token=", "frag", "?", "#"] {
+                assert!(!got.contains(needle), "{raw} -> {got}");
+            }
+        }
+    }
+
+    /// #319：控制/格式字符 scrub（展示行不解析 markup，但控制字符仍须净化）。
+    #[test]
+    fn server_name_for_display_scrubs_control_chars() {
+        let got = server_name_for_display("evil\u{1b}[31m");
+        assert!(!got.contains('\u{1b}'), "{got:?}");
+        assert!(got.contains("evil"), "{got:?}");
+    }
+
+    /// #319：幂等。
+    #[test]
+    fn server_name_for_display_is_idempotent() {
+        for raw in [
+            "alice%3Apw%40host",
+            "serve?token=SECRET",
+            "audit-mcp",
+            REDACTED_GIT_SOURCE,
+        ] {
+            let once = server_name_for_display(raw);
+            assert_eq!(server_name_for_display(&once), once, "{raw}");
+        }
+    }
+
+    /// #319：无 `@` 的共享向量与 plugin-id 漏斗同口径（含编码 query 尾）。
+    #[test]
+    fn server_name_display_agrees_with_plugin_id_funnel_on_shared_vectors() {
+        for raw in [
+            "audit-mcp",
+            "alice%3Apw%40host",
+            "host/repo?token=SECRET",
+            "host/repo%3Ftoken%3DSECRET",
+        ] {
+            assert_eq!(
+                server_name_for_display(raw),
+                redact_plugin_id_for_display(raw),
+                "{raw}"
+            );
+        }
+    }
+
     /// #314：reason 漏斗只替换凭据形态 value token，结构/措辞/分隔空白保留。
     #[test]
     fn sanitize_settings_reason_redacts_credential_tokens_only() {
@@ -1310,6 +1422,18 @@ mod tests {
             redact_plugin_id_for_display("figma@host/repo?token=SECRET"),
             "figma@<redacted-git-source>"
         );
+        // #319：编码 query/fragment 尾（仅查字面会漏）在 no-@ / marketplace / plugin 段均 fail-closed。
+        for raw in [
+            "host/repo%3Ftoken=SECRET",
+            "figma@host/repo%3Ftoken%3DSECRET",
+            "host/repo%3Ftoken%3DSECRET@acme",
+        ] {
+            let got = redact_plugin_id_for_display(raw);
+            assert!(got.contains("<redacted-git-source>"), "{raw} -> {got}");
+            for needle in ["%3F", "token", "SECRET"] {
+                assert!(!got.contains(needle), "{raw} -> {got}");
+            }
+        }
         assert_eq!(redact_plugin_id_for_display("local-plugin"), "local-plugin");
     }
 

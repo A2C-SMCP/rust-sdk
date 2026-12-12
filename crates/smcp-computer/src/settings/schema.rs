@@ -112,8 +112,8 @@ pub(crate) fn is_marketplace_declaration_field(field: &str) -> bool {
 ///
 /// 在 **`validate_settings` 出口**调用一次，使 `SettingsValidationError` 的所有消费者（CLI 文本、
 /// `ConfigSnapshot` / `ImportReport` / `ValidationReport` 的 diagnostics、恢复报告）都拿到同一安全值。
-/// `field` 保留 `extraKnownMarketplaces` 前缀，前缀之后的整段与 `reason` 经
-/// [`untrusted_name_for_display`] 脱敏并清洗控制/格式字符。
+/// `field` 保留 `extraKnownMarketplaces` 前缀，前缀之后的整段经 `server_name_for_display`
+/// （名字漏斗 + `?`/`#` 尾 fail-closed）脱敏；`reason` 走令牌级 reason 漏斗；两者均清洗控制/格式字符。
 pub(crate) fn sanitized_marketplace_error(
     error: &SettingsValidationError,
 ) -> Option<SettingsValidationError> {
@@ -137,18 +137,30 @@ pub(crate) fn sanitized_marketplace_error(
 /// 保留 `extraKnownMarketplaces` 前缀，只对前缀之后的子串脱敏（前缀本身含 `.`，整体喂给 URL 脱敏器会
 /// 被误判为 scheme 的一部分）。
 fn sanitize_marketplace_field(field: &str) -> String {
-    sanitize_prefixed_name_field(field, &[FIELD_EXTRA_KNOWN_MARKETPLACES])
+    sanitize_prefixed_name_field_with(
+        field,
+        &[FIELD_EXTRA_KNOWN_MARKETPLACES],
+        sanitize_marketplace_text,
+    )
 }
 
-/// 不可信文本 → 诊断展示值：Git URL 凭据剥离 + 控制/格式字符替换为空格。
+/// marketplace 名字/URL 的展示值：保留 URL destination 可读（userinfo 剥离）+ `?`/`#` 尾 fail-closed；
+/// 不做 server 名单段的 raw 凭据整值复核（#267/#314 的 marketplace 声明展示契约）。
 pub(crate) fn sanitize_marketplace_text(text: &str) -> String {
-    scrub_diagnostic_chars(&super::redaction::untrusted_name_for_display(text))
+    super::redaction::marketplace_name_for_display(text)
 }
-
-pub(crate) use super::redaction::scrub_diagnostic_chars;
 
 /// 保留字段前缀（`prefix.`），只对前缀之后的整段名字做名字漏斗脱敏（不按 `.` 拆分——名字可含点）。
+/// `enabledPlugins` / `servers` / `inputs` 轴走 server 名单段漏斗（含 raw 凭据复核，#319）。
 pub(crate) fn sanitize_prefixed_name_field(field: &str, prefixes: &[&str]) -> String {
+    sanitize_prefixed_name_field_with(field, prefixes, super::redaction::server_name_for_display)
+}
+
+fn sanitize_prefixed_name_field_with(
+    field: &str,
+    prefixes: &[&str],
+    funnel: fn(&str) -> String,
+) -> String {
     for prefix in prefixes {
         let Some(rest) = field
             .strip_prefix(prefix)
@@ -159,7 +171,7 @@ pub(crate) fn sanitize_prefixed_name_field(field: &str, prefixes: &[&str]) -> St
         if rest.is_empty() {
             return field.to_string();
         }
-        return format!("{prefix}.{}", sanitize_marketplace_text(rest));
+        return format!("{prefix}.{}", funnel(rest));
     }
     field.to_string()
 }
@@ -1240,8 +1252,26 @@ mod tests {
         for (field, expected) in [
             ("servers.alice%3Apw%40host", "servers.<redacted-git-source>"),
             ("inputs.x%3Apw%40host", "inputs.<redacted-git-source>"),
+            // #319：query/fragment 尾（含编码）在共享名字漏斗同样 fail-closed。
+            (
+                "servers.serve%23frag%3DSECRET",
+                "servers.<redacted-git-source>",
+            ),
+            (
+                "inputs.serve%3Ftoken%3DSECRET",
+                "inputs.<redacted-git-source>",
+            ),
+            (
+                "enabledPlugins.serve%3Ftoken%3DSECRET",
+                "enabledPlugins.<redacted-git-source>",
+            ),
+            (
+                "extraKnownMarketplaces.serve%23frag%3DSECRET",
+                "extraKnownMarketplaces.<redacted-git-source>",
+            ),
             ("servers.figma-mcp", "servers.figma-mcp"),
             ("inputs.region", "inputs.region"),
+            ("extraKnownMarketplaces.acme", "extraKnownMarketplaces.acme"),
         ] {
             let error = SettingsValidationError {
                 scope: SettingsScope::User,

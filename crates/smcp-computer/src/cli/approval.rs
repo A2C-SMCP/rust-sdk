@@ -39,6 +39,8 @@ use crate::settings::mcp_config::{
     gate_mcp_servers, reject_bundled_plugin, resolve_mcp_config, McpApprovalStatus, McpConfigError,
     ResolveMcpConfigArgs, ResolvedMcpServer,
 };
+use crate::settings::redaction::{server_name_for_display, REDACTED_GIT_SOURCE};
+use crate::settings::SettingsScope;
 
 /// #253：把审批写入结果转成用户可见告警（Ok → `None`；Err → 可操作文案）。
 ///
@@ -64,9 +66,106 @@ const DENY_CONSEQUENCE: &str = "skipped for this session only";
 /// deny 持久化失败的告警（锚定 deny 分支实际使用的 action/consequence）。
 fn deny_persist_warning(name: &str, error: McpConfigError) -> String {
     persist_warning_text(
-        &format!("denial for MCP server {name:?}"),
+        &format!("denial for MCP server {:?}", display_server_name(name)),
         DENY_CONSEQUENCE,
         &error,
+    )
+}
+
+/// #319：批准流程所有 server 名展示行统一走名字漏斗（编码凭据 / `?`/`#` 尾整值占位）。
+///
+/// 只用于展示；`approve_*` / `deny_*` / 查表等身份路径仍用 raw name。
+fn display_server_name(name: &str) -> String {
+    server_name_for_display(name)
+}
+
+/// 单引号包裹的展示值转义：先转义 `\` 再转义 `'`，防止名字用 `\'` 或裸引号闭合引号伪造
+/// origin/选项（C 风格转义，保证引号前的反斜杠本身也被转义）。
+fn escape_quoted_name(shown: &str) -> String {
+    shown.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+/// 单引号包裹的 server 名：展示漏斗 + 引号转义。
+fn quoted_server_name(name: &str) -> String {
+    escape_quoted_name(&display_server_name(name))
+}
+
+fn pending_mcp_prompt(name: &str, origin: SettingsScope) -> String {
+    format!(
+        "⚠ Unapproved workspace MCP server '{}' (origin={origin:?})\n  [y]es this server · [a]ll project servers · [n]o (deny): ",
+        quoted_server_name(name)
+    )
+}
+
+fn pending_mcp_skip_warning(name: &str) -> String {
+    format!(
+        "⚠ skipped pending MCP server {:?} (no TTY); approve in REPL or pass --approve-all-mcp",
+        display_server_name(name)
+    )
+}
+
+fn disabled_mcp_line(name: &str) -> String {
+    format!(
+        "· MCP server {:?} disabled (policy/denied), skipped",
+        display_server_name(name)
+    )
+}
+
+fn mounted_mcp_line(name: &str) -> String {
+    format!("mounted MCP server {:?}", display_server_name(name))
+}
+
+fn mount_failed_mcp_line(name: &str, error: &dyn std::fmt::Display) -> String {
+    format!(
+        "failed to mount MCP server {:?}: {error}",
+        display_server_name(name)
+    )
+}
+
+fn approval_persist_action(name: &str) -> String {
+    format!("approval for MCP server {:?}", display_server_name(name))
+}
+
+fn denied_mcp_line(name: &str) -> String {
+    format!(
+        "· denied MCP server {:?} (written to local scope)",
+        display_server_name(name)
+    )
+}
+
+fn pending_bundled_skip_warning(bname: &str, plugin_id: &str) -> String {
+    format!(
+        "⚠ skipped pending bundled MCP server {:?} (plugin {plugin_id}, project-origin, no TTY); approve via settings.local.json enabledPlugins",
+        display_server_name(bname)
+    )
+}
+
+fn pending_bundled_prompt(bname: &str, plugin_id: &str, bundle_id: &str) -> String {
+    let shown = display_server_name(bname);
+    // bundle_id 由 normalize_name 从名字派生（非字母数字→`_`），名字被整值占位时派生 id 仍可能
+    // 保留凭据字母数字段（如 `alice_ghp_TOKEN_host_x`）→ 同值占位（#319 F2，用户拍板）。
+    let shown_bundle_id = if shown == REDACTED_GIT_SOURCE {
+        REDACTED_GIT_SOURCE
+    } else {
+        bundle_id
+    };
+    format!(
+        "⚠ Unapproved bundled MCP server '{}' (plugin={plugin_id})\n  bundle_id: {shown_bundle_id}\n  [y]es approve & mount  ·  [n]o deny (disable plugin): ",
+        escape_quoted_name(&shown)
+    )
+}
+
+fn remounted_bundled_line(name: &str) -> String {
+    format!(
+        "mounted approved bundled MCP server {:?}",
+        display_server_name(name)
+    )
+}
+
+fn still_pending_bundled_line(bname: &str, plugin_id: &str) -> String {
+    format!(
+        "· bundled MCP server {:?} (plugin {plugin_id}) still pending",
+        display_server_name(bname)
     )
 }
 
@@ -87,7 +186,7 @@ fn merge_mount_config(srv: &ResolvedMcpServer) -> MCPServerConfig {
             if !srv.ext.is_empty() {
                 msg_warn(&format!(
                     "⚠ MCP server {:?}: ext merge failed ({e}); envFile/ext fields not applied",
-                    srv.name
+                    display_server_name(&srv.name)
                 ));
             }
             srv.config.clone()
@@ -105,13 +204,12 @@ fn prompt_line(prompt: &str) -> String {
 }
 
 async fn mount<S: Session>(comp: &Computer<S>, srv: &ResolvedMcpServer) {
-    let name = srv.name.clone();
     // #113 S6：boot 批准挂载读的是**已在盘**的 `.tfrobot/mcp.json` 定义 → 走**运行期挂载**（不回写落盘，
     // 否则重复写用户已声明的 server、可能 scope 漂移）。用户新增走 `Computer::add_or_update_server`。
     match comp.mount_server(merge_mount_config(srv)).await {
-        Ok(()) => msg_ok(&format!("mounted MCP server {name:?}")),
+        Ok(()) => msg_ok(&mounted_mcp_line(&srv.name)),
         // 单个 server 挂载失败不阻断其余。
-        Err(e) => msg_err(&format!("failed to mount MCP server {name:?}: {e}")),
+        Err(e) => msg_err(&mount_failed_mcp_line(&srv.name, &e)),
     }
 }
 
@@ -208,9 +306,7 @@ async fn run_mcp_approval_inner<S: Session>(
         match status {
             McpApprovalStatus::Enabled => mount(comp, srv).await,
             McpApprovalStatus::Disabled => {
-                msg_dim(&format!(
-                    "· MCP server {name:?} disabled (policy/denied), skipped"
-                ));
+                msg_dim(&disabled_mcp_line(name));
             }
             McpApprovalStatus::Pending => {
                 if approved_all_session {
@@ -218,15 +314,10 @@ async fn run_mcp_approval_inner<S: Session>(
                     continue;
                 }
                 if !interactive {
-                    msg_warn(&format!(
-                        "⚠ skipped pending MCP server {name:?} (no TTY); approve in REPL or pass --approve-all-mcp"
-                    ));
+                    msg_warn(&pending_mcp_skip_warning(name));
                     continue;
                 }
-                let ans = prompt_line(&format!(
-                    "⚠ Unapproved workspace MCP server '{name}' (origin={:?})\n  [y]es this server · [a]ll project servers · [n]o (deny): ",
-                    srv.origin
-                ));
+                let ans = prompt_line(&pending_mcp_prompt(name, srv.origin));
                 match ans.as_str() {
                     "a" | "all" => {
                         // #253：写失败（corrupt/锁/IO）必须显式告知——fail-closed 不改原文件，
@@ -244,7 +335,7 @@ async fn run_mcp_approval_inner<S: Session>(
                     "y" | "yes" => {
                         if let Some(warning) = approval_persist_warning(
                             approve_mcp_server(name, cwd.as_deref()),
-                            &format!("approval for MCP server {name:?}"),
+                            &approval_persist_action(name),
                             "mounting for this session only",
                         ) {
                             msg_err(&warning);
@@ -252,9 +343,7 @@ async fn run_mcp_approval_inner<S: Session>(
                         mount(comp, srv).await;
                     }
                     _ => match deny_mcp_server(name, cwd.as_deref()) {
-                        Ok(()) => msg_dim(&format!(
-                            "· denied MCP server {name:?} (written to local scope)"
-                        )),
+                        Ok(()) => msg_dim(&denied_mcp_line(name)),
                         Err(e) => msg_err(&deny_persist_warning(name, e)),
                     },
                 }
@@ -272,16 +361,13 @@ async fn run_mcp_approval_inner<S: Session>(
         let bname = rec.config.name().to_string();
         let bid = crate::mcp_clients::bundle_id::resolve_bundle_id(&rec.config);
         if !interactive {
-            msg_warn(&format!(
-                "⚠ skipped pending bundled MCP server {bname:?} (plugin {}, project-origin, no TTY); approve via settings.local.json enabledPlugins",
-                rec.plugin_id
-            ));
+            msg_warn(&pending_bundled_skip_warning(&bname, &rec.plugin_id));
             continue;
         }
-        let ans = prompt_line(&format!(
-            "⚠ Unapproved bundled MCP server '{bname}' (plugin={})\n  bundle_id: {}\n  [y]es approve & mount  ·  [n]o deny (disable plugin): ",
-            rec.plugin_id,
-            bid.as_str()
+        let ans = prompt_line(&pending_bundled_prompt(
+            &bname,
+            &rec.plugin_id,
+            bid.as_str(),
         ));
         match ans.as_str() {
             "y" | "yes" => match approve_bundled_plugin(&rec.plugin_id, cwd.as_deref()) {
@@ -322,13 +408,12 @@ async fn run_mcp_approval_inner<S: Session>(
             .reconcile_governance(Some(&hooks), Some(&fresh.settings))
             .await;
         for rec in &report.remounted_servers {
-            msg_ok(&format!("mounted approved bundled MCP server {rec:?}"));
+            msg_ok(&remounted_bundled_line(rec));
         }
         for rec in &report.pending_bundled_servers {
-            msg_dim(&format!(
-                "· bundled MCP server {:?} (plugin {}) still pending",
+            msg_dim(&still_pending_bundled_line(
                 rec.config.name(),
-                rec.plugin_id
+                &rec.plugin_id,
             ));
         }
     }
@@ -391,5 +476,134 @@ mod tests {
         assert!(deny_msg.contains(&format!("denial for MCP server {:?}", "y")));
         assert!(deny_msg.contains(DENY_CONSEQUENCE));
         assert!(deny_msg.contains("corrupt settings"));
+    }
+
+    /// #319：交互提示 formatter——干净名逐字可读、编码凭据名整值占位。
+    #[test]
+    fn pending_mcp_prompt_pins_clean_and_redacts_dirty() {
+        let clean = pending_mcp_prompt("clean-server", SettingsScope::Project);
+        assert!(
+            clean.contains("Unapproved workspace MCP server 'clean-server'"),
+            "{clean}"
+        );
+        assert!(clean.contains("origin=Project"), "{clean}");
+
+        let dirty = pending_mcp_prompt("alice%3Apw%40host", SettingsScope::Project);
+        assert!(dirty.contains("'<redacted-git-source>'"), "{dirty}");
+        for needle in ["alice", "%3A", "%40"] {
+            assert!(!dirty.contains(needle), "{dirty}");
+        }
+    }
+
+    /// #319：非 TTY skip 行——干净名精确、尾类/编码类占位。
+    #[test]
+    fn pending_mcp_skip_warning_pins_clean_and_redacts_dirty() {
+        assert!(pending_mcp_skip_warning("clean-server")
+            .contains("skipped pending MCP server \"clean-server\""));
+        for raw in [
+            "alice%3Apw%40host",
+            "serve?token=SECRET",
+            "serve#frag=SECRET",
+        ] {
+            let line = pending_mcp_skip_warning(raw);
+            assert!(line.contains("\"<redacted-git-source>\""), "{line}");
+            for needle in ["alice", "%3A", "%40", "token=", "SECRET", "frag"] {
+                assert!(!line.contains(needle), "{line}");
+            }
+        }
+    }
+
+    /// #319：批准结果行（mount/disabled/denied/persist/remount）同样走漏斗。
+    #[test]
+    fn result_lines_redact_server_names() {
+        assert_eq!(
+            mounted_mcp_line("clean-server"),
+            "mounted MCP server \"clean-server\""
+        );
+        assert!(mount_failed_mcp_line("alice%3Apw%40host", &"boom")
+            .contains("failed to mount MCP server \"<redacted-git-source>\": boom"));
+        assert!(disabled_mcp_line("serve?token=SECRET").contains("\"<redacted-git-source>\""));
+        assert!(denied_mcp_line("ａｌｉｃｅ：ｐｗ＠ｍｐ").contains("\"<redacted-git-source>\""));
+        assert_eq!(
+            remounted_bundled_line("clean-server"),
+            "mounted approved bundled MCP server \"clean-server\""
+        );
+        assert!(
+            still_pending_bundled_line("serve#frag=SECRET", "audit@acme")
+                .contains("\"<redacted-git-source>\"")
+        );
+
+        let err = McpConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "corrupt",
+        ));
+        assert!(deny_persist_warning("alice%3Apw%40host", err)
+            .contains("denial for MCP server \"<redacted-git-source>\""));
+    }
+
+    /// #319：单引号包裹的名字转义 `\` 与 `'`（C 风格），引号无法用 `\'` 或裸引号逃逸。
+    #[test]
+    fn quoted_server_name_escapes_backslashes_and_quotes() {
+        assert_eq!(quoted_server_name("x'"), "x\\'");
+        // 输入 `x\'`（反斜杠 + 引号）→ 反斜杠先转义，避免「转义反斜杠 + 裸引号」组合逃逸。
+        assert_eq!(quoted_server_name("x\\'"), "x\\\\\\'");
+    }
+
+    /// #319：提交的名字用单引号包裹，内嵌 `'` 必须转义，不能被用来闭合引号伪造 origin/选项。
+    #[test]
+    fn prompts_escape_single_quotes_in_server_names() {
+        let name = "x' (origin=User)";
+        let prompt = pending_mcp_prompt(name, SettingsScope::Project);
+        assert!(
+            prompt.contains("'x\\' (origin=User)' (origin=Project)"),
+            "{prompt}"
+        );
+
+        let bundled = pending_bundled_prompt(name, "audit@acme", "audit_mcp");
+        assert!(bundled.contains("'x\\' (origin=User)'"), "{bundled}");
+        assert!(bundled.contains("(plugin=audit@acme)"), "{bundled}");
+    }
+
+    /// #319：bundled prompt/skip 的来源名脱敏；名字被整值占位时派生 bundle_id 同值占位，
+    /// 干净名的 bundle_id 保持（协议指南 §4 的双显示在干净名下不受影响）。
+    ///
+    /// bundle_id 由 `normalize_name` 从名字派生（非字母数字→`_`），名字被脱敏后仍可能保留
+    /// 凭据字母数字段（`alice_ghp_TOKEN_host_x`）——#319 F2 用户拍板同值占位。
+    #[test]
+    fn pending_bundled_prompt_and_skip_warning_redact_bname() {
+        let prompt = pending_bundled_prompt("audit-mcp", "audit@acme", "audit_mcp");
+        assert!(prompt.contains("'audit-mcp'"), "{prompt}");
+        assert!(prompt.contains("(plugin=audit@acme)"), "{prompt}");
+        assert!(prompt.contains("bundle_id: audit_mcp"), "{prompt}");
+
+        let dirty = pending_bundled_prompt("alice%3Apw%40host", "audit@acme", "alice_3Apw_40host");
+        assert!(dirty.contains("'<redacted-git-source>'"), "{dirty}");
+        assert!(dirty.contains("(plugin=audit@acme)"), "{dirty}");
+        assert!(
+            dirty.contains("bundle_id: <redacted-git-source>"),
+            "派生 bundle_id 不得保留名字片段: {dirty}"
+        );
+        for needle in ["alice_3Apw", "alice", "pw"] {
+            assert!(!dirty.contains(needle), "{dirty}");
+        }
+
+        let url_dirty = pending_bundled_prompt(
+            "https://alice:ghp_TOKEN@host/x",
+            "audit@acme",
+            "https_alice_ghp_TOKEN_host_x",
+        );
+        assert!(url_dirty.contains("'<redacted-git-source>'"), "{url_dirty}");
+        for needle in ["ghp_TOKEN", "alice", "host_x"] {
+            assert!(!url_dirty.contains(needle), "{url_dirty}");
+        }
+
+        let skip = pending_bundled_skip_warning("alice%3Apw%40host", "audit@acme");
+        assert!(
+            skip.contains(
+                "skipped pending bundled MCP server \"<redacted-git-source>\" \
+                 (plugin audit@acme, project-origin, no TTY)"
+            ),
+            "{skip}"
+        );
     }
 }
