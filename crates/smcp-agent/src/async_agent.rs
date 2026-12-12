@@ -13,10 +13,7 @@ use crate::{
     config::SmcpAgentConfig,
     error::{Result, SmcpAgentError},
     events::AsyncAgentEventHandler,
-    office::{
-        backoff_delay, classify_rejoin_error, retry_fits_budget, AttemptCommit, OfficeIntent,
-        OfficeMembership, OfficeMembershipState, RejoinVerdict,
-    },
+    office::{AttemptCommit, OfficeIntent, OfficeMembership, OfficeMembershipState},
     protocol_error::{parse_room_ack, raise_for_error_payload, SmcpProtocolError},
     request_builders::{
         build_get_blob_request, build_get_config_request, build_get_desktop_request,
@@ -35,6 +32,7 @@ use smcp::utils::blob::{
     pump_blob, BlobChunkFailure, PumpBlobOptions, PutBlobChunkRequest, PutBlobResult,
     DEFAULT_CHUNK_SIZE,
 };
+use smcp::utils::office_rejoin::{backoff_delay, retry_fits_budget, RejoinError, RejoinVerdict};
 use smcp::{
     events::*, A2CSkillRef, AgentCallData, EnterOfficeReq, GetBlobRet, GetComputerConfigRet,
     GetResourcesRet, GetSkillRet, LeaveOfficeReq, ListRoomReq, PutBlobRet, ReqId, ResolvePathRet,
@@ -890,7 +888,7 @@ impl AsyncSmcpAgent {
                     // 失败提交统一由 abandon_office_rejoin 取得操作门并复核世代；
                     // 退避及用户回调不占门，让显式操作能够接管。
                     drop(operation);
-                    match classify_rejoin_error(&error) {
+                    match error.rejoin_verdict() {
                         RejoinVerdict::Interrupted => {
                             // Call invalidation can wake us before the lifecycle consumer
                             // applies Close. It owns intent retention/clearing and will abort

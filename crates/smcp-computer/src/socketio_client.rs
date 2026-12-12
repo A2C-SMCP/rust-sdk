@@ -14,14 +14,12 @@ use crate::desktop::{organize_desktop, WindowInfo};
 use crate::errors::{ComputerError, ComputerResult};
 use crate::mcp_clients::manager::MCPServerManager;
 use crate::mcp_clients::model::MCPServerInput;
-use crate::office_rejoin::{
-    backoff_delay, classify_rejoin_error, retry_fits_budget, RejoinVerdict,
-};
 use crate::skills::naming::parse_skill_name;
 use crate::status::{LifecycleState, RuntimeStatus};
 use base64::Engine as _;
 use futures_util::FutureExt;
 use serde_json::Value;
+use smcp::utils::office_rejoin::{backoff_delay, retry_fits_budget, RejoinError, RejoinVerdict};
 use smcp::{
     events::{
         CLIENT_GET_BLOB, CLIENT_GET_CONFIG, CLIENT_GET_DESKTOP, CLIENT_GET_RESOURCES,
@@ -1506,8 +1504,8 @@ impl SmcpComputerClient {
                 }
                 Err(JoinOfficeFailure::Interrupted(error)) => {
                     // 连接级失效：Close/Connect 生命周期接管。保留 desired/pending_updates，
-                    // 不重试、不迁移 lifecycle——下一次 Connect 会重放同一意图（#234 / 镜像
-                    // Agent `RejoinVerdict::Interrupted`）。
+                    // 不重试、不迁移 lifecycle——下一次 Connect 会重放同一意图（#234；与 Agent
+                    // 同源，见 `smcp::utils::office_rejoin::RejoinVerdict::Interrupted`）。
                     drop(operation_guard);
                     debug!(
                         "Automatic rejoin of office {} interrupted by transport loss ({}); \
@@ -1531,7 +1529,7 @@ impl SmcpComputerClient {
                     // 退避与分类都不占用操作门，让显式 join/leave 抢占。
                     drop(operation_guard);
 
-                    match classify_rejoin_error(&error) {
+                    match error.rejoin_verdict() {
                         // `Verdict` 不携带连接级错误；保留分支以穷尽三态（防御性）。
                         RejoinVerdict::Interrupted => return,
                         RejoinVerdict::Permanent => break StopReason::Permanent(error),
