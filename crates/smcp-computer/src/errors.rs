@@ -8,6 +8,7 @@
 * 描述: Computer模块的错误定义 / Error definitions for Computer module
 */
 
+use smcp::utils::office_rejoin::{RejoinError, RejoinErrorKind};
 use thiserror::Error;
 
 /// Computer模块的Result类型别名 / Result type alias for Computer module
@@ -203,6 +204,25 @@ impl From<Box<dyn std::error::Error + Send + Sync>> for ComputerError {
 impl From<crate::mcp_clients::RenderError> for ComputerError {
     fn from(err: crate::mcp_clients::RenderError) -> Self {
         ComputerError::RenderError(err.to_string())
+    }
+}
+
+/// Computer 错误 → 回房类别的适配 / adapter from `ComputerError` to the shared rejoin policy.
+///
+/// 与 Agent 侧同构：仅传输层 [`ComputerError::ConnectionError`] 是「绑定会话失效」（交给
+/// Close/Connect 生命周期，保留重放意图且不重试）；对端 [`ComputerError::ProtocolRejection`]
+/// 按其码交公共裁决（仅 `4101` 可退避重试）；其余（ACK 超时 / 坏形状 / 普通失败）一律永久失败。
+///
+/// 生产路径上 `JoinOfficeFailure::Interrupted` 会在进入分类前分流连接级失败；此映射同时供
+/// CLI 回房重试与防御性测试使用，保持三态穷尽。
+/// 白名单、退避曲线与预算判据见 [`smcp::utils::office_rejoin`]（单一权威，不得在此复制）。
+impl RejoinError for ComputerError {
+    fn rejoin_error_kind(&self) -> RejoinErrorKind {
+        match self {
+            ComputerError::ConnectionError(_) => RejoinErrorKind::Connection,
+            ComputerError::ProtocolRejection { code, .. } => RejoinErrorKind::Protocol(*code),
+            _ => RejoinErrorKind::Other,
+        }
     }
 }
 

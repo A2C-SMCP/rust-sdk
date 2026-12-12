@@ -1,43 +1,25 @@
 /*!
 * 文件名: office
 * 作者: JQQ
-* 描述: Agent 侧 Office 成员关系状态机与重连回房策略 / Agent-side office membership state machine
-*       and reconnect-rejoin policy
+* 描述: Agent 侧 Office 成员关系状态机与回房裁决适配 / Agent-side office membership state machine
+*       and rejoin-verdict adapter
 *
 * 背景（#219，镜像 python-sdk#203）：Socket.IO 房间成员关系属于**会话**——传输层自动重连后
 * namespace 换新 SID，服务端已随旧会话销毁成员关系，客户端若只保留本地状态就会「看起来还在房间、
 * 实际收不到任何房间流量」。故客户端必须自己记住**入房意图**，并在 namespace 重连后重放
 * `server:join_office` 取得服务端裁决。
 *
-* 本模块只承载两件事：
+* 本模块承载：
 *
 * 1. `OfficeMembership`（crate 内部）——意图 / 已确认状态 / 世代（generation）状态机，与
 *    `smcp-computer` 的 `OfficeMembership`（#204/#211）同构；
-* 2. **纯函数**形式的回房策略（拒绝码分类、退避曲线、预算判据）——传输层为具体 struct 无 mock 接缝，
-*    把可判定逻辑抽成纯函数是本仓既有做法（见 `crates/smcp-agent/src/protocol_error.rs`）。
+* 2. `SmcpAgentError` 到回房裁决的**薄适配**（[`RejoinError`] impl）——白名单、退避曲线、
+*    预算判据与裁决本身已上收 [`smcp::utils::office_rejoin`]（#267 / #321 单一权威），
+*    本模块不得再复制策略实现。
 */
 
-use std::time::Duration;
-
 use crate::error::SmcpAgentError;
-
-/// 恢复路径上**可退避重试**的协议码：`4101 Room Full`（本 role 席位被占）。
-///
-/// 该码的**瞬态**成因只可能出现在「传输层重连后的恢复路径」上——静默断线使服务端仍持有本客户端的
-/// 旧会话，新会话必然撞上「每 role 一席」检查（协议 error-handling.md §4101、room-model.md §静默
-/// 断线与会话回收）。首次入房不存在这一窗口（此前本客户端无会话）。
-///
-/// **`4105 Name Conflict` 已于 protocol#66 转预留码**（房内同名唯一由席位规则蕴含），不在可重试集：
-/// 收到即按**协议违规**处理（记录并放弃，见 [`parse_room_ack`](crate::protocol_error::parse_room_ack)
-/// 的违规告警），绝不臆断重试。`4106 Already In Room` 同理不在此列：重连产生的是新会话（服务端侧
-/// `office_id` 为空），不可能「已在其它房」；它只由客户端自身状态错误产生，须先显式退房再入新房。
-pub(crate) const TRANSIENT_ROOM_CONFLICT_CODES: [i64; 1] = [4101];
-
-/// 回房重试的**初始退避间隔**（1s）。
-pub(crate) const OFFICE_REJOIN_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
-
-/// 回房重试的**退避封顶**（8s）。
-pub(crate) const OFFICE_REJOIN_BACKOFF_MAX: Duration = Duration::from_secs(8);
+use smcp::utils::office_rejoin::{RejoinError, RejoinErrorKind};
 
 /// Agent 的入房意图：`(office_id, agent_name)`。
 ///
@@ -449,59 +431,32 @@ impl OfficeMembership {
     }
 }
 
-/// 回房单次重放的裁决分类 / verdict classification of a single rejoin replay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RejoinVerdict {
-    /// 瞬态冲突（仅 `4101`）：服务端可能尚未回收旧会话，可在**预算内**退避重试。
-    TransientConflict,
-    /// The bound call's namespace was invalidated. Close/Connect owns the next state;
-    /// this attempt must neither retry nor erase the intent awaiting that lifecycle event.
-    Interrupted,
-    /// 永久失败：其它协议码、未获裁决（形状不认识）或普通发送错误。
-    Permanent,
-}
-
-/// 判定单次回房失败是否值得重试。
+/// Agent 错误 → 回房类别的适配 / adapter from `SmcpAgentError` to the shared rejoin policy.
 ///
-/// Only [`TRANSIENT_ROOM_CONFLICT_CODES`] permit retry in the same session. A bound
-/// replay call's Connection error denotes session invalidation, not a server rejection:
-/// leave intent handling to the reason-bearing lifecycle event. Unknown ACKs, timeouts,
-/// and ordinary send failures remain permanent failures for this attempt.
-pub(crate) fn classify_rejoin_error(error: &SmcpAgentError) -> RejoinVerdict {
-    match error {
-        SmcpAgentError::Connection(_) => RejoinVerdict::Interrupted,
-        SmcpAgentError::Protocol(protocol)
-            if TRANSIENT_ROOM_CONFLICT_CODES.contains(&protocol.code) =>
-        {
-            RejoinVerdict::TransientConflict
+/// 只有传输层 [`SmcpAgentError::Connection`] 是「绑定会话失效」——交给 Close/Connect 生命周期，
+/// 保留重放意图且不重试；对端 [`SmcpAgentError::Protocol`] 拒绝按其码交公共裁决（仅 `4101` 可
+/// 退避重试）；其余（超时、坏 ACK 形状、普通发送失败）一律永久失败。
+///
+/// 白名单、退避曲线与预算判据见 [`smcp::utils::office_rejoin`]（单一权威，不得在此复制）。
+impl RejoinError for SmcpAgentError {
+    fn rejoin_error_kind(&self) -> RejoinErrorKind {
+        match self {
+            SmcpAgentError::Connection(_) => RejoinErrorKind::Connection,
+            SmcpAgentError::Protocol(protocol) => RejoinErrorKind::Protocol(protocol.code),
+            _ => RejoinErrorKind::Other,
         }
-        _ => RejoinVerdict::Permanent,
     }
-}
-
-/// 第 `attempt` 次尝试失败后的退避延迟（`attempt` 自 1 起）：`1s → 2s → 4s → 8s`，此后封顶 8s。
-///
-/// 曲线归 SDK 自治（协议 error-handling.md §建议的重试策略）；对外可配的是**总预算**
-/// （[`crate::config::SmcpAgentConfig::office_rejoin_budget_secs`]）。
-pub(crate) fn backoff_delay(attempt: u32) -> Duration {
-    let shift = attempt.saturating_sub(1).min(3);
-    let delay = OFFICE_REJOIN_BACKOFF_INITIAL.saturating_mul(1u32 << shift);
-    delay.min(OFFICE_REJOIN_BACKOFF_MAX)
-}
-
-/// 预算判据：退避后再发起一次尝试是否仍落在预算内。
-///
-/// 预算约束的是**尝试起始时刻**（`elapsed + delay ≤ budget`），故单次尝试自身的耗时不计入预算——
-/// 总耗时上界 ≈ 预算 + 单次 `server:join_office` 的 ack 等待上限。这样默认预算 60s 在覆盖 socket.io
-/// 默认最长回收窗口 45s（`ping_interval(25) + ping_timeout(20)`）之后仍留有一次尝试的余量。
-pub(crate) fn retry_fits_budget(elapsed: Duration, delay: Duration, budget: Duration) -> bool {
-    elapsed.saturating_add(delay) <= budget
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol_error::SmcpProtocolError;
+    use smcp::utils::office_rejoin::{
+        backoff_delay, retry_fits_budget, RejoinVerdict, OFFICE_REJOIN_BACKOFF_INITIAL,
+        OFFICE_REJOIN_BACKOFF_MAX, TRANSIENT_ROOM_CONFLICT_CODES,
+    };
+    use std::time::Duration;
 
     fn intent(office: &str, name: &str) -> OfficeIntent {
         OfficeIntent {
@@ -826,7 +781,7 @@ mod tests {
     fn only_transient_room_conflicts_are_retryable() {
         for code in TRANSIENT_ROOM_CONFLICT_CODES {
             assert_eq!(
-                classify_rejoin_error(&protocol_error(code)),
+                protocol_error(code).rejoin_verdict(),
                 RejoinVerdict::TransientConflict,
                 "code {code} 是重连恢复路径上的瞬态冲突，必须可重试"
             );
@@ -834,7 +789,7 @@ mod tests {
         // `4105` 已转预留码（protocol#66）：收到按协议违规处理——判永久失败，绝不臆断重试。
         for code in [400, 403, 4103, 4104, 4105, 4106, 4299, -1] {
             assert_eq!(
-                classify_rejoin_error(&protocol_error(code)),
+                protocol_error(code).rejoin_verdict(),
                 RejoinVerdict::Permanent,
                 "code {code} 重试不改变结果，必须判定为永久失败"
             );
@@ -842,12 +797,20 @@ mod tests {
         // Neither timeout nor session invalidation retries here, but only lifecycle
         // invalidation preserves intent for the next Connect callback.
         assert_eq!(
-            classify_rejoin_error(&SmcpAgentError::Timeout),
+            SmcpAgentError::Timeout.rejoin_verdict(),
             RejoinVerdict::Permanent
         );
         assert_eq!(
-            classify_rejoin_error(&SmcpAgentError::connection("lost")),
+            SmcpAgentError::connection("lost").rejoin_verdict(),
             RejoinVerdict::Interrupted
+        );
+        // 普通发送失败（transport 层 → `Network`）**不属于** `Connection`：分类层判永久。
+        // 连接级失效的「保留意图」处置由调用方前置分流（Computer 侧在分类前归 Interrupted），
+        // 该差异是既有行为，见 `smcp::utils::office_rejoin` 模块文档。
+        assert_eq!(
+            SmcpAgentError::Network(Box::new(tf_rust_socketio::Error::IncompletePacket()))
+                .rejoin_verdict(),
+            RejoinVerdict::Permanent
         );
     }
 
