@@ -1334,6 +1334,42 @@ mod tests {
         );
     }
 
+    /// #314：mcp.json 声明名的编码凭据在 snapshot diagnostics 与序列化 JSON 中脱敏。
+    #[test]
+    fn snapshot_diagnostics_redact_encoded_declaration_names_314() {
+        let tmp = TempDir::new().unwrap();
+        let env = xdg_env(&tmp);
+        let home = tmp.path().join("home");
+        let wd = tmp.path().join("wd");
+        let mcp_path = tmp.path().join("mcp.json");
+        write(
+            &mcp_path,
+            r#"{"servers":{"alice%3Apw%40host":"not-an-object"}}"#,
+        );
+
+        let snap = resolve_snapshot(SnapshotArgs {
+            cwd: Some(&wd),
+            env: Some(&env),
+            home: Some(&home),
+            flag_mcp_config_path: Some(&mcp_path),
+            managed_mcp_path: Some(&no_managed(&tmp)),
+            ..Default::default()
+        });
+
+        assert!(
+            snap.diagnostics
+                .iter()
+                .any(|d| d.field == "servers.<redacted-git-source>"),
+            "diagnostics={:?}",
+            snap.diagnostics
+        );
+        let json = serde_json::to_string(&snap).expect("snapshot serializes");
+        assert!(
+            !json.contains('%') && !json.contains("alice"),
+            "序列化 sink 不得回显编码凭据: {json}"
+        );
+    }
+
     /// #128：损坏的 local `mcp.local.json` → 诊断 scope=Local、source_path 指向 local 文件。
     #[test]
     fn snapshot_exposes_diagnostics_for_corrupt_local_mcp_128() {

@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use smcp::utils::path::resolve_xdg_first;
 
+use super::redaction::sanitize_source_path;
 use super::schema::{validate_settings, SettingsScope, SettingsValidationError};
 
 // ---------------------------------------------------------------------------
@@ -266,7 +267,7 @@ pub fn load_settings_file(
                     scope,
                     field: "<file>".to_string(),
                     reason: format!("unreadable: {exc}"),
-                    source_path: Some(source.into_owned()),
+                    source_path: Some(sanitize_source_path(&source)),
                 }],
             );
         }
@@ -281,7 +282,7 @@ pub fn load_settings_file(
                     scope,
                     field: "<file>".to_string(),
                     reason: format!("corrupt JSON: {exc}"),
-                    source_path: Some(source.into_owned()),
+                    source_path: Some(sanitize_source_path(&source)),
                 }],
             )
         }

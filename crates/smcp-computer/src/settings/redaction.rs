@@ -15,10 +15,31 @@
 //! `Debug` / `Display` 会把枚举字段直接带入日志；配置导出则只替换已确认的 userinfo 面，保留其余 URL。
 
 use percent_encoding::percent_decode_str;
+use unicode_normalization::UnicodeNormalization;
 use url::Url;
 
 /// 无法安全呈现的 Git 来源占位符 / placeholder for a Git source that cannot be shown safely.
 pub(crate) const REDACTED_GIT_SOURCE: &str = "<redacted-git-source>";
+
+/// 控制字符 + Unicode 格式/行分隔符（bidi 覆写 / 零宽 / 行分隔）替换为空格，防 CLI/日志注入。
+pub(crate) fn scrub_diagnostic_chars(text: &str) -> String {
+    text.chars()
+        .map(|c| if is_unsafe_display_char(c) { ' ' } else { c })
+        .collect()
+}
+
+/// 终端展示不安全的字符：C0/C1 控制符（`char::is_control`）+ 常见 Unicode 格式/行分隔符。
+fn is_unsafe_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+}
 
 /// 若 `url` 的 authority 段含非空 userinfo，返回以 `replacement` 替换 userinfo 后的新串。
 ///
@@ -89,12 +110,12 @@ pub(crate) fn git_source_for_error(raw: &str) -> String {
     git_url_for_display(raw)
 }
 
-/// URL path 任一段是否呈凭据样文本（percent-decode 后同时含 `:` 与 `@`，如 `alice:PW@host`）。
+/// URL path 任一段是否呈凭据样文本（任一 percent-decode → NFKC 形态同时含 `:` 与 `@`，
+/// 如 `alice:PW@host`；轮数耗尽仍残 `%` 亦 fail-closed）。
 fn path_has_credential_like_text(parsed: &Url) -> bool {
     parsed.path_segments().is_some_and(|mut segments| {
         segments.any(|segment| {
-            let decoded = percent_decode_str(segment).decode_utf8_lossy();
-            decoded.contains(':') && decoded.contains('@')
+            decode_chain_any(segment, |form| form.contains(':') && form.contains('@'))
         })
     })
 }
@@ -224,6 +245,381 @@ fn is_scheme_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
 }
 
+// ---------------------------------------------------------------------------
+// 凭据形态归一链 / credential-shape decode chain（#314，镜像 python-sdk#313）
+// ---------------------------------------------------------------------------
+
+/// 归一链最大轮数；耗尽后仍残 `%` → fail-closed（无法证明无凭据）。
+const MAX_CREDENTIAL_DECODE_ROUNDS: usize = 10;
+
+/// 归一链：每轮 percent-decode → NFKC，直到不动点（上限 [`MAX_CREDENTIAL_DECODE_ROUNDS`] 轮）。
+fn credential_decode_forms(text: &str) -> Vec<String> {
+    let mut forms = Vec::with_capacity(2);
+    forms.push(text.to_string());
+    let mut current = text.to_string();
+    for _ in 0..MAX_CREDENTIAL_DECODE_ROUNDS {
+        let decoded = percent_decode_str(&current).decode_utf8_lossy();
+        let normalized: String = decoded.as_ref().nfkc().collect();
+        if normalized == current {
+            break;
+        }
+        current = normalized;
+        forms.push(current.clone());
+    }
+    forms
+}
+
+/// userinfo 形态：最后一个 `@` 出现在首个 `:` 之后（`alice:pw@host`）。
+///
+/// 名字/token 轴口径：不剥 Windows 盘符前缀——单字母用户名（`x:pw@host`）不能被误当盘符。
+fn has_userinfo_shape(text: &str) -> bool {
+    match text.find(':') {
+        Some(colon) => text.rfind('@').is_some_and(|at| at > colon),
+        None => false,
+    }
+}
+
+/// scp-like 形态：按 `/`、`\` 分段，任一段匹配 `user@host:`。
+fn has_scp_like_source(text: &str) -> bool {
+    text.split(['/', '\\']).any(|segment| {
+        let Some((user, rest)) = segment.split_once('@') else {
+            return false;
+        };
+        if user.is_empty()
+            || user
+                .chars()
+                .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '\\' | '@' | ':'))
+        {
+            return false;
+        }
+        let Some((host, _)) = rest.split_once(':') else {
+            return false;
+        };
+        !host.is_empty()
+            && host
+                .chars()
+                .all(|ch| !ch.is_whitespace() && !matches!(ch, '/' | '\\' | '@' | ':'))
+    })
+}
+
+fn has_credential_shape(text: &str) -> bool {
+    has_userinfo_shape(text) || has_scp_like_source(text)
+}
+
+/// 任一解码形态命中谓词；轮数耗尽且末形态仍含 `%` → fail-closed。
+fn decode_chain_any(text: &str, predicate: impl Fn(&str) -> bool) -> bool {
+    let forms = credential_decode_forms(text);
+    if forms.iter().any(|form| predicate(form)) {
+        return true;
+    }
+    forms.len() > MAX_CREDENTIAL_DECODE_ROUNDS
+        && forms.last().is_some_and(|form| form.contains('%'))
+}
+
+fn decode_chain_has_credential_shape(text: &str) -> bool {
+    decode_chain_any(text, has_credential_shape)
+}
+
+fn decode_chain_has_userinfo(text: &str) -> bool {
+    decode_chain_any(text, has_userinfo_shape)
+}
+
+fn decode_chain_has_scp_like(text: &str) -> bool {
+    decode_chain_any(text, has_scp_like_source)
+}
+
+// ---------------------------------------------------------------------------
+// settings reason 诊断回显漏斗 / settings reason diagnostic funnel（#314）
+// ---------------------------------------------------------------------------
+
+/// settings 校验 `reason` 的诊断回显漏斗。
+///
+/// 保留 reason 结构与措辞，只替换 value token：引号感知 token 化；每个 token 先判 Windows
+/// drive/device 路径（干净盘符路径逐字可读），其余过散文漏斗并做 decode-chain 复核；命中即整 token
+/// 替换为 [`REDACTED_GIT_SOURCE`]。控制/格式字符最终统一 scrub。幂等：`f(f(x)) == f(x)`。
+pub(crate) fn sanitize_settings_reason(reason: &str) -> String {
+    let mut out = String::with_capacity(reason.len());
+    let mut rest = reason;
+    while let Some(first) = rest.chars().next() {
+        if first.is_whitespace() {
+            out.push(first);
+            rest = &rest[first.len_utf8()..];
+            continue;
+        }
+        let (token, tail) = split_reason_token(rest);
+        out.push_str(&sanitize_reason_token(token));
+        rest = tail;
+    }
+    scrub_diagnostic_chars(&out)
+}
+
+/// 单个不可信值 → reason 内嵌展示：先 scrub；整值呈凭据形态即整值占位
+/// （含空白劈开的 userinfo——值本身不再分词，构造点用它替代裸拼接）。
+pub(crate) fn sanitize_untrusted_value_for_reason(value: &str) -> String {
+    let scrubbed = scrub_diagnostic_chars(value);
+    if decode_chain_has_credential_shape(&scrubbed) {
+        REDACTED_GIT_SOURCE.to_string()
+    } else {
+        scrubbed
+    }
+}
+
+/// `source_path` 展示值：scrub + 凭据形态整值 fail-closed。
+///
+/// 路径按路径对待：该轴已知是路径，Windows drive/device 前缀**无条件**剥除（不做用户名
+/// 歧义保护——`C:pw@host` 的 `C:` 是盘符而非用户名）；干净盘符/含 `@` 的普通路径逐字可读。
+/// userinfo 形态（`alice:pw@host`）整值占位。**不**对 POSIX 路径段做 scp-like 判定——
+/// `/tmp/user@host:443/x` 是合法路径，不能因 `@`/`:` 被整条遮蔽。路径轴 `?`/`#` 尾部
+/// （query/fragment 可承载凭据）同样整值 fail-closed。
+pub(crate) fn sanitize_source_path(path: &str) -> String {
+    let scrubbed = scrub_diagnostic_chars(path);
+    let candidate = strip_path_root_prefixes(&scrubbed);
+    if path_like_has_query_tail(candidate) || decode_chain_has_userinfo(candidate) {
+        REDACTED_GIT_SOURCE.to_string()
+    } else {
+        scrubbed
+    }
+}
+
+/// source_path 轴的无歧义前缀剥离：`\\?\`/`\\.\` device 前缀 + `^[A-Za-z]:` 盘符。
+fn strip_path_root_prefixes(path: &str) -> &str {
+    let after_device = path
+        .strip_prefix("\\\\?\\")
+        .or_else(|| path.strip_prefix("\\\\.\\"))
+        .unwrap_or(path);
+    let bytes = after_device.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &after_device[2..]
+    } else {
+        after_device
+    }
+}
+
+/// serde 错误消息 → reason 展示值（`{prefix}: {error}` 形态）。
+///
+/// serde 把不可信值裸放进反引号；值内嵌反引号会破坏 token 配对（编码凭据被拆成两段逃过
+/// token 漏斗）。消息整体解码后呈凭据形态 → 输出不含原值的静态诊断（fail-closed）；
+/// 否则走 reason 漏斗。
+///
+/// 取舍：静态前缀必带 `:`，故「消息任一解码形态出现 `@`」即视为 userinfo 形态整条静态化
+/// （如 `invalid type: string "user@example.com"` 也会隐藏细节）。这是安全方向的有意
+/// fail-closed；不含 `@` 的正常诊断逐字保留。
+pub(crate) fn sanitize_serde_error_reason(prefix: &str, error: impl std::fmt::Display) -> String {
+    let raw = format!("{prefix}: {error}");
+    if decode_chain_has_credential_shape(&scrub_diagnostic_chars(&raw)) {
+        return format!("{prefix}: malformed value (details redacted)");
+    }
+    sanitize_settings_reason(&raw)
+}
+
+/// 引号感知 token 切分：以引号（`"` / `'` / `` ` ``）开头的 token 吃到未转义闭引号；否则吃到空白。
+///
+/// 反引号覆盖 serde 错误消息中的值（`unknown variant \`...\``），防止含空白的凭据形态被拆成两半。
+fn split_reason_token(rest: &str) -> (&str, &str) {
+    let Some(first) = rest.chars().next() else {
+        return ("", "");
+    };
+    if is_reason_quote(first) {
+        let mut escaped = false;
+        for (index, ch) in rest.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == first {
+                let end = index + ch.len_utf8();
+                return (&rest[..end], &rest[end..]);
+            }
+        }
+        return (rest, "");
+    }
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    (&rest[..end], &rest[end..])
+}
+
+fn sanitize_reason_token(span: &str) -> String {
+    let (quote, core) = strip_outer_quote(span);
+    // Windows 路径值按路径处理：先解 Debug 字面量（Rust `{path:?}` 形态）、剥 drive/device 前缀，
+    // 再做凭据判定；干净路径保持原 span 逐字可读（镜像 python #329 C1 已定边界）。
+    let unescaped = quote.and_then(|_| unescape_debug_literal(core));
+    let path_candidate: Option<&str> = match &unescaped {
+        Some(text) => Some(text.as_str()),
+        None if quote.is_none() => Some(core),
+        None => None,
+    };
+    if let Some(candidate) = path_candidate {
+        if let Some(body) = windows_path_body(candidate) {
+            // 路径轴：`?`/`#` 尾部可承载凭据（query/fragment），干净盘符路径也不得原样外显尾部。
+            if path_like_has_query_tail(body)
+                || decode_chain_has_scp_like(body)
+                || decode_chain_has_userinfo(body)
+            {
+                return REDACTED_GIT_SOURCE.to_string();
+            }
+            return span.to_string();
+        }
+    }
+    let shown = redact_git_urls_in_text(core);
+    // 合法 URL 的 query/fragment 会被漏斗剥除；shown 仍残留字面 `?`/`#` 说明 token 内有未被
+    // 清洗的尾部（如「合法 URL + 空白 + 后续 query 文本」），一律 fail-closed。非法 scheme
+    // （`x?://...`）同样落此规则。
+    if path_like_has_query_tail(core) && shown.contains(['?', '#']) {
+        return REDACTED_GIT_SOURCE.to_string();
+    }
+    // 复核用解义后的原文：Debug 转义（`\u{3a}` 等）不得成为凭据形态的藏身处。
+    let check_raw = unescaped.as_deref().unwrap_or(core);
+    if reason_token_needs_redaction(&shown, check_raw) {
+        return REDACTED_GIT_SOURCE.to_string();
+    }
+    match quote {
+        Some(quote) => format!("{quote}{shown}{quote}"),
+        None => shown,
+    }
+}
+
+fn is_reason_quote(ch: char) -> bool {
+    matches!(ch, '"' | '\'' | '`')
+}
+
+/// 去外层配对引号；未闭合/不配对时视为无引号。
+fn strip_outer_quote(span: &str) -> (Option<char>, &str) {
+    let mut chars = span.chars();
+    let Some(quote) = chars.next() else {
+        return (None, span);
+    };
+    if !is_reason_quote(quote) {
+        return (None, span);
+    }
+    let core = &span[quote.len_utf8()..];
+    let Some(last) = core.chars().next_back() else {
+        return (None, span);
+    };
+    if last != quote {
+        return (None, span);
+    }
+    (Some(quote), &core[..core.len() - quote.len_utf8()])
+}
+
+/// 解 Rust Debug 字符串字面量的常见转义；无法完整解析时返回 `None`（回退通用漏斗）。
+fn unescape_debug_literal(core: &str) -> Option<String> {
+    let mut out = String::with_capacity(core.len());
+    let mut chars = core.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '0' => out.push('\0'),
+            'u' => {
+                if chars.next()? != '{' {
+                    return None;
+                }
+                let mut hex = String::new();
+                loop {
+                    let next = chars.next()?;
+                    if next == '}' {
+                        break;
+                    }
+                    hex.push(next);
+                }
+                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Windows drive/device 路径值的 body（已剥前缀）；不是路径语言时返回 `None`。
+fn windows_path_body(text: &str) -> Option<&str> {
+    let after_device = text
+        .strip_prefix("\\\\?\\")
+        .or_else(|| text.strip_prefix("\\\\.\\"));
+    let candidate = after_device.unwrap_or(text);
+    let bytes = candidate.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if !has_drive {
+        return after_device.map(|_| candidate);
+    }
+    if after_device.is_none() {
+        // drive 前缀只有在首 `@` 前出现路径分隔符时才按路径对待（`x:pw@host` 是用户名，不是盘符）。
+        let at = candidate.find('@').unwrap_or(candidate.len());
+        let head = &candidate[..at];
+        if !head.contains('/') && !head.contains('\\') {
+            return None;
+        }
+    }
+    Some(&candidate[2..])
+}
+
+/// 路径样文本（含 `/` 或 `\`）是否带 `?`/`#` 尾部（query/fragment 可承载凭据）。
+fn path_like_has_query_tail(text: &str) -> bool {
+    (text.contains('/') || text.contains('\\')) && text.contains(['?', '#'])
+}
+
+/// `shown` 中的 `://` 是否由合法 scheme 引导（与 [`redact_git_urls_in_text`] 的判定同口径）。
+///
+/// 非法 scheme（如 `x?://host`）会原样留在漏斗输出里；这类 token 必须按非 URL 处理，
+/// 否则会绕过路径 `?`/`#` 尾部与 raw 复核。
+fn url_scheme_marker(shown: &str) -> Option<usize> {
+    let marker = shown.find("://")?;
+    let mut start = marker;
+    while start > 0 && is_scheme_byte(shown.as_bytes()[start - 1]) {
+        start -= 1;
+    }
+    while start < marker && !shown.as_bytes()[start].is_ascii_alphabetic() {
+        start += 1;
+    }
+    let scheme = &shown[start..marker];
+    if scheme.is_empty() || !scheme.bytes().all(is_scheme_byte) {
+        return None;
+    }
+    Some(marker)
+}
+
+/// reason token 的展示值是否需要 fail-closed。
+fn reason_token_needs_redaction(shown: &str, raw: &str) -> bool {
+    let Some(scheme_end) = url_scheme_marker(shown) else {
+        // 原始 token 也参与判定：散文漏斗可能已局部替换（空白劈开的 userinfo `alice:my pw@corp`
+        // 只剩 `pw@host`），只查 shown 会放过「密码含空格」形态。非法 scheme 的 `x?://...`
+        // 同样落此分支，路径 `?`/`#` 尾部一并 fail-closed。
+        return decode_chain_has_credential_shape(shown)
+            || decode_chain_has_credential_shape(raw)
+            || path_like_has_query_tail(raw);
+    };
+    let after = &shown[scheme_end + 3..];
+    let authority_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let authority = &after[..authority_end];
+    let rest = &after[authority_end..];
+    if decode_chain_has_credential_shape(authority) || decode_chain_has_credential_shape(rest) {
+        return true;
+    }
+    // authority 任一解码形态含 `:`（端口/伪 authority）时，回查原始 token authority 的 `@`
+    // （展示漏斗可能已剥掉字面 userinfo；编码 authority 的 `@` 不能随之静默放行）。
+    let authority_has_colon = credential_decode_forms(authority)
+        .iter()
+        .any(|form| form.contains(':'));
+    if !authority_has_colon {
+        return false;
+    }
+    let raw_after = raw.find("://").map_or(raw, |index| &raw[index + 3..]);
+    let raw_authority = raw_after.split(['/', '?', '#']).next().unwrap_or_default();
+    credential_decode_forms(raw_authority)
+        .iter()
+        .any(|form| form.contains('@'))
+}
+
 /// 脱敏散文中的完整 Git source token；用于 Git stderr、公开错误等上游诊断文本。
 ///
 /// 任何 `scheme://` 形态都按不可信来源处理：受支持且可解析的 scheme 仅保留
@@ -269,9 +665,15 @@ pub(crate) fn redact_git_urls_in_text(text: &str) -> String {
 /// 未验证的 marketplace name/target 的公开展示边界。
 ///
 /// 合法 kebab 名不含 URL 结构，调用本函数后逐字保持；恶意或畸形输入若嵌入 Git source，则按与公开错误
-/// 相同的 fail-closed 规则脱敏。
+/// 相同的 fail-closed 规则脱敏。展示漏斗之后再做 decode-chain（percent-decode → NFKC）复核：
+/// 裸编码/全角凭据形态（`alice%3Apw%40mp`、`ａｌｉｃｅ：ｐｗ＠ｍｐ`）同样整值 fail-closed（#314）。
 pub(crate) fn untrusted_name_for_display(raw: &str) -> String {
-    redact_git_urls_in_text(raw)
+    let shown = redact_git_urls_in_text(raw);
+    if decode_chain_has_credential_shape(&shown) {
+        REDACTED_GIT_SOURCE.to_string()
+    } else {
+        shown
+    }
 }
 
 #[cfg(test)]
@@ -531,5 +933,270 @@ mod tests {
             untrusted_name_for_display("lowercase-kebab"),
             "lowercase-kebab"
         );
+    }
+
+    /// 构造 N 层全量 percent-encoding（每一层把全部字节再编码一次）。
+    fn percent_encode_layers(input: &str, layers: usize) -> String {
+        let mut encoded = input.to_string();
+        for _ in 0..layers {
+            encoded = encoded.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        }
+        encoded
+    }
+
+    /// #314：裸 percent-encoded / NFKC 全角凭据形态名字必须 fail-closed。
+    ///
+    /// 名字漏斗不能只认字面 `scheme://` / scp-like；先过展示漏斗，再对输出做
+    /// decode-chain（percent-decode → NFKC）复核，任一形态呈 userinfo / scp-like 即整值占位。
+    #[test]
+    fn untrusted_name_for_display_fails_closed_on_encoded_credential_forms() {
+        for raw in [
+            "alice%3Apw%40mp",
+            "alice%253Apw%2540mp",
+            "alice%40corp:pw%40example.com",
+            "ａｌｉｃｅ：ｐｗ＠ｍｐ",
+            "alice％３Apw％４０mp",
+            "https://alice%3Apw%40host/repo",
+            "https%3A%2F%2Falice%3Apw%40host%2Frepo",
+            "glpat-xxx%40host%3Apath",
+            "x%3Apw%40host",
+            "https://example.com/team/alice%3Ahunter2/x@example.com",
+        ] {
+            let got = untrusted_name_for_display(raw);
+            assert_eq!(got, REDACTED_GIT_SOURCE, "{raw}");
+            for needle in ["alice", "pw", "hunter2", "glpat", "%"] {
+                assert!(!got.contains(needle), "{raw} -> {got}");
+            }
+        }
+    }
+
+    /// #314 负对照：干净名字（含合法 `@`、字面 `%`）逐字不变，防过度脱敏。
+    #[test]
+    fn untrusted_name_for_display_keeps_clean_names_readable() {
+        for raw in [
+            "lowercase-kebab",
+            "acme",
+            "figma.mcp",
+            "repo@2.git",
+            "alice@corp",
+            "100%25done",
+            "Bad_Name@mp",
+            "alice@corp@mp",
+        ] {
+            assert_eq!(untrusted_name_for_display(raw), raw, "{raw}");
+        }
+    }
+
+    /// #314：decode-chain 轮数耗尽且末形态仍含 `%` → fail-closed；9/10 层完整解码 → 命中形态。
+    #[test]
+    fn untrusted_name_for_display_fails_closed_after_decode_round_exhaustion() {
+        for layers in [9, 10, 11] {
+            let raw = percent_encode_layers("alice:pw@host", layers);
+            assert_eq!(
+                untrusted_name_for_display(&raw),
+                REDACTED_GIT_SOURCE,
+                "layers={layers}"
+            );
+        }
+        // 干净多层百分号（无凭据形态）保持可读：`100%25done` 单层解码后无 `:`/`@`。
+        assert_eq!(untrusted_name_for_display("100%2525done"), "100%2525done");
+    }
+
+    /// #314：URL path 中的凭据支持多层编码（沿用并强化 #302 单层语义）。
+    #[test]
+    fn deeply_encoded_path_credentials_are_fully_redacted() {
+        for raw in [
+            "https://example.com/team/alice%253APW_SECRET%2540example.com/repo.git",
+            "https://example.com/team/alice%25253APW_SECRET%252540example.com/repo.git",
+        ] {
+            let got = git_url_for_display(raw);
+            assert_eq!(got, REDACTED_GIT_SOURCE, "{raw}");
+            assert!(!got.contains("PW_SECRET"), "{raw}");
+        }
+    }
+
+    /// 名字漏斗幂等：已脱敏/已净化输出再过一次不变。
+    #[test]
+    fn untrusted_name_for_display_is_idempotent() {
+        for raw in [
+            "alice%3Apw%40mp",
+            "ａｌｉｃｅ：ｐｗ＠ｍｐ",
+            "lowercase-kebab",
+            "<redacted-git-source>",
+        ] {
+            let once = untrusted_name_for_display(raw);
+            assert_eq!(untrusted_name_for_display(&once), once, "{raw}");
+        }
+    }
+
+    /// #314：reason 漏斗只替换凭据形态 value token，结构/措辞/分隔空白保留。
+    #[test]
+    fn sanitize_settings_reason_redacts_credential_tokens_only() {
+        let cases = [
+            (
+                "invalid path: POSIX path must be absolute: \"/team/alice%3Apw%40host/x\"",
+                "invalid path: POSIX path must be absolute: <redacted-git-source>",
+            ),
+            (
+                "bad name: ａｌｉｃｅ：ｐｗ＠ｍｐ",
+                "bad name: <redacted-git-source>",
+            ),
+            (
+                "key alice%3Apw%40mp rejected",
+                "key <redacted-git-source> rejected",
+            ),
+            (
+                "cross: https://example.com/team/alice%3Ahunter2/x@example.com",
+                "cross: <redacted-git-source>",
+            ),
+            (
+                "split: \"alice:my pw@corp\"",
+                "split: <redacted-git-source>",
+            ),
+            // Debug 转义形态不得成为凭据藏身处（复核用解义后的原文）。
+            (
+                r#"escaped: "alice\u{3a}pw\u{40}host""#,
+                "escaped: <redacted-git-source>",
+            ),
+            // serde 消息用反引号包裹值；含空白的凭据必须整段命中，不得按空白劈开。
+            (
+                "unknown variant `alice:my pw@host`, expected one of `stdio`, `sse`",
+                "unknown variant <redacted-git-source>, expected one of `stdio`, `sse`",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(sanitize_settings_reason(input), expected, "{input}");
+        }
+    }
+
+    /// #314 负对照：干净诊断逐字不变（含盘符/device 路径、合法 `@`、字面 `%`、双空格）。
+    #[test]
+    fn sanitize_settings_reason_keeps_clean_diagnostics() {
+        for clean in [
+            "invalid path: POSIX path must be absolute: \"relative/path\"",
+            "policy-only field not allowed outside the policy scope (filtered)",
+            "key must be '<plugin>@<marketplace>' (strict kebab)",
+            "100%25done and repo@2.git are fine",
+            "two  spaces stay",
+        ] {
+            assert_eq!(sanitize_settings_reason(clean), clean, "{clean}");
+        }
+        // 干净 Windows 盘符/device 路径（Debug 引号形态）保持逐字可读。
+        for path in [r"C:\repos\alice@corp\x", r"\\?\C:\repos\alice@corp\x"] {
+            let reason = format!("invalid path: {:?}", path);
+            assert_eq!(sanitize_settings_reason(&reason), reason, "{path}");
+        }
+        // 同一路径形态一旦编码凭据 → fail-closed。
+        let dirty = format!("invalid path: {:?}", r"C:\repos\alice%3Apw%40host\x");
+        let got = sanitize_settings_reason(&dirty);
+        assert!(
+            got.contains("<redacted-git-source>") && !got.contains('%') && !got.contains("alice"),
+            "{got}"
+        );
+    }
+
+    /// reason 漏斗幂等（叠加脱敏：validate 出口 → CLI 展示层 → 恢复报告 DTO）。
+    #[test]
+    fn sanitize_settings_reason_is_idempotent() {
+        let samples = vec![
+            "invalid path: POSIX path must be absolute: \"relative/path\"".to_string(),
+            format!(
+                "invalid path: Windows path must be drive-absolute: {:?}",
+                r"C:\repos\alice@corp\x"
+            ),
+            format!("invalid path: {:?}", r"C:\repos\alice%3Apw%40host\x"),
+            "key alice%3Apw%40mp rejected".to_string(),
+            "flag: alice:my pw@corp".to_string(),
+            "unknown <redacted-git-source> stays".to_string(),
+        ];
+        for sample in samples {
+            let once = sanitize_settings_reason(&sample);
+            assert_eq!(sanitize_settings_reason(&once), once, "{sample}");
+        }
+    }
+
+    /// #314：路径样 token 的 `?`/`#` 尾部（query/fragment 可承载凭据）fail-closed。
+    #[test]
+    fn sanitize_settings_reason_redacts_path_query_tails() {
+        for reason in [
+            format!("invalid path: {:?}", r"C:\repos\alice?token=SECRET"),
+            "invalid path: /repo/alice?token=SECRET".to_string(),
+            "invalid path: /repo/alice#frag=SECRET".to_string(),
+            // 非法 scheme 的 `://` token 同样按非 URL 处理，query 尾不得漏出。
+            "bad: x?://host?token=SECRET".to_string(),
+            "bad: x?://alice%3Apw?x=%40host".to_string(),
+            // 合法 URL + 空白 + 后续 query 文本（同一引号 token）：残留 `?` 即 fail-closed。
+            "name: \"https://ok.example foo?token=SECRET\"".to_string(),
+        ] {
+            let got = sanitize_settings_reason(&reason);
+            assert!(
+                !got.contains("SECRET")
+                    && !got.contains('%')
+                    && !got.contains('?')
+                    && !got.contains('#'),
+                "{reason} -> {got}"
+            );
+            assert!(got.contains("<redacted-git-source>"), "{got}");
+        }
+        // 非路径样文本里的普通问号不误伤。
+        let plain = "is this allowed? yes";
+        assert_eq!(sanitize_settings_reason(plain), plain);
+    }
+
+    /// serde 消息反引号分隔符注入：值内嵌反引号破坏 token 配对时整条消息 fail-closed。
+    #[test]
+    fn sanitize_serde_error_reason_fails_closed_on_backtick_injection() {
+        let got = sanitize_serde_error_reason(
+            "invalid MCP server config",
+            "unknown variant `alice%3Asec`%40host`, expected one of `stdio`",
+        );
+        assert!(got.contains("details redacted"), "{got}");
+        assert!(!got.contains('%') && !got.contains("alice"), "{got}");
+        // 合法 URL + 空白 + 后续 query 文本：整消息无 `@`，reason 漏斗按反引号 token 脱敏。
+        let tail = sanitize_serde_error_reason(
+            "invalid input definition",
+            "unknown variant `https://ok.example foo?token=SECRET`, expected one of `PromptString`",
+        );
+        assert!(
+            !tail.contains("SECRET")
+                && !tail.contains('?')
+                && tail.contains("<redacted-git-source>"),
+            "{tail}"
+        );
+        // 取舍：含 `@` 的 serde 值整条静态化（安全方向 fail-closed，见函数文档）。
+        let benign_at = sanitize_serde_error_reason(
+            "invalid MCP server config",
+            "invalid type: string \"user@example.com\", expected u64",
+        );
+        assert!(benign_at.contains("details redacted"), "{benign_at}");
+        assert_eq!(
+            sanitize_serde_error_reason("invalid MCP server config", "missing field `command`"),
+            "invalid MCP server config: missing field `command`"
+        );
+    }
+
+    /// #314：`source_path` 展示值——干净 POSIX/盘符/device 路径逐字可读，凭据形态整值占位。
+    #[test]
+    fn sanitize_source_path_keeps_clean_paths_and_fails_closed_on_credentials() {
+        for clean in [
+            "/tmp/settings.json",
+            "/tmp/alice@corp/settings.json",
+            // 普通 POSIX 路径中的 `@...:` 不是 userinfo，不得整条遮蔽。
+            "/tmp/user@host:443/settings.json",
+            r"C:\repos\alice@corp\settings.json",
+            r"\\?\C:\repos\alice@corp\settings.json",
+            // source_path 轴已知是路径：drive-relative 的 `C:` 无条件剥除，`@` 不应触发占位。
+            "C:pw@host",
+        ] {
+            assert_eq!(sanitize_source_path(clean), clean, "{clean}");
+        }
+        for dirty in [
+            "/tmp/alice:pw@host/settings.json",
+            // query/fragment 尾可承载凭据 → 整值 fail-closed。
+            "/tmp/settings.json?token=SECRET",
+            r"C:\repos\alice%3Apw%40host\x",
+        ] {
+            assert_eq!(sanitize_source_path(dirty), REDACTED_GIT_SOURCE, "{dirty}");
+        }
     }
 }

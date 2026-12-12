@@ -189,8 +189,13 @@ pub fn format_settings_errors(errors: &[crate::settings::SettingsValidationError
             // 治理重挂 flag 错误）——与恢复报告的 `marketplace_declaration_errors` 同一口径。
             let sanitized = crate::settings::recovery::sanitize_marketplace_declaration_error(e);
             let (field, reason) = match &sanitized {
-                Some(dto) => (dto.field.as_str(), dto.reason.as_str()),
-                None => (e.field.as_str(), e.reason.as_str()),
+                Some(dto) => (dto.field.clone(), dto.reason.clone()),
+                // #314：非 marketplace 字段族（enabledPlugins / servers / inputs）与全部 reason 统一走
+                // 展示漏斗（幂等防御；校验出口已脱敏，此处兜住外部直接构造的 error）。
+                None => {
+                    let sanitized = crate::settings::schema::sanitize_settings_error_for_display(e);
+                    (sanitized.field, sanitized.reason)
+                }
             };
             format!("⚠ settings.json[{}]: {field} — {reason}", e.scope.as_str())
         })
@@ -615,6 +620,66 @@ mod tests {
         assert!(lines[1].contains("[user]") && lines[1].contains("allowedMcpServers"));
         // 空输入 → 空输出（无噪音）。
         assert!(format_settings_errors(&[]).is_empty());
+    }
+
+    /// #314：非 marketplace field/reason 的编码凭据形态同样必须脱敏（此前仅 marketplace 声明走漏斗）。
+    #[test]
+    fn format_settings_errors_redacts_non_marketplace_encoded_fields_and_reason() {
+        let errors = vec![
+            SettingsValidationError {
+                scope: SettingsScope::User,
+                field: "enabledPlugins.alice%3Apw%40mp".to_string(),
+                reason: "key must be '<plugin>@<marketplace>' (strict kebab)".to_string(),
+                source_path: None,
+            },
+            SettingsValidationError {
+                scope: SettingsScope::User,
+                field: "readRoots[0]".to_string(),
+                reason: "invalid path: POSIX path must be absolute: \"/team/alice%3Apw%40host/x\""
+                    .to_string(),
+                source_path: None,
+            },
+            SettingsValidationError {
+                scope: SettingsScope::User,
+                field: "enabledPlugins.Bad_Name@mp".to_string(),
+                reason: "key must be '<plugin>@<marketplace>' (strict kebab)".to_string(),
+                source_path: None,
+            },
+            SettingsValidationError {
+                scope: SettingsScope::User,
+                field: "readRoots[1]".to_string(),
+                reason: "invalid path: POSIX path must be absolute: \"relative/path\"".to_string(),
+                source_path: None,
+            },
+        ];
+        let lines = format_settings_errors(&errors);
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("enabledPlugins."), "{}", lines[0]);
+        assert!(
+            !lines[0].contains('%') && !lines[0].contains("pw"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("readRoots[0]") && lines[1].contains("invalid path:"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            !lines[1].contains('%') && !lines[1].contains("alice"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("enabledPlugins.Bad_Name@mp"),
+            "干净非法键保持可读：{}",
+            lines[2]
+        );
+        assert!(
+            lines[3].contains("readRoots[1]") && lines[3].contains("\"relative/path\""),
+            "干净相对路径保持可读：{}",
+            lines[3]
+        );
     }
 
     fn cli_computer() -> Computer<SilentSession> {

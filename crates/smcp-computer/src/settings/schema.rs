@@ -123,10 +123,14 @@ pub(crate) fn sanitized_marketplace_error(
     Some(SettingsValidationError {
         scope: error.scope,
         field: sanitize_marketplace_field(&error.field),
-        reason: sanitize_marketplace_text(&error.reason),
-        // 路径按路径对待：只清洗控制/格式字符，**不**走 URL 脱敏（避免 Windows `...\alice@corp\...`
-        // 被 scp-like redactor 整段替换）。回填时机见 `validate_settings` 末尾的二次脱敏。
-        source_path: error.source_path.as_deref().map(scrub_diagnostic_chars),
+        // #314：reason 走 token 级诊断回显漏斗（散文脱敏 + decode-chain 复核），与名字轴分工一致。
+        reason: super::redaction::sanitize_settings_reason(&error.reason),
+        // 路径按路径对待：scrub + 凭据形态整值 fail-closed（Windows 盘符/device 前缀先剥，
+        // `...\alice@corp\...` 干净路径保持可读）。回填时机见 `validate_settings` 末尾的二次脱敏。
+        source_path: error
+            .source_path
+            .as_deref()
+            .map(super::redaction::sanitize_source_path),
     })
 }
 
@@ -150,24 +154,48 @@ pub(crate) fn sanitize_marketplace_text(text: &str) -> String {
     scrub_diagnostic_chars(&super::redaction::untrusted_name_for_display(text))
 }
 
-/// 控制字符 + Unicode 格式/行分隔符（bidi 覆写 / 零宽 / 行分隔）替换为空格，防 CLI/日志注入。
-pub(crate) fn scrub_diagnostic_chars(text: &str) -> String {
-    text.chars()
-        .map(|c| if is_unsafe_display_char(c) { ' ' } else { c })
-        .collect()
+pub(crate) use super::redaction::scrub_diagnostic_chars;
+
+/// 保留字段前缀（`prefix.`），只对前缀之后的整段名字做名字漏斗脱敏（不按 `.` 拆分——名字可含点）。
+pub(crate) fn sanitize_prefixed_name_field(field: &str, prefixes: &[&str]) -> String {
+    for prefix in prefixes {
+        let Some(rest) = field
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('.'))
+        else {
+            continue;
+        };
+        if rest.is_empty() {
+            return field.to_string();
+        }
+        return format!("{prefix}.{}", sanitize_marketplace_text(rest));
+    }
+    field.to_string()
 }
 
-/// 终端展示不安全的字符：C0/C1 控制符（`char::is_control`）+ 常见 Unicode 格式/行分隔符。
-fn is_unsafe_display_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FEFF}'
-        )
+/// 任意 settings 校验错误的统一展示脱敏（#314）：marketplace 走声明漏斗；`enabledPlugins` /
+/// `servers` / `inputs` 的 field 走名字漏斗；reason 走诊断回显漏斗；source_path 走路径漏斗
+/// （scrub + 凭据形态整值 fail-closed，干净盘符/含 `@` 的普通路径保持可读）。
+///
+/// 在 `validate_settings` 出口与 CLI 展示层各应用一次（幂等），保证所有消费者拿到同一安全值。
+pub(crate) fn sanitize_settings_error_for_display(
+    error: &SettingsValidationError,
+) -> SettingsValidationError {
+    if let Some(sanitized) = sanitized_marketplace_error(error) {
+        return sanitized;
+    }
+    SettingsValidationError {
+        scope: error.scope,
+        field: sanitize_prefixed_name_field(
+            &error.field,
+            &[FIELD_ENABLED_PLUGINS, "servers", "inputs"],
+        ),
+        reason: super::redaction::sanitize_settings_reason(&error.reason),
+        source_path: error
+            .source_path
+            .as_deref()
+            .map(super::redaction::sanitize_source_path),
+    }
 }
 
 /// policy-only 字段：出现在非 policy scope → 过滤 + 记错（杜绝用户态自我提权）。
@@ -691,7 +719,8 @@ pub fn validate_settings(
                 scope,
                 field: "<root>".to_string(),
                 reason: "settings root must be an object".to_string(),
-                source_path: source_path.map(str::to_string),
+                // #314：早退路径同样过 source_path 漏斗（凭据形态整值 fail-closed）。
+                source_path: source_path.map(super::redaction::sanitize_source_path),
             }],
         );
     };
@@ -747,11 +776,13 @@ pub fn validate_settings(
         }
     }
 
-    // #302 D3：source_path 在**校验器返回后**才回填；marketplace 错误需在此再脱敏一次
-    // （field/reason 幂等；source_path 仅控制字符清洗）。
+    // #302 D3：source_path 在**校验器返回后**才回填；错误需在此再脱敏一次（幂等）。
+    // #314：出口统一脱敏所有字段族——marketplace 声明漏斗之外，`enabledPlugins` / `servers` /
+    // `inputs` 的 field 与全部 reason 也在此收口，保证 CLI / snapshot / import / validation 报告
+    // 的 diagnostics 拿到同一安全值。
     let errors = errors
         .into_iter()
-        .map(|error| sanitized_marketplace_error(&error).unwrap_or(error))
+        .map(|error| sanitize_settings_error_for_display(&error))
         .collect();
 
     (cleaned, errors)
@@ -937,6 +968,23 @@ mod tests {
         assert!(cleaned.is_empty());
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].field, "<root>");
+    }
+
+    /// #314：非对象根早退路径的 source_path 同样过凭据漏斗。
+    #[test]
+    fn test_non_dict_root_sanitizes_source_path_314() {
+        let raw = json!(["not", "an", "object"]);
+        let (cleaned, errors) = validate_settings(
+            &raw,
+            SettingsScope::User,
+            Some("/tmp/alice:pw@host/settings.json"),
+        );
+        assert!(cleaned.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            errors[0].source_path.as_deref(),
+            Some("<redacted-git-source>")
+        );
     }
 
     // ---- policy-only 越权 / policy-only overreach ----
@@ -1142,6 +1190,107 @@ mod tests {
         assert!(!errors.is_empty());
     }
 
+    /// #314：`readRoots` 非法路径 reason 内嵌的编码凭据不得回显；普通相对路径诊断逐字保留。
+    #[test]
+    fn test_read_roots_reason_redacts_encoded_credential_path() {
+        // 相对路径触发 `invalid path`（绝对路径本身合法，不会产生诊断）。
+        let raw = json!({"readRoots": ["team/alice%3Apw%40host/x", "relative/path"]});
+        let (cleaned, errors) = validate_settings(&raw, SettingsScope::User, None);
+        assert_eq!(cleaned["readRoots"], json!([]));
+        assert_eq!(errors.len(), 2, "errors={errors:?}");
+        assert_eq!(errors[0].field, "readRoots[0]");
+        assert!(
+            errors[0].reason.contains("<redacted-git-source>"),
+            "编码凭据路径必须脱敏：{:?}",
+            errors[0].reason
+        );
+        assert!(
+            !errors[0].reason.contains('%') && !errors[0].reason.contains("alice"),
+            "{:?}",
+            errors[0].reason
+        );
+        assert!(
+            errors[1].reason.contains("\"relative/path\""),
+            "普通诊断不得被误伤：{:?}",
+            errors[1].reason
+        );
+    }
+
+    /// #314：`enabledPlugins` 错误 field 的编码凭据键必须脱敏；干净非法键（含 `@`）逐字保留。
+    #[test]
+    fn test_enabled_plugins_error_field_redacts_encoded_key() {
+        let raw = json!({
+            "enabledPlugins": {
+                "alice%3Apw%40mp": true,
+                "Bad_Name@mp": true,
+            }
+        });
+        let (cleaned, errors) = validate_settings(&raw, SettingsScope::User, None);
+        assert_eq!(cleaned["enabledPlugins"], json!({}));
+        assert_eq!(errors.len(), 2, "errors={errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.field == "enabledPlugins.<redacted-git-source>"),
+            "编码键必须脱敏：{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.field == "enabledPlugins.Bad_Name@mp"),
+            "干净非法键保持可读：{errors:?}"
+        );
+        assert!(!errors.iter().any(|e| e.field.contains('%')), "{errors:?}");
+    }
+
+    /// #314：`servers.<name>` / `inputs.<id>` 的名字漏斗与 reason 漏斗（展示收口 helper）。
+    #[test]
+    fn test_sanitize_settings_error_for_display_covers_servers_and_inputs() {
+        for (field, expected) in [
+            ("servers.alice%3Apw%40host", "servers.<redacted-git-source>"),
+            ("inputs.x%3Apw%40host", "inputs.<redacted-git-source>"),
+            ("servers.figma-mcp", "servers.figma-mcp"),
+            ("inputs.region", "inputs.region"),
+        ] {
+            let error = SettingsValidationError {
+                scope: SettingsScope::User,
+                field: field.to_string(),
+                reason: "server definition must be an object".to_string(),
+                source_path: None,
+            };
+            let got = sanitize_settings_error_for_display(&error);
+            assert_eq!(got.field, expected, "{field}");
+            assert_eq!(got.reason, "server definition must be an object");
+        }
+        let error = SettingsValidationError {
+            scope: SettingsScope::User,
+            field: "readRoots[0]".to_string(),
+            reason: "invalid path: POSIX path must be absolute: \"/team/alice%3Apw%40host/x\""
+                .to_string(),
+            source_path: Some("/tmp/settings.json\u{202E}".to_string()),
+        };
+        let got = sanitize_settings_error_for_display(&error);
+        assert!(
+            got.reason.contains("<redacted-git-source>"),
+            "{:?}",
+            got.reason
+        );
+        assert!(!got.reason.contains('%') && !got.reason.contains("alice"));
+        assert_eq!(got.source_path.as_deref(), Some("/tmp/settings.json "));
+        // source_path：凭据形态整值占位；干净盘符路径可读。
+        let mut with_credential_path = error.clone();
+        with_credential_path.source_path = Some("/tmp/alice:pw@host/settings.json".to_string());
+        let got = sanitize_settings_error_for_display(&with_credential_path);
+        assert_eq!(got.source_path.as_deref(), Some("<redacted-git-source>"));
+        let mut with_windows_path = error.clone();
+        with_windows_path.source_path = Some(r"C:\repos\alice@corp\settings.json".to_string());
+        let got = sanitize_settings_error_for_display(&with_windows_path);
+        assert_eq!(
+            got.source_path.as_deref(),
+            Some(r"C:\repos\alice@corp\settings.json")
+        );
+    }
+
     /// Windows verbatim 前缀 `\\?\C:\...`：validator 以 `normalize_path` 为单一判据，须接受。
     /// 经平台显式接缝在**任意 OS** 执行（不加 Windows CI）。
     #[test]
@@ -1341,8 +1490,9 @@ mod tests {
         }
     }
 
-    /// #302 D3：`source_path` 只做控制字符清洗（路径按路径对待，不触发 scp/URL 脱敏）；
-    /// 且在 `validate_settings` 末尾回填后仍被脱敏一次。
+    /// #302 D3：`source_path` 按路径对待——只做控制字符清洗 + #314 的凭据形态整值
+    /// fail-closed（不把 `...\alice@corp\...` 误当 scp-like 整条遮蔽）；且在
+    /// `validate_settings` 末尾回填后仍被脱敏一次。
     #[test]
     fn test_extra_marketplaces_error_source_path_scrubbed_not_url_redacted() {
         let raw = json!({"extraKnownMarketplaces": {

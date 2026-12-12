@@ -63,10 +63,13 @@ use crate::mcp_clients::model::{MCPServerConfig, MCPServerInput};
 use crate::settings::config::snapshot::ProvenanceScope;
 use crate::settings::policy::{LINUX_MANAGED_DIR, MACOS_MANAGED_DIR, WINDOWS_MANAGED_DIR};
 use crate::settings::raw_write;
+use crate::settings::redaction::{
+    sanitize_serde_error_reason, sanitize_untrusted_value_for_reason,
+};
 use crate::settings::schema::{
-    SettingsScope, SettingsValidationError, FIELD_ALLOWED_MCP_SERVERS, FIELD_DENIED_MCP_SERVERS,
-    FIELD_DISABLED_MCPJSON_SERVERS, FIELD_ENABLED_MCPJSON_SERVERS, FIELD_ENABLED_PLUGINS,
-    FIELD_ENABLE_ALL_PROJECT_MCP,
+    sanitize_settings_error_for_display, SettingsScope, SettingsValidationError,
+    FIELD_ALLOWED_MCP_SERVERS, FIELD_DENIED_MCP_SERVERS, FIELD_DISABLED_MCPJSON_SERVERS,
+    FIELD_ENABLED_MCPJSON_SERVERS, FIELD_ENABLED_PLUGINS, FIELD_ENABLE_ALL_PROJECT_MCP,
 };
 use crate::settings::scope::{
     resolve_cwd, resolve_user_config_dir, workdir_local_settings_path, workdir_settings_dir, EnvMap,
@@ -368,10 +371,17 @@ pub(crate) fn validate_server(
         }
     }
     // key 即身份：显式 name 与 key 冲突（含非字符串）→ 判废。
+    // #314：冲突值是不可信输入（可能含空白/编码凭据），构造点先过整值漏斗再拼入 reason；
+    // 非字符串不 echo 原值（镜像 python `_sanitize_declaration_name` 的 `<non-string>`）。
     if let Some(n) = body.get("name") {
         if n.as_str() != Some(name) {
+            let shown_value = match n.as_str() {
+                Some(text) => format!("{:?}", sanitize_untrusted_value_for_reason(text)),
+                None => "<non-string>".to_string(),
+            };
+            let shown_name = format!("{:?}", sanitize_untrusted_value_for_reason(name));
             let reason = format!(
-                "server 'name' field {n} != map key {name:?} (the map key is the canonical identity)"
+                "server 'name' field {shown_value} != map key {shown_name} (the map key is the canonical identity)"
             );
             return (None, vec![err(scope, &fld, &reason, source)]);
         }
@@ -385,10 +395,12 @@ pub(crate) fn validate_server(
                 vec![err(
                     scope,
                     &fld,
-                    &format!("invalid MCP server config: {e}"),
+                    // #314：serde 消息会把非法值放在反引号里（可能含空白/内嵌反引号的凭据形态），
+                    // 构造点走 serde 专用漏斗（消息整体呈凭据形态即静态占位）；出口仍幂等再收口。
+                    &sanitize_serde_error_reason("invalid MCP server config", &e),
                     source,
                 )],
-            )
+            );
         }
     };
     let server = ResolvedMcpServer {
@@ -421,7 +433,7 @@ pub(crate) fn validate_input(
             vec![err(
                 scope,
                 &fld,
-                &format!("invalid input definition: {e}"),
+                &sanitize_serde_error_reason("invalid input definition", &e),
                 source,
             )],
         ),
@@ -600,7 +612,10 @@ pub fn resolve_mcp_config(args: ResolveMcpConfigArgs<'_>) -> ResolvedMcpConfig {
                         Err(e) => errors.push(err(
                             SettingsScope::Embed,
                             &format!("servers.{name}"),
-                            &format!("embed server config failed to serialize: {e}"),
+                            &sanitize_serde_error_reason(
+                                "embed server config failed to serialize",
+                                &e,
+                            ),
                             Some(EMBED_SOURCE),
                         )),
                     }
@@ -630,7 +645,12 @@ pub fn resolve_mcp_config(args: ResolveMcpConfigArgs<'_>) -> ResolvedMcpConfig {
     ResolvedMcpConfig {
         servers,
         inputs,
-        errors,
+        // #314：错误出口统一脱敏——`servers.<name>` / `inputs.<id>` 名字与 reason 内嵌的
+        // 路径/编码凭据在进入 snapshot diagnostics / boot 批准 Debug 行之前收口（幂等）。
+        errors: errors
+            .into_iter()
+            .map(|error| sanitize_settings_error_for_display(&error))
+            .collect(),
     }
 }
 
@@ -1117,6 +1137,59 @@ mod tests {
         assert!(none.is_none() && errs.len() == 1);
     }
 
+    /// #314：reason 构造点不得把未清洗值裸拼入 reason（含空白/非字符串/serde 反引号值）。
+    #[test]
+    fn validate_server_reasons_never_echo_whitespace_split_credentials() {
+        // 非字符串 name：不 echo 原值（镜像 python `<non-string>`）。
+        let non_string = json!({
+            "type": "stdio",
+            "name": {"token": "alice:my pw@host"},
+            "server_parameters": {"command": "x"}
+        });
+        let (none, errs) = validate_server("clean", &non_string, SettingsScope::User, None);
+        assert!(none.is_none());
+        let reason = &errs[0].reason;
+        assert!(
+            !reason.contains("alice") && !reason.contains("pw") && reason.contains("<non-string>"),
+            "{reason}"
+        );
+        // 字符串 name 含空白凭据：整值占位。
+        let string_name = json!({
+            "type": "stdio",
+            "name": "alice:my pw@host",
+            "server_parameters": {"command": "x"}
+        });
+        let (none, errs) = validate_server("clean", &string_name, SettingsScope::User, None);
+        assert!(none.is_none());
+        let reason = &errs[0].reason;
+        assert!(
+            !reason.contains("alice") && !reason.contains("pw"),
+            "{reason}"
+        );
+        assert!(reason.contains("<redacted-git-source>"), "{reason}");
+        // serde unknown variant 的反引号值含空白凭据：构造点 reason 漏斗整段占位。
+        let bad_type = json!({"type": "alice:my pw@host"});
+        let (none, errs) = validate_server("clean", &bad_type, SettingsScope::User, None);
+        assert!(none.is_none());
+        let reason = &errs[0].reason;
+        assert!(
+            !reason.contains("alice") && !reason.contains("pw"),
+            "{reason}"
+        );
+        // 消息整体呈凭据形态 → serde 专用漏斗输出静态诊断（不含原值）。
+        assert!(reason.contains("details redacted"), "{reason}");
+        // serde 反引号分隔符注入（值内嵌反引号）→ 消息整体 fail-closed 为静态诊断。
+        let backtick_injected = json!({"type": "alice%3Asec`%40host"});
+        let (none, errs) = validate_server("clean", &backtick_injected, SettingsScope::User, None);
+        assert!(none.is_none());
+        let reason = &errs[0].reason;
+        assert!(
+            !reason.contains('%') && !reason.contains("alice"),
+            "{reason}"
+        );
+        assert!(reason.contains("details redacted"), "{reason}");
+    }
+
     #[test]
     fn validate_server_preserves_stdio_connect_timeout_and_rejects_zero() {
         let valid = json!({
@@ -1486,6 +1559,51 @@ mod tests {
             .filter(|e| e.scope == SettingsScope::User && e.field == "inputs.tok")
             .collect();
         assert_eq!(errs.len(), 1, "被遮蔽的 User 非法 input MUST 诊断");
+    }
+
+    /// #314：mcp.json 非法 server/input 的编码凭据名字在 resolve 出口脱敏（snapshot diagnostics /
+    /// boot 批准 Debug 行共用该出口）；干净声明名保持可读。
+    #[test]
+    fn resolve_mcp_config_redacts_encoded_server_and_input_names() {
+        let tmp = TempDir::new().unwrap();
+        let wd = tmp.path().join("wd");
+        std::fs::create_dir_all(&wd).unwrap();
+        let env = isolated_env(&tmp.path().join("xdg"));
+        let mcp_path = tmp.path().join("mcp.json");
+        std::fs::write(
+            &mcp_path,
+            concat!(
+                r#"{"servers":{"alice%3Apw%40host":{"type":"bogus"},"#,
+                r#""clean-server":{"type":"stdio","server_parameters":{"command":"/bin/true"}}},"#,
+                r#""inputs":[{"id":"x%3Apw%40host"}]}"#
+            ),
+        )
+        .unwrap();
+        let resolved = resolve_mcp_config(ResolveMcpConfigArgs {
+            cwd: Some(&wd),
+            env: Some(&env),
+            flag_config_path: Some(&mcp_path),
+            managed_mcp_path: Some(&tmp.path().join("no-managed.json")),
+            ..Default::default()
+        });
+        assert!(
+            resolved.servers.contains_key("clean-server"),
+            "干净 server 应解析成功"
+        );
+        let fields: Vec<&str> = resolved.errors.iter().map(|e| e.field.as_str()).collect();
+        assert!(
+            fields.contains(&"servers.<redacted-git-source>"),
+            "fields={fields:?}"
+        );
+        assert!(
+            fields.contains(&"inputs.<redacted-git-source>"),
+            "fields={fields:?}"
+        );
+        for error in &resolved.errors {
+            assert!(!error.field.contains('%'), "{error:?}");
+            assert!(!error.reason.contains('%'), "{error:?}");
+            assert!(!error.reason.contains("alice"), "{error:?}");
+        }
     }
 
     /// #147：通用禁用开关（`deniedMcpServers`，档①）对 embed **适用**——用户/管理员保留最终关停权
