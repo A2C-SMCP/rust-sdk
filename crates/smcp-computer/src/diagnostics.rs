@@ -80,6 +80,8 @@ pub enum DiagnosticCode {
     McpRestartFailed,
     /// MCP 源 SKILL 刷新未完整成功（枚举失败/超时/部分失败；Degraded，按 bundle 定位）。
     McpSkillRefreshFailed,
+    /// MCP 源 SKILL 物化失败（单技能未进入/替换 Registry，旧版本保留；Degraded，按 bundle 定位）。
+    McpSkillMaterializationFailed,
     /// 治理重挂 bundled server 失败（register 路径，Degraded）。
     BundledRemountFailed,
     /// marketplace 源同步失败（不可达 / clone 树缺失且 clone 失败，Degraded）。
@@ -90,6 +92,17 @@ pub enum DiagnosticCode {
     PluginNameConflict,
     /// 同名 SKILL 已被其它 source 占用（保留先到者；被拒源 Degraded）。
     SkillSourceConflict,
+}
+
+impl DiagnosticCode {
+    /// 是否属于「MCP 源 SKILL 刷新」族（#318：start/restart 成功路径按族保留，
+    /// 清另一个码时按族互斥）。
+    pub(crate) fn is_mcp_skill_refresh(self) -> bool {
+        matches!(
+            self,
+            Self::McpSkillRefreshFailed | Self::McpSkillMaterializationFailed
+        )
+    }
 }
 
 /// 严重度（TFRC-76 北极星）/ severity.
@@ -302,6 +315,11 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&DiagnosticCode::SkillSourceConflict).unwrap(),
             "\"skill_source_conflict\""
+        );
+        // #318：SKILL 物化失败独立诊断码（与枚举失败互斥）。
+        assert_eq!(
+            serde_json::to_string(&DiagnosticCode::McpSkillMaterializationFailed).unwrap(),
+            "\"mcp_skill_materialization_failed\""
         );
         assert_eq!(
             serde_json::to_string(&DiagnosticOperation::CheckPluginNameUniqueness).unwrap(),

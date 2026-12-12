@@ -37,6 +37,12 @@ type ConnectionStateSender = mpsc::UnboundedSender<(BundleId, bool)>;
 /// `list_skill_resources` (guards a non-terminating cursor)。对标 Python `_MAX_SKILL_LIST_PAGES`。
 const MAX_SKILL_LIST_PAGES: usize = 1000;
 
+/// 单 server SKILL 全量枚举超时（#318：取代散落字面量）/ per-server SKILL enumeration timeout.
+const MCP_SKILL_ENUMERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 单资源 `resources/read` 超时（#318：取代散落字面量，错误文案随之派生）。
+const MCP_RESOURCE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// SKILL 资源 URI scheme 前缀 / SKILL resource URI scheme prefix。
 const SKILL_URI_PREFIX: &str = "skill://";
 
@@ -2704,11 +2710,10 @@ impl MCPServerManager {
             .filter(|(bid, _)| bundle_id.is_none() || bundle_id == Some(bid.as_str()))
             .map(|(bid, client)| (bid.clone(), client.clone()))
             .collect();
-        let servers_attempted = clients.len();
         let servers =
             futures::future::join_all(clients.into_iter().map(|(bid, client)| async move {
                 let outcome = match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
+                    MCP_SKILL_ENUMERATION_TIMEOUT,
                     Self::enumerate_skill_resources_one(client.as_ref()),
                 )
                 .await
@@ -2731,10 +2736,7 @@ impl MCPServerManager {
                 }
             }))
             .await;
-        SkillEnumerationReport {
-            servers,
-            servers_attempted,
-        }
+        SkillEnumerationReport { servers }
     }
 
     /// 枚举单个 server 的全量 `skill://` 资源（翻页穷举）；失败带分类返回。
@@ -2815,6 +2817,22 @@ impl MCPServerManager {
             .filter(|(_, client)| client.state() == ClientState::Connected)
             .map(|(bundle_id, _)| bundle_id.clone())
             .collect()
+    }
+
+    /// 该 bundle 是否**已知**（已登记声明或已有配置）/ whether the bundle is known.
+    ///
+    /// #318：与 [`Self::active_bundle_ids`]（已启动）互补——用于把「已知但未启动」与「未知 id」
+    /// 区分开（与 `remove_server_by_id` 的存在性检查同源）。
+    pub(crate) async fn is_known_bundle(&self, bundle_id: &BundleId) -> bool {
+        if self
+            .server_declarations
+            .read()
+            .await
+            .contains_key(bundle_id)
+        {
+            return true;
+        }
+        self.servers_config.read().await.contains_key(bundle_id)
     }
 
     /// 单页透传指定 MCP Server 的 `resources/list`（`client:get_resources` 路由层）。
@@ -3563,13 +3581,14 @@ impl SkillResourceManager for MCPServerManager {
         // #308：单资源读取加超时——防止 provider 对 `resources/read` 永不响应时物化无限挂起
         // （刷新串行化下会拖死后续 stop_all/shutdown）。
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            MCP_RESOURCE_READ_TIMEOUT,
             self.read_resource_by_id(&key, resource),
         )
         .await
         .map_err(|_| {
             SkillStagingError(format!(
-                "read_resource '{uri}' from '{bundle_id}': timed out after 5s"
+                "read_resource '{uri}' from '{bundle_id}': timed out after {}s",
+                MCP_RESOURCE_READ_TIMEOUT.as_secs()
             ))
         })?
         .map_err(|e| SkillStagingError(format!("read_resource '{uri}' from '{bundle_id}': {e}")))?;

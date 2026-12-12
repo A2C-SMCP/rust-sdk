@@ -22,12 +22,14 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use smcp_computer::computer::{Computer, SilentSession};
+use smcp_computer::diagnostics::{DiagnosticCode, DiagnosticTarget};
 use smcp_computer::mcp_clients::model::{
-    make_resource, BundleId, CallToolResult, ClientState, MCPClientError, MCPClientProtocol,
-    MCPServerConfig, ReadResourceResult, Resource, ResourceContents, StdioServerConfig,
+    make_resource, BundleId, CallToolResult, ClientState, HealthCheckResult,
+    HttpAuthenticationError, MCPClientError, MCPClientProtocol, MCPServerConfig,
+    MCPServerConnectionState, ReadResourceResult, Resource, ResourceContents, StdioServerConfig,
     StdioServerParameters, Tool,
 };
-use smcp_computer::skills::McpSkillRefreshStatus;
+use smcp_computer::skills::{McpSkillRefreshStatus, McpSkillServerOutcome};
 
 // ---------------------------------------------------------------------------
 // 假 MCP client：静态 resources/list（根 + 子资源），不发任何 list_changed
@@ -44,6 +46,23 @@ struct FakeSkillClient {
     read_delays: Mutex<HashMap<String, u64>>,
     /// 单资源读取失败注入（uri 集合；用于「重物化失败保留旧版本」契约）。
     fail_reads: Mutex<HashSet<String>>,
+    /// #318：hold 住 `resources/list`（single-flight / shutdown 取消用例）。
+    hold_list: AtomicBool,
+    list_started: tokio::sync::Notify,
+    release_list: tokio::sync::Notify,
+    /// #318：list future 被 drop（任务取消）时置真（由 [`ListDropFlag`] 写入）。
+    list_dropped: Arc<AtomicBool>,
+    /// #318：health check 失败且重连返回 `OAuthRequired`（health retire e2e）。
+    connect_should_oauth: AtomicBool,
+}
+
+/// #318：list future 的 drop 观测器——future 在 await 点被取消时置位。
+struct ListDropFlag(Arc<AtomicBool>);
+
+impl Drop for ListDropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 impl FakeSkillClient {
@@ -57,7 +76,36 @@ impl FakeSkillClient {
             list_calls: AtomicUsize::new(0),
             read_delays: Mutex::new(HashMap::new()),
             fail_reads: Mutex::new(HashSet::new()),
+            hold_list: AtomicBool::new(false),
+            list_started: tokio::sync::Notify::new(),
+            release_list: tokio::sync::Notify::new(),
+            list_dropped: Arc::new(AtomicBool::new(false)),
+            connect_should_oauth: AtomicBool::new(false),
         }
+    }
+
+    fn set_hold_list(&self, hold: bool) {
+        self.hold_list.store(hold, Ordering::SeqCst);
+    }
+
+    async fn wait_list_started(&self) {
+        self.list_started.notified().await;
+    }
+
+    fn release_list_once(&self) {
+        self.release_list.notify_one();
+    }
+
+    fn list_dropped(&self) -> bool {
+        self.list_dropped.load(Ordering::SeqCst)
+    }
+
+    fn set_connect_should_oauth(&self, should: bool) {
+        self.connect_should_oauth.store(should, Ordering::SeqCst);
+    }
+
+    fn clear_read_failure(&self, uri: &str) {
+        self.fail_reads.lock().unwrap().remove(uri);
     }
 
     fn set_read_delay(&self, uri: &str, delay_ms: u64) {
@@ -147,7 +195,22 @@ impl MCPClientProtocol for FakeSkillClient {
     }
 
     async fn connect(&self) -> Result<(), MCPClientError> {
+        if self.connect_should_oauth.load(Ordering::SeqCst) {
+            return Err(MCPClientError::HttpAuthentication(
+                HttpAuthenticationError::OAuthRequired,
+            ));
+        }
         Ok(())
+    }
+
+    async fn health_check(&self) -> HealthCheckResult {
+        let healthy = !self.connect_should_oauth.load(Ordering::SeqCst);
+        HealthCheckResult {
+            is_healthy: healthy,
+            checked_at: std::time::Instant::now(),
+            error: (!healthy).then(|| "injected unhealthy (oauth required)".to_string()),
+            response_time_ms: None,
+        }
     }
 
     async fn disconnect(&self) -> Result<(), MCPClientError> {
@@ -175,6 +238,12 @@ impl MCPClientProtocol for FakeSkillClient {
         cursor: Option<String>,
     ) -> Result<(Vec<Resource>, Option<String>), MCPClientError> {
         self.list_calls.fetch_add(1, Ordering::SeqCst);
+        if self.hold_list.load(Ordering::SeqCst) {
+            // #318：hold 期间若 future 被取消（任务 abort / shutdown），DropFlag 置位。
+            let _drop_flag = ListDropFlag(Arc::clone(&self.list_dropped));
+            self.list_started.notify_one();
+            self.release_list.notified().await;
+        }
         if self.cap_fail.load(Ordering::SeqCst) {
             return Err(MCPClientError::CapabilityNotSupported("resources".into()));
         }
@@ -262,6 +331,48 @@ fn computer_with(
             .with_client_factory(factory),
         td,
     )
+}
+
+/// #318：可注入物化失败退避基数的 Computer。
+fn computer_with_retry_base(
+    td: &TempDir,
+    factory: Arc<dyn Fn(String) -> Arc<dyn MCPClientProtocol> + Send + Sync>,
+    base: Duration,
+) -> Computer<SilentSession> {
+    computer_with(td, factory).with_mcp_skill_materialization_retry_base(base)
+}
+
+/// 等待 `list_calls` 稳定（连接状态 reactor 可能在 eager 之后补一轮 scoped 刷新）。
+async fn wait_list_calls_stable(client: &FakeSkillClient) -> usize {
+    let mut last = client.list_calls();
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let now = client.list_calls();
+        if now == last {
+            return now;
+        }
+        last = now;
+    }
+    last
+}
+
+/// #318：递归检查 SKILL home 下是否残留 `.staging-*` / `.bak-*`。
+fn has_staging_artifacts(root: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+            if name.contains(".staging-") || name.contains(".bak-") {
+                return true;
+            }
+        }
+        if path.is_dir() && has_staging_artifacts(&path) {
+            return true;
+        }
+    }
+    false
 }
 
 async fn boot_single(
@@ -872,6 +983,392 @@ async fn concurrent_lazy_get_skills_dedup_enumeration() {
     assert!(
         calls <= 1,
         "并发惰性首装必须合并/串行，不得重复枚举；实际调用 {calls} 次"
+    );
+    computer.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// #318 — 物化失败负缓存/退避（item 1）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn materialization_failure_backoff_suppresses_lazy_retry() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    client.add_bad_skill("eshop", "broken");
+    let computer = computer_with_retry_base(
+        &td,
+        {
+            let client = client.clone();
+            Arc::new(move |_| client.clone())
+        },
+        Duration::from_secs(60),
+    );
+    computer.boot_up().await.unwrap();
+    computer.add_or_update_server(stdio("eshop")).await.unwrap();
+    let bundle_id = BundleId::try_from("eshop").unwrap();
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    // eager 一轮已枚举（有物化失败 → 未标记已枚举、进入 60s 退避）。
+    assert!(has_skill(&computer.get_skills().await, SKILL_NAME));
+    let before = wait_list_calls_stable(&client).await;
+
+    let _ = computer.get_skills_with_lazy_discovery().await;
+    let _ = computer.get_skills_with_lazy_discovery().await;
+    assert_eq!(
+        client.list_calls(),
+        before,
+        "退避窗口内的惰性 get_skills 不应重复枚举该 source"
+    );
+    computer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn materialization_failure_recovers_after_short_backoff() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    let skill_md = "skill://eshop/greeter/SKILL.md";
+    client.set_read_failure(skill_md);
+    let computer = computer_with_retry_base(
+        &td,
+        {
+            let client = client.clone();
+            Arc::new(move |_| client.clone())
+        },
+        Duration::from_millis(30),
+    );
+    computer.boot_up().await.unwrap();
+    computer.add_or_update_server(stdio("eshop")).await.unwrap();
+    let bundle_id = BundleId::try_from("eshop").unwrap();
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    assert!(
+        !has_skill(&computer.get_skills().await, SKILL_NAME),
+        "物化失败的技能不得进入 Registry"
+    );
+    let _ = wait_list_calls_stable(&client).await;
+
+    // 修复 provider + 等退避到期 → 下次惰性触发恢复并标记已枚举。
+    client.clear_read_failure(skill_md);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = computer.get_skills_with_lazy_discovery().await;
+    assert!(
+        has_skill(&computer.get_skills().await, SKILL_NAME),
+        "退避到期后必须能恢复物化并注册技能"
+    );
+    let after_recovery = client.list_calls();
+    let _ = computer.get_skills_with_lazy_discovery().await;
+    assert_eq!(
+        client.list_calls(),
+        after_recovery,
+        "恢复后已标记枚举，惰性触发不应再枚举"
+    );
+    computer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn generation_reset_clears_materialization_backoff() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    client.set_read_failure("skill://eshop/greeter/SKILL.md");
+    let computer = computer_with_retry_base(
+        &td,
+        {
+            let client = client.clone();
+            Arc::new(move |_| client.clone())
+        },
+        Duration::from_secs(60),
+    );
+    computer.boot_up().await.unwrap();
+    computer.add_or_update_server(stdio("eshop")).await.unwrap();
+    let bundle_id = BundleId::try_from("eshop").unwrap();
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    let before = wait_list_calls_stable(&client).await;
+    let _ = computer.get_skills_with_lazy_discovery().await;
+    assert_eq!(client.list_calls(), before, "退避窗口内不得重试");
+
+    // 连接状态变化 = 新代际：退避与已枚举一并清除，下一次惰性触发立即重试。
+    computer
+        .handle_connection_state_change("eshop", false)
+        .await;
+    let _ = computer.get_skills_with_lazy_discovery().await;
+    assert!(
+        client.list_calls() > before,
+        "新代际必须清除物化退避并允许立即重试"
+    );
+    computer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_refresh_bypasses_materialization_backoff() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    client.set_read_failure("skill://eshop/greeter/SKILL.md");
+    let computer = computer_with_retry_base(
+        &td,
+        {
+            let client = client.clone();
+            Arc::new(move |_| client.clone())
+        },
+        Duration::from_secs(60),
+    );
+    computer.boot_up().await.unwrap();
+    computer.add_or_update_server(stdio("eshop")).await.unwrap();
+    let bundle_id = BundleId::try_from("eshop").unwrap();
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    let before = wait_list_calls_stable(&client).await;
+
+    let report = computer.refresh_mcp_skills_for("eshop").await;
+    assert_eq!(report.status, McpSkillRefreshStatus::PartialSuccess);
+    assert_eq!(
+        client.list_calls(),
+        before + 1,
+        "显式刷新必须绕过退避立即执行"
+    );
+    computer.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// #318 — 未知 bundle 独立状态（item 2）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn unknown_bundle_refresh_reports_unavailable() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    let (computer, bundle_id) = boot_single(&td, client).await;
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    assert!(wait_visible(&computer, SKILL_NAME).await);
+
+    let report = computer.refresh_mcp_skills_for("no-such-server").await;
+    assert_eq!(report.status, McpSkillRefreshStatus::Unavailable);
+    assert_eq!(report.servers.len(), 1);
+    assert!(
+        matches!(
+            report.servers[0].outcome,
+            McpSkillServerOutcome::UnknownBundle
+        ),
+        "未知 id 必须与 Inactive 区分"
+    );
+    assert!(
+        has_skill(&computer.get_skills().await, SKILL_NAME),
+        "未知 id 刷新不得误标既有技能为孤儿"
+    );
+    computer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn known_inactive_bundle_refresh_reports_inactive() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    let (computer, bundle_id) = boot_single(&td, client).await;
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    assert!(wait_visible(&computer, SKILL_NAME).await);
+    computer.stop_mcp_client(&bundle_id).await.unwrap();
+    assert!(wait_hidden(&computer, SKILL_NAME).await);
+
+    let report = computer.refresh_mcp_skills_for("eshop").await;
+    assert_eq!(report.status, McpSkillRefreshStatus::SuccessEmpty);
+    assert!(matches!(
+        report.servers[0].outcome,
+        McpSkillServerOutcome::Inactive
+    ));
+    computer.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// #318 — 物化失败进 RuntimeStatus（item 3）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn materialization_failure_records_degraded_diagnostic_and_clears_on_recovery() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    client.add_bad_skill("eshop", "bad-one");
+    client.add_bad_skill("eshop", "bad-two");
+    let computer = computer_with_retry_base(
+        &td,
+        {
+            let client = client.clone();
+            Arc::new(move |_| client.clone())
+        },
+        Duration::from_millis(50),
+    );
+    computer.boot_up().await.unwrap();
+    computer.add_or_update_server(stdio("eshop")).await.unwrap();
+    let bundle_id = BundleId::try_from("eshop").unwrap();
+    let revision_before = computer.diagnostics_revision();
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+
+    let snapshot = computer.status().await;
+    assert!(snapshot.diagnostics_revision > revision_before);
+    let diagnostic = snapshot
+        .diagnostics
+        .iter()
+        .find(|diagnostic| {
+            diagnostic.code == DiagnosticCode::McpSkillMaterializationFailed
+                && diagnostic.target == DiagnosticTarget::Bundle(bundle_id.clone())
+        })
+        .expect("物化失败必须落 Degraded 诊断");
+    assert!(
+        diagnostic.message.contains("2 resource(s)"),
+        "聚合文案应含失败总数: {}",
+        diagnostic.message
+    );
+    assert!(
+        diagnostic.message.contains("eshop/bad-one"),
+        "diagnostic message（脱敏后不含 scheme）: {}",
+        diagnostic.message
+    );
+    assert!(snapshot.degraded_reason.is_some());
+
+    // 相同失败集重放：全等去重，不 bump 诊断 revision。
+    let revision_after_first = computer.diagnostics_revision();
+    let report = computer.refresh_mcp_skills_for("eshop").await;
+    assert_eq!(report.status, McpSkillRefreshStatus::PartialSuccess);
+    assert_eq!(
+        computer.diagnostics_revision(),
+        revision_after_first,
+        "相同失败集重放不应 bump 诊断 revision"
+    );
+
+    // 修复 provider → 显式刷新成功 → 诊断清除。
+    client.clear_skills();
+    client.add_skill("eshop", "greeter");
+    let report = computer.refresh_mcp_skills_for("eshop").await;
+    assert_eq!(report.status, McpSkillRefreshStatus::Success);
+    let snapshot = computer.status().await;
+    assert!(
+        snapshot
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code != DiagnosticCode::McpSkillMaterializationFailed),
+        "恢复后物化诊断必须清除"
+    );
+    computer.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// #318 — per-source single-flight + shutdown 取消（item 4）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn concurrent_lazy_failures_merge_single_flight() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    client.set_fail(true);
+    let (computer, bundle_id) = boot_single(&td, client.clone()).await;
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    let _ = wait_list_calls_stable(&client).await;
+    client.set_hold_list(true);
+    let before = client.list_calls();
+
+    let first = computer.clone();
+    let second = computer.clone();
+    let first_task =
+        tokio::spawn(async move { first.get_skills_with_lazy_discovery().await.len() });
+    let second_task =
+        tokio::spawn(async move { second.get_skills_with_lazy_discovery().await.len() });
+    client.wait_list_started().await;
+    // 让第二个调用完成登记（同源等待者，不 spawn 第二个刷新）。
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        computer.mcp_skill_inflight_refresh_count(),
+        1,
+        "同源并发惰性刷新必须合并为 1 个 in-flight"
+    );
+
+    client.set_hold_list(false);
+    client.release_list_once();
+    let _ = first_task.await.unwrap();
+    let _ = second_task.await.unwrap();
+    assert_eq!(
+        client.list_calls() - before,
+        1,
+        "两个并发 get_skills 只应枚举一次"
+    );
+    computer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_cancels_inflight_lazy_refresh() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    client.set_fail(true);
+    let (computer, bundle_id) = boot_single(&td, client.clone()).await;
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    let _ = wait_list_calls_stable(&client).await;
+    client.set_hold_list(true);
+
+    let lazy = {
+        let computer = computer.clone();
+        tokio::spawn(async move { computer.get_skills_with_lazy_discovery().await.len() })
+    };
+    client.wait_list_started().await;
+    assert!(!client.list_dropped(), "取消前 list 调用不应已被 drop");
+
+    tokio::time::timeout(Duration::from_secs(2), computer.shutdown())
+        .await
+        .expect("shutdown 不应被慢 list 阻塞")
+        .unwrap();
+    // 1s 预算：若只依赖 5s 单 server 枚举超时兜底，本断言失败（取消必须由 shutdown 令牌驱动）。
+    let dropped_within_budget = tokio::time::timeout(Duration::from_secs(1), async {
+        while !client.list_dropped() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(
+        dropped_within_budget,
+        "shutdown 后 1s 内必须取消 in-flight list（future drop）"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), lazy)
+        .await
+        .expect("get_skills 应随 shutdown 返回");
+    assert!(
+        !has_staging_artifacts(&td.path().join("skills")),
+        "取消后不得残留 .staging-* / .bak-*"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #318 — OAuth retire（health OAuthRequired）技能收敛 e2e（item 5）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn health_oauth_required_orphans_skills() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    let (computer, bundle_id) = boot_single(&td, client.clone()).await;
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    assert!(wait_visible(&computer, SKILL_NAME).await);
+    let installed = computer
+        .get_skills()
+        .await
+        .iter()
+        .find(|skill| skill.name == SKILL_NAME)
+        .expect("技能应已注册")
+        .path
+        .clone();
+    assert!(std::path::Path::new(&installed).exists());
+
+    client.set_connect_should_oauth(true);
+    computer.start_health_monitor().await;
+    assert!(
+        wait_hidden(&computer, SKILL_NAME).await,
+        "health OAuthRequired 退役数据面后技能必须从 get_skills 隐藏（孤儿）"
+    );
+    assert!(
+        std::path::Path::new(&installed).exists(),
+        "孤儿只隐藏不删文件"
+    );
+    let statuses = computer.get_server_runtime_statuses().await;
+    let runtime = statuses
+        .iter()
+        .find(|status| status.bundle_id == bundle_id)
+        .expect("bundle 运行态应存在");
+    assert_eq!(
+        runtime.connection,
+        MCPServerConnectionState::AuthorizationRequired
     );
     computer.shutdown().await.unwrap();
 }

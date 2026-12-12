@@ -101,11 +101,11 @@ pub struct SkillServerEnumeration {
     pub outcome: SkillServerEnumerationOutcome,
 }
 
-/// 一轮 SKILL 枚举报告（#308）/ one SKILL enumeration report.
+/// 一轮 SKILL 枚举报告（#308；#318 移除只写不读的 `servers_attempted` 死字段）
+/// One SKILL enumeration report.
 #[derive(Debug, Clone, Default)]
 pub struct SkillEnumerationReport {
     pub servers: Vec<SkillServerEnumeration>,
-    pub servers_attempted: usize,
 }
 
 /// 携带来源 server 身份的 MCP 变化通知 / An MCP change notification tagged with its origin server。
