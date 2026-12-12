@@ -27,7 +27,9 @@ use std::collections::HashSet;
 use serde_json::{Map, Value};
 
 use super::super::mcp_config::{validate_input, validate_server};
-use super::super::schema::{validate_settings, SettingsScope, SettingsValidationError};
+use super::super::schema::{
+    sanitize_settings_error_for_display, validate_settings, SettingsScope, SettingsValidationError,
+};
 use super::crud::{load_project_config_doc, save_config, ConfigCrudError, ProjectConfigDoc};
 use std::path::Path;
 
@@ -80,7 +82,14 @@ pub fn validate_config(doc: &ProjectConfigDoc) -> ValidationReport {
     if let Some(m) = &doc.mcp_local {
         errors.extend(validate_mcp_map(m, SettingsScope::Local, MCP_LOCAL_FILE));
     }
-    ValidationReport { errors }
+    // #314：报告诊断出口统一脱敏（servers/inputs 名字、reason 内嵌路径/凭据；settings 侧已在
+    // `validate_settings` 出口脱敏，此处幂等）。
+    ValidationReport {
+        errors: errors
+            .into_iter()
+            .map(|error| sanitize_settings_error_for_display(&error))
+            .collect(),
+    }
 }
 
 /// 校验单个 settings map（复用 [`schema::validate_settings`]，只取错误）/ validate one settings map。
@@ -299,6 +308,34 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.field == "inputs.dup" && e.reason.contains("unique")));
+    }
+
+    /// #314：重复 input id 的编码凭据名字在 validate 报告出口脱敏。
+    #[test]
+    fn validate_redacts_encoded_duplicate_input_id() {
+        let doc = ProjectConfigDoc {
+            mcp: Some(obj(json!({
+                "inputs": [
+                    {"type": "PromptString", "id": "x%3Apw%40host", "description": "a"},
+                    {"type": "PromptString", "id": "x%3Apw%40host", "description": "b"}
+                ]
+            }))),
+            ..Default::default()
+        };
+        let report = validate_config(&doc);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.field == "inputs.<redacted-git-source>"),
+            "errors={:?}",
+            report.errors
+        );
+        assert!(
+            !report.errors.iter().any(|e| e.field.contains('%')),
+            "errors={:?}",
+            report.errors
+        );
     }
 
     #[test]
