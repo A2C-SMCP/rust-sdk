@@ -27,7 +27,8 @@ use smcp_computer::mcp_clients::model::{
     make_resource, BundleId, CallToolResult, ClientState, HealthCheckResult,
     HttpAuthenticationError, MCPClientError, MCPClientProtocol, MCPServerConfig,
     MCPServerConnectionState, McpChangeKind, McpServerNotification, ReadResourceResult, Resource,
-    ResourceContents, StdioServerConfig, StdioServerParameters, Tool,
+    ResourceContents, SkillEnumerationErrorCategory, StdioServerConfig, StdioServerParameters,
+    Tool,
 };
 use smcp_computer::skills::{McpSkillRefreshStatus, McpSkillServerOutcome};
 
@@ -159,6 +160,15 @@ impl FakeSkillClient {
             skill_md_uri,
             format!("---\nname: {skill}\ndescription: {skill} skill\n---\nbody"),
         );
+    }
+
+    /// #318：追加一个「leaf 非法」的根（URI 以 `/` 结尾）——枚举成功但无可物化根。
+    fn add_malformed_root(&self, bundle_id: &str) {
+        let mut root = make_resource(format!("skill://{bundle_id}/"), "malformed", None, None);
+        let mut meta = serde_json::Map::new();
+        meta.insert("source".into(), json!("resources"));
+        root.meta = Some(rmcp::model::Meta(meta));
+        self.resources.lock().unwrap().push(root);
     }
 
     /// 追加一个 frontmatter 缺 name 的坏 SKILL（物化失败隔离用）。
@@ -1170,6 +1180,22 @@ async fn unknown_bundle_refresh_reports_unavailable() {
     computer.start_mcp_client(&bundle_id).await.unwrap();
     assert!(wait_visible(&computer, SKILL_NAME).await);
 
+    // #318：播种一条挂在「未知 source」下的 ref——未知 id 刷新必须**不**标孤儿（可证伪）。
+    let seeded_path = td.path().join("skills/mcp/no-such-server/ghost");
+    std::fs::create_dir_all(&seeded_path).unwrap();
+    computer
+        .mcp_skill_test_seed_ref(
+            "mcp:no-such-server:ghost",
+            "mcp:no-such-server",
+            "skill://no-such-server/ghost",
+            seeded_path.to_str().unwrap(),
+        )
+        .await;
+    assert!(has_skill(
+        &computer.get_skills().await,
+        "mcp:no-such-server:ghost"
+    ));
+
     let report = computer.refresh_mcp_skills_for("no-such-server").await;
     assert_eq!(report.status, McpSkillRefreshStatus::Unavailable);
     assert_eq!(report.servers.len(), 1);
@@ -1183,6 +1209,10 @@ async fn unknown_bundle_refresh_reports_unavailable() {
     assert!(
         has_skill(&computer.get_skills().await, SKILL_NAME),
         "未知 id 刷新不得误标既有技能为孤儿"
+    );
+    assert!(
+        has_skill(&computer.get_skills().await, "mcp:no-such-server:ghost"),
+        "未知 id 刷新不得把挂在该 source 下的 ref 标孤儿"
     );
     computer.shutdown().await.unwrap();
 }
@@ -1581,6 +1611,246 @@ async fn health_oauth_required_orphans_skills() {
     assert_eq!(
         runtime.connection,
         MCPServerConnectionState::AuthorizationRequired
+    );
+    computer.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// #318 返工：退避 attempts 累计 / 混合超时 / 旧代超时 / 非法根
+// ---------------------------------------------------------------------------
+
+/// 复审 🔴：连续惰性失败必须累计 attempts（指数退避），不得被 clear 重置为固定 base。
+#[tokio::test]
+async fn materialization_retry_attempts_accumulate_across_lazy_retries() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    client.add_bad_skill("eshop", "broken");
+    let computer = computer_with_retry_base(
+        &td,
+        {
+            let client = client.clone();
+            Arc::new(move |_| client.clone())
+        },
+        Duration::from_millis(30),
+    );
+    computer.boot_up().await.unwrap();
+    computer.add_or_update_server(stdio("eshop")).await.unwrap();
+    let bundle_id = BundleId::try_from("eshop").unwrap();
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    assert!(has_skill(&computer.get_skills().await, SKILL_NAME));
+    let _ = wait_list_calls_stable(&client).await;
+
+    let (attempts_first, _) = computer
+        .mcp_skill_materialization_retry_probe("eshop")
+        .expect("首次物化失败应记退避");
+    assert!(attempts_first >= 1);
+
+    // 退避到期 → 惰性重试再次失败 → attempts 必须递增（而非重置回 1）。
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let before = client.list_calls();
+    let _ = computer.get_skills_with_lazy_discovery().await;
+    assert!(client.list_calls() > before, "退避到期后应重试");
+    let (attempts_second, remaining) = computer
+        .mcp_skill_materialization_retry_probe("eshop")
+        .expect("第二次失败应记退避");
+    assert!(
+        attempts_second >= attempts_first + 1,
+        "连续失败 attempts 必须累计（{attempts_first} → {attempts_second}）"
+    );
+    assert!(
+        remaining <= Duration::from_millis(60),
+        "第二次退避应约 2×base（≤60ms）: {remaining:?}"
+    );
+    computer.shutdown().await.unwrap();
+}
+
+/// 复审 🟡：健康 source 成功 + 对端 staging 超时 → PartialSuccess（而非 AllServersFailed）。
+#[tokio::test]
+async fn mixed_timeout_with_healthy_source_reports_partial_success() {
+    let td = TempDir::new().unwrap();
+    let healthy = Arc::new(FakeSkillClient::new());
+    let slow = Arc::new(FakeSkillClient::with_skill("slow", "greeter"));
+    slow.set_read_delay("skill://slow/greeter/SKILL.md", 4000);
+    let factory: Arc<dyn Fn(String) -> Arc<dyn MCPClientProtocol> + Send + Sync> = {
+        let healthy = healthy.clone();
+        let slow = slow.clone();
+        Arc::new(move |name: String| {
+            if name == "slow" {
+                slow.clone() as Arc<dyn MCPClientProtocol>
+            } else {
+                healthy.clone() as Arc<dyn MCPClientProtocol>
+            }
+        })
+    };
+    let computer =
+        computer_with(&td, factory).with_mcp_skill_staging_timeout(Duration::from_secs(1));
+    computer.boot_up().await.unwrap();
+    computer
+        .add_or_update_server(stdio("healthy"))
+        .await
+        .unwrap();
+    computer.add_or_update_server(stdio("slow")).await.unwrap();
+    let healthy_id = BundleId::try_from("healthy").unwrap();
+    let slow_id = BundleId::try_from("slow").unwrap();
+    computer.start_mcp_client(&healthy_id).await.unwrap();
+    computer.start_mcp_client(&slow_id).await.unwrap();
+
+    let report = computer.refresh_mcp_skills().await;
+    assert_eq!(
+        report.status,
+        McpSkillRefreshStatus::PartialSuccess,
+        "健康 source 成功 + 他人超时应为 PartialSuccess"
+    );
+    let healthy_row = report
+        .servers
+        .iter()
+        .find(|server| server.bundle_id == healthy_id)
+        .expect("healthy row");
+    assert!(
+        matches!(
+            healthy_row.outcome,
+            McpSkillServerOutcome::Success { .. } | McpSkillServerOutcome::NoResourcesCapability
+        ),
+        "无资源健康 source 不得被改写为失败: {:?}",
+        healthy_row.outcome
+    );
+    let slow_row = report
+        .servers
+        .iter()
+        .find(|server| server.bundle_id == slow_id)
+        .expect("slow row");
+    assert!(matches!(
+        slow_row.outcome,
+        McpSkillServerOutcome::Failed {
+            category: SkillEnumerationErrorCategory::MaterializationTimeout,
+            ..
+        }
+    ));
+    let snapshot = computer.status().await;
+    assert!(
+        snapshot.diagnostics.iter().all(|diagnostic| {
+            diagnostic.target != DiagnosticTarget::Bundle(healthy_id.clone())
+                || diagnostic.code != DiagnosticCode::McpSkillMaterializationFailed
+        }),
+        "健康 source 不得被记物化诊断"
+    );
+    computer.shutdown().await.unwrap();
+}
+
+/// 复审 🟡：仅有非法 leaf 的健康 source（无可物化根）不因对端超时被降级/退避。
+#[tokio::test]
+async fn malformed_root_source_not_penalized_by_peer_timeout() {
+    let td = TempDir::new().unwrap();
+    let malformed = Arc::new(FakeSkillClient::new());
+    malformed.add_malformed_root("malformed");
+    let slow = Arc::new(FakeSkillClient::with_skill("slow", "greeter"));
+    slow.set_read_delay("skill://slow/greeter/SKILL.md", 4000);
+    let factory: Arc<dyn Fn(String) -> Arc<dyn MCPClientProtocol> + Send + Sync> = {
+        let malformed = malformed.clone();
+        let slow = slow.clone();
+        Arc::new(move |name: String| {
+            if name == "slow" {
+                slow.clone() as Arc<dyn MCPClientProtocol>
+            } else {
+                malformed.clone() as Arc<dyn MCPClientProtocol>
+            }
+        })
+    };
+    let computer =
+        computer_with(&td, factory).with_mcp_skill_staging_timeout(Duration::from_secs(1));
+    computer.boot_up().await.unwrap();
+    computer
+        .add_or_update_server(stdio("malformed"))
+        .await
+        .unwrap();
+    computer.add_or_update_server(stdio("slow")).await.unwrap();
+    let malformed_id = BundleId::try_from("malformed").unwrap();
+    let slow_id = BundleId::try_from("slow").unwrap();
+    computer.start_mcp_client(&malformed_id).await.unwrap();
+    computer.start_mcp_client(&slow_id).await.unwrap();
+
+    let report = computer.refresh_mcp_skills().await;
+    let malformed_row = report
+        .servers
+        .iter()
+        .find(|server| server.bundle_id == malformed_id)
+        .expect("malformed row");
+    assert!(
+        matches!(
+            malformed_row.outcome,
+            McpSkillServerOutcome::Success { .. } | McpSkillServerOutcome::NoResourcesCapability
+        ),
+        "仅非法 leaf 的健康 source 不得被归因为物化失败: {:?}",
+        malformed_row.outcome
+    );
+    assert!(
+        computer
+            .mcp_skill_materialization_retry_probe("malformed")
+            .is_none(),
+        "无可物化根的 source 不得进入物化退避"
+    );
+    let snapshot = computer.status().await;
+    assert!(
+        snapshot.diagnostics.iter().all(|diagnostic| {
+            diagnostic.target != DiagnosticTarget::Bundle(malformed_id.clone())
+                || diagnostic.code != DiagnosticCode::McpSkillMaterializationFailed
+        }),
+        "无可物化根的 source 不得被记物化诊断"
+    );
+    assert!(matches!(
+        report
+            .servers
+            .iter()
+            .find(|server| server.bundle_id == slow_id)
+            .expect("slow row")
+            .outcome,
+        McpSkillServerOutcome::Failed {
+            category: SkillEnumerationErrorCategory::MaterializationTimeout,
+            ..
+        }
+    ));
+    computer.shutdown().await.unwrap();
+}
+
+/// 复审 🟡：stop 后的旧代 staging 超时必须 Superseded，且不得写技能刷新诊断。
+#[tokio::test]
+async fn stale_generation_timeout_does_not_write_materialization_diagnostic() {
+    let td = TempDir::new().unwrap();
+    let client = Arc::new(FakeSkillClient::with_skill("eshop", "greeter"));
+    let computer = computer_with(&td, {
+        let client = client.clone();
+        Arc::new(move |_| client.clone())
+    })
+    .with_mcp_skill_staging_timeout(Duration::from_secs(1));
+    computer.boot_up().await.unwrap();
+    computer.add_or_update_server(stdio("eshop")).await.unwrap();
+    let bundle_id = BundleId::try_from("eshop").unwrap();
+    computer.start_mcp_client(&bundle_id).await.unwrap();
+    assert!(wait_visible(&computer, SKILL_NAME).await);
+
+    client.set_read_delay("skill://eshop/greeter/SKILL.md", 4000);
+    let refresh = {
+        let computer = computer.clone();
+        tokio::spawn(async move { computer.refresh_mcp_skills_for("eshop").await })
+    };
+    client.wait_read_started().await;
+    computer.stop_mcp_client(&bundle_id).await.unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(3), refresh)
+        .await
+        .expect("刷新应返回")
+        .unwrap();
+    assert!(
+        matches!(report.servers[0].outcome, McpSkillServerOutcome::Superseded),
+        "旧代超时结果必须 Superseded: {:?}",
+        report.servers[0].outcome
+    );
+    let snapshot = computer.status().await;
+    assert!(
+        snapshot.diagnostics.iter().all(|diagnostic| {
+            diagnostic.code != DiagnosticCode::McpSkillMaterializationFailed
+                && diagnostic.code != DiagnosticCode::McpSkillRefreshFailed
+        }),
+        "旧代超时不得写技能刷新诊断"
     );
     computer.shutdown().await.unwrap();
 }

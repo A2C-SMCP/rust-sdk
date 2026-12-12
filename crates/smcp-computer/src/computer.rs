@@ -2742,6 +2742,34 @@ impl<S: Session> Computer<S> {
         self.skill_refresher.inflight_waiter_count()
     }
 
+    /// #318（测试接缝）：物化退避状态探针 `(attempts, 剩余退避时间)`。
+    #[doc(hidden)]
+    pub fn mcp_skill_materialization_retry_probe(
+        &self,
+        bundle_id: &str,
+    ) -> Option<(u32, std::time::Duration)> {
+        self.skill_refresher.materialization_retry_probe(bundle_id)
+    }
+
+    /// #318（测试接缝）：直接播种一条 mcp 源 ref（不经过物化；用于孤儿/寻址断言）。
+    #[doc(hidden)]
+    pub async fn mcp_skill_test_seed_ref(&self, name: &str, source: &str, uri: &str, path: &str) {
+        let mut registry = self.skill_registry.write().await;
+        let _ = registry.register(A2CSkillRef {
+            name: name.to_string(),
+            source: source.to_string(),
+            uri: Some(uri.to_string()),
+            path: path.to_string(),
+            description: "seeded".to_string(),
+            license: None,
+            compatibility: None,
+            allowed_tools: None,
+            tags: None,
+            version: None,
+            skill_metadata: None,
+        });
+    }
+
     /// #308：连接建立/重连后的 eager 首装（有界等待，超时不阻塞回执；后台继续）。
     async fn refresh_mcp_skills_after_connect(&self, id: &BundleId) {
         self.skill_refresher.bump_generation(id.as_str());

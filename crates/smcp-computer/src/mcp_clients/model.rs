@@ -104,11 +104,16 @@ pub struct SkillServerEnumeration {
     pub outcome: SkillServerEnumerationOutcome,
 }
 
-/// 一轮 SKILL 枚举报告（#308；#318 移除只写不读的 `servers_attempted` 死字段）
-/// One SKILL enumeration report.
+/// 一轮 SKILL 枚举报告（#308）/ one SKILL enumeration report.
 #[derive(Debug, Clone, Default)]
 pub struct SkillEnumerationReport {
     pub servers: Vec<SkillServerEnumeration>,
+    /// 本轮尝试枚举的 server 数。
+    ///
+    /// #318：保留字段以维持 **patch 兼容**（非 `#[non_exhaustive]` struct，删除会破坏下游
+    /// 构造/读取）；刷新引擎不再读取它（`servers` 即权威），新代码请用 `servers.len()`。
+    #[deprecated(note = "use `servers.len()` instead (#318)")]
+    pub servers_attempted: usize,
 }
 
 /// 携带来源 server 身份的 MCP 变化通知 / An MCP change notification tagged with its origin server。

@@ -39,7 +39,8 @@ use crate::mcp_clients::model::{
 use crate::skills::debouncer::{SkillEventDebouncer, DEFAULT_DEBOUNCE_MS};
 use crate::skills::registry::SkillRegistry;
 use crate::skills::staging::{
-    stage_mcp_skills_from_resources, sweep_stale_mcp_staging_artifacts, McpResource, SkillStaleGate,
+    has_materializable_skill_roots, stage_mcp_skills_from_resources,
+    sweep_stale_mcp_staging_artifacts, McpResource, SkillStaleGate,
 };
 use crate::status::RuntimeStatus;
 
@@ -323,6 +324,16 @@ impl McpSkillRefresher {
         state.materialization_retry.remove(bundle_id);
     }
 
+    /// 只清「已枚举」位、**保留**退避 attempts（#318）：物化失败时惰性路径需在退避到期后
+    /// 继续重试，且失败次数要连续累计（否则指数退避退化为固定 base）。
+    fn unmark_enumerated(&self, bundle_id: &str) {
+        self.state
+            .lock()
+            .expect("skill refresh state poisoned")
+            .enumerated
+            .remove(bundle_id);
+    }
+
     /// 惰性触发面：未枚举，且物化失败退避已到期（或从未失败）。
     fn lazy_candidate(&self, bundle_id: &str, now: Instant) -> bool {
         let state = self.state.lock().expect("skill refresh state poisoned");
@@ -397,6 +408,18 @@ impl McpSkillRefresher {
             .values()
             .map(|entry| entry.waiters.load(Ordering::Relaxed))
             .sum()
+    }
+
+    /// 物化退避状态探针（测试接缝）：`(attempts, 距下次允许重试的剩余时间)`。
+    pub(crate) fn materialization_retry_probe(&self, bundle_id: &str) -> Option<(u32, Duration)> {
+        let state = self.state.lock().expect("skill refresh state poisoned");
+        let retry = state.materialization_retry.get(bundle_id)?;
+        Some((
+            retry.attempts,
+            retry
+                .next_attempt_at
+                .saturating_duration_since(Instant::now()),
+        ))
     }
 
     /// 活跃但尚未权威枚举、且不在物化退避窗口内的 source（惰性首装触发面）。
@@ -644,7 +667,7 @@ impl McpSkillRefresher {
             .await;
 
         let mut authoritative: HashSet<String> = HashSet::new();
-        let mut pairs: Vec<(String, McpResource)> = Vec::new();
+        let mut resources_by_bundle: HashMap<String, Vec<McpResource>> = HashMap::new();
         let mut servers: Vec<McpSkillServerRefresh> = Vec::new();
         for server in enumeration.servers {
             let bundle_id = server.bundle_id.to_string();
@@ -652,15 +675,13 @@ impl McpSkillRefresher {
                 SkillServerEnumerationOutcome::Resources(resources) => {
                     authoritative.insert(bundle_id.clone());
                     let count = resources.len();
-                    for resource in resources {
-                        pairs.push((
-                            bundle_id.clone(),
-                            McpResource {
-                                uri: resource.uri,
-                                meta: resource.meta.map(|meta| meta.0).unwrap_or_default(),
-                            },
-                        ));
-                    }
+                    resources_by_bundle
+                        .entry(bundle_id.clone())
+                        .or_default()
+                        .extend(resources.into_iter().map(|resource| McpResource {
+                            uri: resource.uri,
+                            meta: resource.meta.map(|meta| meta.0).unwrap_or_default(),
+                        }));
                     McpSkillServerOutcome::Success { resources: count }
                 }
                 SkillServerEnumerationOutcome::NoResourcesCapability => {
@@ -705,11 +726,21 @@ impl McpSkillRefresher {
             }
         }
 
-        // #318：本轮实际有 SKILL 待物化的 source（staging 超时只归因/退避这些 source，
-        // 不惩罚无资源的健康 source）。
-        let bundles_with_pairs: HashSet<String> = pairs
+        // #318：本轮实际有待物化 SKILL **根**的 source（与 staging 的 root/leaf 判定同源）。
+        // staging 超时只归因/退避这些 source——无资源、仅有被覆盖子资源或非法 leaf 的健康
+        // source 不受牵连。
+        let materializing_bundles: HashSet<String> = resources_by_bundle
             .iter()
+            .filter(|(_, resources)| has_materializable_skill_roots(resources))
             .map(|(bundle_id, _)| bundle_id.clone())
+            .collect();
+        let pairs: Vec<(String, McpResource)> = resources_by_bundle
+            .into_iter()
+            .flat_map(|(bundle_id, resources)| {
+                resources
+                    .into_iter()
+                    .map(move |resource| (bundle_id.clone(), resource))
+            })
             .collect();
         let gate = GenerationGate {
             refresher: self,
@@ -771,20 +802,29 @@ impl McpSkillRefresher {
                     self.mark_dirty();
                 }
                 // #318：物化未完成（超时）同样进入退避——否则每次 `get_skills` 都会再触发一轮
-                // 长物化。只归因/退避**本轮有 SKILL 待物化**的权威 source（无资源的健康 source
-                // 不受牵连），且仅限生成代际未变的 source（旧代失败不污染新代）。
-                for bundle_id in authoritative.intersection(&bundles_with_pairs) {
+                // 长物化。只归因/退避**本轮有待物化根**的权威 source（无资源/仅有子资源/非法
+                // leaf 的健康 source 不受牵连），且仅限生成代际未变的 source（旧代失败不污染新代）。
+                for bundle_id in authoritative.intersection(&materializing_bundles) {
                     if generation_snapshot.get(bundle_id).copied().unwrap_or(0)
                         == self.generation_of(bundle_id)
                     {
-                        self.clear_enumerated(bundle_id);
+                        // 只清枚举位（保留 attempts），退避才能继续指数增长。
+                        self.unmark_enumerated(bundle_id);
                         self.record_materialization_failure(bundle_id);
                     }
                 }
                 let mut servers: Vec<McpSkillServerRefresh> = servers
                     .into_iter()
                     .map(|mut server| {
-                        if bundles_with_pairs.contains(server.bundle_id.as_str())
+                        let bundle_id = server.bundle_id.as_str();
+                        // 代际已变（stop/remove/restart 在途）→ 旧代结果不得回写诊断/outcome。
+                        if generation_snapshot.get(bundle_id).copied().unwrap_or(0)
+                            != self.generation_of(bundle_id)
+                        {
+                            server.outcome = McpSkillServerOutcome::Superseded;
+                            return server;
+                        }
+                        if materializing_bundles.contains(bundle_id)
                             && matches!(
                                 server.outcome,
                                 McpSkillServerOutcome::Success { .. }
@@ -821,13 +861,41 @@ impl McpSkillRefresher {
                         .collect();
                 }
                 let active_after = after.values().filter(|(_, orphaned)| !*orphaned).count();
-                let status = if changed {
-                    McpSkillRefreshStatus::PartialSuccess
-                } else if servers.is_empty() && active_after > 0 {
-                    // 无 per-server 明细但 registry 仍有活跃 ref：结果不完整，不可报 SuccessEmpty。
+                // #318：与主路径同构——按最终 outcome 多重集推导（健康 source 成功 + 他人超时
+                // = PartialSuccess，而非 AllServersFailed）。
+                let success = servers
+                    .iter()
+                    .filter(|server| {
+                        matches!(
+                            server.outcome,
+                            McpSkillServerOutcome::Success { .. }
+                                | McpSkillServerOutcome::NoResourcesCapability
+                        )
+                    })
+                    .count();
+                let failed = servers
+                    .iter()
+                    .filter(|server| matches!(server.outcome, McpSkillServerOutcome::Failed { .. }))
+                    .count();
+                let superseded = servers
+                    .iter()
+                    .filter(|server| matches!(server.outcome, McpSkillServerOutcome::Superseded))
+                    .count();
+                let status = if success == 0 && superseded > 0 {
                     McpSkillRefreshStatus::Superseded
-                } else {
+                } else if success == 0 && failed > 0 {
                     McpSkillRefreshStatus::AllServersFailed
+                } else if success == 0 && active_after > 0 {
+                    // 无 per-server 成功明细但 registry 仍有活跃 ref：结果不完整，不可报 SuccessEmpty。
+                    McpSkillRefreshStatus::Superseded
+                } else if success == 0 {
+                    McpSkillRefreshStatus::SuccessEmpty
+                } else if failed > 0 || superseded > 0 || changed {
+                    McpSkillRefreshStatus::PartialSuccess
+                } else if active_after == 0 {
+                    McpSkillRefreshStatus::SuccessEmpty
+                } else {
+                    McpSkillRefreshStatus::Success
                 };
                 let report = McpSkillRefreshReport {
                     scope: scope_enum,
@@ -946,8 +1014,8 @@ impl McpSkillRefresher {
                 .iter()
                 .any(|failure| failure.bundle_id == *bundle_id);
             if has_materialization_failure {
-                // clear_enumerated 同时清退避 → 先清再记，保证本轮尝试计数连续。
-                self.clear_enumerated(bundle_id);
+                // 只清枚举位（保留 attempts）→ 退避继续指数增长；成功枚举才由 mark_enumerated 清退避。
+                self.unmark_enumerated(bundle_id);
                 self.record_materialization_failure(bundle_id);
             } else {
                 self.mark_enumerated(bundle_id);

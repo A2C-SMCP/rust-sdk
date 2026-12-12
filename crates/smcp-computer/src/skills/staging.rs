@@ -2247,6 +2247,18 @@ fn uri_leaf(uri: &str) -> &str {
     path.split('/').next().unwrap_or("")
 }
 
+/// #318：该 source 的资源中是否存在**可物化的 SKILL 根**（与 staging 的 root/leaf 判定同源）。
+///
+/// 供刷新引擎在 staging 超时时只归因「真正有待物化工作」的 source——仅有被覆盖子资源或
+/// 非法 leaf（空 / `.` / `..`）的健康 source 不应被降级或退避。
+pub(crate) fn has_materializable_skill_roots(resources: &[McpResource]) -> bool {
+    let (roots, _covered) = partition_roots(resources);
+    roots.iter().any(|res| {
+        let leaf = uri_leaf(res.uri.as_str());
+        !leaf.is_empty() && leaf != "." && leaf != ".."
+    })
+}
+
 /// 真前缀归属：`uri` 位于 `root_uri` 之下（以 `root_uri + "/"` 为界，全 URI 串口径）。
 /// 覆盖判定与 resources 子资源过滤共用同一谓词（#188，与 Python `_is_under` 同构）。
 fn is_under(uri: &str, root_uri: &str) -> bool {

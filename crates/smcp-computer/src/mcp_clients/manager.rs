@@ -2681,6 +2681,7 @@ impl MCPServerManager {
     ///
     /// 与旧 [`list_skill_resources`](Self::list_skill_resources)（有损投影，仅保留成功页）不同：调用方
     /// （刷新引擎）据此区分「成功空集合 / 失败」并落实「枚举失败保留既有 refs」语义。
+    #[allow(deprecated)] // #318：populate deprecated `servers_attempted` for patch compatibility.
     pub async fn enumerate_skill_resources_with_diagnostics(
         &self,
         bundle_id: Option<&str>,
@@ -2693,6 +2694,7 @@ impl MCPServerManager {
             .filter(|(bid, _)| bundle_id.is_none() || bundle_id == Some(bid.as_str()))
             .map(|(bid, client)| (bid.clone(), client.clone()))
             .collect();
+        let servers_attempted = clients.len();
         let servers =
             futures::future::join_all(clients.into_iter().map(|(bid, client)| async move {
                 let outcome = match tokio::time::timeout(
@@ -2719,7 +2721,10 @@ impl MCPServerManager {
                 }
             }))
             .await;
-        SkillEnumerationReport { servers }
+        SkillEnumerationReport {
+            servers,
+            servers_attempted,
+        }
     }
 
     /// 枚举单个 server 的全量 `skill://` 资源（翻页穷举）；失败带分类返回。
