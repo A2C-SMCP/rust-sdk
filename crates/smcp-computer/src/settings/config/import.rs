@@ -36,7 +36,9 @@ use super::write_target::{
 use crate::mcp_clients::bundle_id::{resolve_bundle_id, BundleId};
 use crate::mcp_clients::model::MCPServerConfig;
 use crate::settings::mcp_config::{canonicalize_persist_body, validate_server};
-use crate::settings::schema::{SettingsScope, SettingsValidationError};
+use crate::settings::schema::{
+    sanitize_settings_error_for_display, SettingsScope, SettingsValidationError,
+};
 
 // ===========================================================================
 // 报告类型 / Report types
@@ -226,8 +228,13 @@ pub fn preflight_mcp_import(ctx: &ConfigContext, servers: &[MCPServerConfig]) ->
         }
     }
 
+    // #314：preflight 诊断出口统一脱敏（servers/inputs 名字、`${input:<id>}` 引用 id 与 reason 内嵌
+    // 路径/凭据）；诊断本身只读展示，语义不变。
     PreflightReport {
-        diagnostics,
+        diagnostics: diagnostics
+            .into_iter()
+            .map(|diagnostic| sanitize_settings_error_for_display(&diagnostic))
+            .collect(),
         planned,
     }
 }
@@ -313,7 +320,9 @@ fn input_ref_diags(
             diag(
                 scope,
                 &format!("servers.{name}"),
-                format!("references undeclared input '{id}' (declare it in mcp.json inputs first)"),
+                // #314：id 是不可信输入，用 Debug 引号（转义 `"`/`\`）而非手拼单引号——
+                // 手拼单引号会被 id 内的 `'` 截断，令编码凭据被拆成两个 token 逃过 reason 漏斗。
+                format!("references undeclared input {id:?} (declare it in mcp.json inputs first)"),
             )
         })
         .collect()
@@ -423,6 +432,38 @@ mod tests {
         assert!(
             report.is_clean(),
             "合法 server preflight 应干净（实得 {:?}）",
+            report.diagnostics
+        );
+    }
+
+    /// #314：`${input:<id>}` 不可达诊断中的编码凭据 id 在 preflight 出口脱敏，干净 server 名可读。
+    #[test]
+    fn preflight_redacts_encoded_undeclared_input_id() {
+        let tmp = TempDir::new().unwrap();
+        let wd = tmp.path().join("wd");
+        let env = xdg_env(&tmp);
+        let managed = tmp.path().join("no-managed.json");
+        let c = ctx(&wd, &env, &managed);
+        let report = preflight_mcp_import(
+            &c,
+            // id 内含单引号：构造点用 `{id:?}`（Debug 转义），不得被 tokenizer 截断。
+            &[stdio_with_env(
+                "clean-server",
+                json!({"X": "${input:x%3Apw'%40host}"}),
+            )],
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.field == "servers.clean-server"
+                    && d.reason.contains("<redacted-git-source>")),
+            "diagnostics={:?}",
+            report.diagnostics
+        );
+        assert!(
+            !report.diagnostics.iter().any(|d| d.reason.contains('%')),
+            "diagnostics={:?}",
             report.diagnostics
         );
     }

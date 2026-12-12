@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.2] - 2026-12-12
+
+### Bug Fixes
+
+- *(agent)* #309 自动重连逐次求值 auth/headers（mirror python-sdk#316） (#310)
+- *(computer)* #308 MCP 技能按连接生命周期自动收敛 + 结构化刷新（protocol#88） (#311)
+- *(agent)* #312 升级 tf-rust-socketio 0.9.4，重连清空 opening headers (#313)
+- *(computer)* #314 settings 展示面 reason 轴脱敏 + 名字漏斗编码形态（mirror python-sdk#313） (#315)
+
 ## [0.5.1] - 2026-11-26
 
 ### Bug Fixes

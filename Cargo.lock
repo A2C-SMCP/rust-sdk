@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "a2c-smcp"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4741,7 +4741,7 @@ dependencies = [
 
 [[package]]
 name = "smcp"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "base64 0.22.1",
  "futures",
@@ -4756,11 +4756,12 @@ dependencies = [
 
 [[package]]
 name = "smcp-agent"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures-util",
+ "http 1.4.1",
  "http-body-util",
  "hyper 1.10.1",
  "hyper-util",
@@ -4783,7 +4784,7 @@ dependencies = [
 
 [[package]]
 name = "smcp-client-transport"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "serde_json",
  "smcp",
@@ -4795,7 +4796,7 @@ dependencies = [
 
 [[package]]
 name = "smcp-computer"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -4852,6 +4853,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "url",
  "uuid",
  "vrl",
@@ -4861,7 +4863,7 @@ dependencies = [
 
 [[package]]
 name = "smcp-server-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -4886,7 +4888,7 @@ dependencies = [
 
 [[package]]
 name = "smcp-server-hyper"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "futures",
@@ -5240,9 +5242,9 @@ dependencies = [
 
 [[package]]
 name = "tf-rust-engineio"
-version = "0.9.3"
+version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a399999f9ee32189714628d02c3b554ac0a19a7428bf3af383f4b8ec8ceb7c73"
+checksum = "e46f875015c43cf6372d6c78ef1f0b98ebb096f4b011c176f174de8cae24d223"
 dependencies = [
  "adler32",
  "async-stream",
@@ -5264,9 +5266,9 @@ dependencies = [
 
 [[package]]
 name = "tf-rust-socketio"
-version = "0.9.3"
+version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61005cdd79fb705b488f856df35678191f615d34c7f24c0748bfa529c40b5d4a"
+checksum = "b4e0d42c8c570698593a94924b3d4738b811e4bb908bc1bb1bea8dc94f576750"
 dependencies = [
  "adler32",
  "async-stream",
@@ -5714,6 +5716,15 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-segmentation"

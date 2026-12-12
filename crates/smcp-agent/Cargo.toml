@@ -29,6 +29,8 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 futures-util.workspace = true
 async-trait.workspace = true
+# #309 N3：重连 opening headers 的轻量合法性预校验（保持与 tf/engineio 相同的 http 类型）。
+http.workspace = true
 tf-rust-socketio.workspace = true
 
 [dev-dependencies]

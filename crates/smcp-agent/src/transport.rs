@@ -8,6 +8,7 @@
 * 描述: SMCP Agent传输层实现 / SMCP Agent transport layer implementation
 */
 
+use crate::auth::AuthProvider;
 use crate::error::{Result, SmcpAgentError};
 use futures_util::FutureExt;
 use serde_json::Value;
@@ -16,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tf_rust_socketio::{
-    asynchronous::{Client, ClientBuilder},
+    asynchronous::{Client, ClientBuilder, ReconnectSettings},
     CloseReason, Event, Payload, TransportType,
 };
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -24,6 +25,76 @@ use tracing::{debug, error, info};
 
 /// 事件处理器类型
 pub type EventHandler = Box<dyn FnMut(Payload, Client) + Send + Sync>;
+
+/// 自动重连凭据的中间表示（#309）。
+///
+/// `ReconnectSettings` 的字段是私有的，无法在测试中直接断言；先把 provider 求值结果落到
+/// 可观测的 plan，再由调用点写入 `ReconnectSettings`。
+struct ReconnectPlan {
+    auth: Option<Value>,
+    headers: Vec<(String, http::HeaderValue)>,
+}
+
+/// 求值一次重连凭据（#309）。
+///
+/// `had_auth` 跨重连尝试保持（初值 = 首次连接是否下发过 auth）：
+/// - provider 返回 `Some`：置 true 并下发；
+/// - provider 返回 `None`：仅当此前下发过 auth 时下发空 dict（fail-closed 清除旧凭据），
+///   从未下发过 auth 时保持不发送，避免改变匿名连接的 wire 形状。
+///
+/// 非法 header 名/值脱敏记录后跳过——tf/engineio 对非法 header 会 panic，不能让单个坏
+/// header 把重连循环无限打断。
+fn build_reconnect_plan(provider: &dyn AuthProvider, had_auth: &mut bool) -> ReconnectPlan {
+    let mut plan = ReconnectPlan {
+        auth: None,
+        headers: Vec::new(),
+    };
+    match provider.get_connection_auth() {
+        Some(current) => {
+            *had_auth = true;
+            plan.auth = Some(current);
+        }
+        None => {
+            if *had_auth {
+                plan.auth = Some(serde_json::json!({}));
+            }
+        }
+    }
+    for (key, value) in provider.get_connection_headers() {
+        let Ok(name) = http::HeaderName::try_from(key.as_str()) else {
+            error!(
+                "AuthProvider returned an invalid opening header name; \
+                 skipping it (value redacted)"
+            );
+            continue;
+        };
+        let Ok(value) = http::HeaderValue::try_from(value.as_str()) else {
+            error!(
+                header = %name,
+                "AuthProvider returned an invalid opening header value; \
+                 skipping it (value redacted)"
+            );
+            continue;
+        };
+        plan.headers.push((name.as_str().to_owned(), value));
+    }
+    plan
+}
+
+/// 把求值结果写入 tf 的 `ReconnectSettings`。
+///
+/// #312：先用 `clear_opening_headers()` 清空旧集合，再逐 key 添加——provider 当前值（含空集合）
+/// 是本次重连的完整权威，不沿用首连或上一轮 headers。
+fn apply_reconnect_plan(mut settings: ReconnectSettings, plan: ReconnectPlan) -> ReconnectSettings {
+    if let Some(auth) = plan.auth {
+        settings.auth(auth);
+    }
+    settings.clear_opening_headers();
+    for (name, value) in plan.headers {
+        settings.opening_header(name, value);
+    }
+    settings
+}
 
 /// 传输层（namespace）生命周期事件——Agent 侧重连回房的**触发源**（#219）。
 ///
@@ -192,12 +263,61 @@ impl SocketIoTransport {
     ///
     /// Call invalidation is always registered; `lifecycle` optionally also forwards events
     /// to the Agent membership state machine.
+    ///
+    /// 自动重连沿用 `auth` / `headers` 的当次快照。`AsyncSmcpAgent` 内部使用 crate 私有的逐次
+    /// 求值入口；直接调用本方法的低层使用者如需动态凭证，应在每次 `connect()` 重新构建 transport。
     pub async fn connect_with_handlers_and_lifecycle(
         url: &str,
         namespace: &str,
         auth: Option<Value>,
         headers: HashMap<String, String>,
         lifecycle: Option<mpsc::UnboundedSender<TransportLifecycle>>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<NotificationMessage>)> {
+        Self::connect_with_handlers_and_lifecycle_inner(
+            url, namespace, auth, headers, lifecycle, None,
+        )
+        .await
+    }
+
+    /// #309：与 [`connect_with_handlers_and_lifecycle`](Self::connect_with_handlers_and_lifecycle)
+    /// 相同，但注册 `on_reconnect`——每次自动重连尝试都从 `auth_provider` 重新求值 CONNECT auth
+    /// 与 opening headers，token 轮换后重连不再复用过期快照。
+    ///
+    /// 首次连接仍使用调用方传入的 `auth` / `headers` 快照；4900→polling 受控重试也复用该快照。
+    ///
+    /// # 契约
+    ///
+    /// - provider 方法在 tf-rust-socketio 的 reader task 上**同步**执行：必须快速、非阻塞、不 panic；
+    ///   panic 会被兜底为 fail-closed settings，但依赖它属于缺陷而非正常路径。
+    /// - provider 返回 `None` auth 时发送空 auth dict（fail-closed，绝不回放旧凭据）。
+    /// - headers 以 provider 当前集合为权威：每次重连先 `clear_opening_headers()` 再逐 key 添加，
+    ///   空集合会**清空**旧开场 headers，非空集合会整体替换；不沿用首连或上一轮 headers。
+    pub(crate) async fn connect_with_handlers_and_lifecycle_and_auth_provider(
+        url: &str,
+        namespace: &str,
+        auth: Option<Value>,
+        headers: HashMap<String, String>,
+        lifecycle: Option<mpsc::UnboundedSender<TransportLifecycle>>,
+        auth_provider: Arc<dyn AuthProvider>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<NotificationMessage>)> {
+        Self::connect_with_handlers_and_lifecycle_inner(
+            url,
+            namespace,
+            auth,
+            headers,
+            lifecycle,
+            Some(auth_provider),
+        )
+        .await
+    }
+
+    async fn connect_with_handlers_and_lifecycle_inner(
+        url: &str,
+        namespace: &str,
+        auth: Option<Value>,
+        headers: HashMap<String, String>,
+        lifecycle: Option<mpsc::UnboundedSender<TransportLifecycle>>,
+        auth_provider: Option<Arc<dyn AuthProvider>>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<NotificationMessage>)> {
         info!(
             "Connecting to SMCP server at {} with namespace {}",
@@ -377,6 +497,42 @@ impl SocketIoTransport {
         // 设置头部
         for (key, value) in &headers {
             builder = builder.opening_header(key.clone(), value.clone());
+        }
+
+        // #309：自动重连逐次求值凭据。tf 在 builder 写锁外串行调用该回调，并在每次重连前用
+        // `ReconnectSettings` 覆盖 CONNECT auth / opening headers；首次连接仍走上方快照。
+        if let Some(provider) = auth_provider {
+            // #309 N1：记录是否曾经下发过 auth。provider 从未提供过 auth 时保持「不发送」，
+            // 避免把匿名连接的 wire 形状从「无 auth」改成「空 auth dict」。
+            let mut had_auth = auth.is_some();
+            builder = builder.on_reconnect(move || {
+                let provider = Arc::clone(&provider);
+                // provider 异常（panic）不得终止 tf reader task：兜底为 fail-closed settings，
+                // 下一次重连尝试仍会重新求值。
+                let settings = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    apply_reconnect_plan(
+                        ReconnectSettings::new(),
+                        build_reconnect_plan(provider.as_ref(), &mut had_auth),
+                    )
+                })) {
+                    Ok(settings) => settings,
+                    Err(_) => {
+                        error!(
+                            "AuthProvider panicked while evaluating reconnect credentials; \
+                             using fail-closed settings (stale credentials are not replayed)"
+                        );
+                        let mut settings = ReconnectSettings::new();
+                        if had_auth {
+                            settings.auth(serde_json::json!({}));
+                        }
+                        // #312：panic 兜底同样以「无 headers」为权威，清空上一轮的路由头，
+                        // 避免 provider 恢复前每次 panic 重连都回放已撤销的 headers。
+                        settings.clear_opening_headers();
+                        settings
+                    }
+                };
+                futures_util::future::ready(settings).boxed()
+            });
         }
 
         // 连接服务器（polling-first 已设；分类版本握手错误，4900 时改 polling 取 4008）
@@ -708,5 +864,83 @@ mod tests {
         // 空 args 数组 `[]` 原样返回（交下游报缺字段，不 panic、不静默成功）。
         let v = extract_ack_value(vec![json!([])]).expect("ok");
         assert_eq!(v, json!([]));
+    }
+
+    /// #309 N1/N3：重连 plan 的 auth 下发策略与 header 预校验（`ReconnectSettings` 字段私有，
+    /// 只能在这一层断言）。
+    struct PlanTestProvider {
+        config: crate::auth::AgentConfig,
+        auth: Option<Value>,
+        headers: HashMap<String, String>,
+    }
+
+    impl PlanTestProvider {
+        fn new(auth: Option<Value>, headers: HashMap<String, String>) -> Self {
+            Self {
+                config: crate::auth::AgentConfig {
+                    agent: "agent".to_string(),
+                    office_id: "office".to_string(),
+                },
+                auth,
+                headers,
+            }
+        }
+    }
+
+    impl AuthProvider for PlanTestProvider {
+        fn get_agent_config(&self) -> &crate::auth::AgentConfig {
+            &self.config
+        }
+
+        fn get_connection_auth(&self) -> Option<Value> {
+            self.auth.clone()
+        }
+
+        fn get_connection_headers(&self) -> HashMap<String, String> {
+            self.headers.clone()
+        }
+    }
+
+    #[test]
+    fn never_authenticated_provider_keeps_auth_absent_on_reconnect() {
+        let mut had_auth = false;
+        let plan =
+            build_reconnect_plan(&PlanTestProvider::new(None, HashMap::new()), &mut had_auth);
+        assert!(
+            plan.auth.is_none(),
+            "a provider that never had auth must keep the CONNECT auth absent"
+        );
+        assert!(!had_auth);
+    }
+
+    #[test]
+    fn none_after_previous_auth_fails_closed_to_empty_dict() {
+        let mut had_auth = true;
+        let plan =
+            build_reconnect_plan(&PlanTestProvider::new(None, HashMap::new()), &mut had_auth);
+        assert_eq!(plan.auth, Some(json!({})));
+    }
+
+    #[test]
+    fn provider_auth_marks_had_auth() {
+        let mut had_auth = false;
+        let plan = build_reconnect_plan(
+            &PlanTestProvider::new(Some(json!({"token": "t"})), HashMap::new()),
+            &mut had_auth,
+        );
+        assert_eq!(plan.auth, Some(json!({"token": "t"})));
+        assert!(had_auth);
+    }
+
+    #[test]
+    fn invalid_opening_header_is_skipped() {
+        let mut had_auth = false;
+        let headers = HashMap::from([
+            ("x-route".to_string(), "r".to_string()),
+            ("x-bad".to_string(), "bad\nvalue".to_string()),
+        ]);
+        let plan = build_reconnect_plan(&PlanTestProvider::new(None, headers), &mut had_auth);
+        assert_eq!(plan.headers.len(), 1, "invalid header must be skipped");
+        assert_eq!(plan.headers[0].0, "x-route");
     }
 }

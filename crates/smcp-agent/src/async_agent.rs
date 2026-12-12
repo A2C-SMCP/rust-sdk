@@ -213,13 +213,16 @@ impl AsyncSmcpAgent {
         };
 
         // 创建transport并获取通知接收器（失败即返回，此时尚未触碰任何既有状态）。
+        // #309：provider 交给 transport，自动重连时逐次求值（首次连接仍用上方快照）。
+        let reconnect_auth_provider = Arc::clone(&self.auth_provider);
         let (transport, mut notification_rx) =
-            SocketIoTransport::connect_with_handlers_and_lifecycle(
+            SocketIoTransport::connect_with_handlers_and_lifecycle_and_auth_provider(
                 url,
                 SMCP_NAMESPACE,
                 auth,
                 headers,
                 Some(lifecycle_tx),
+                reconnect_auth_provider,
             )
             .await?;
         let transport = Arc::new(transport);

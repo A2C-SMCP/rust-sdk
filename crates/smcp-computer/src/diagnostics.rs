@@ -78,6 +78,8 @@ pub enum DiagnosticCode {
     McpStopFailed,
     /// 单个 MCP server restart 失败（Degraded）。
     McpRestartFailed,
+    /// MCP 源 SKILL 刷新未完整成功（枚举失败/超时/部分失败；Degraded，按 bundle 定位）。
+    McpSkillRefreshFailed,
     /// 治理重挂 bundled server 失败（register 路径，Degraded）。
     BundledRemountFailed,
     /// marketplace 源同步失败（不可达 / clone 树缺失且 clone 失败，Degraded）。
@@ -143,6 +145,8 @@ pub enum DiagnosticOperation {
     CheckPluginNameUniqueness,
     /// 装配 Skill Registry 时注册 SKILL（跨 source 冲突）。
     RegisterSkill,
+    /// MCP 源 SKILL 刷新（枚举/物化，含惰性首装）。
+    RefreshMcpSkills,
 }
 
 /// 受影响对象 / affected target（非 `Option`：boot 失败影响的是「整个 runtime」而非「无」）。

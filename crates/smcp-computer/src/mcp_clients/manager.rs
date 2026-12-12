@@ -30,6 +30,9 @@ use tokio::sync::{mpsc, watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+/// Computer↔MCP 连接状态确认变化通道（#308；内部，不扩展公共 `McpChangeKind`）。
+type ConnectionStateSender = mpsc::UnboundedSender<(BundleId, bool)>;
+
 /// `list_skill_resources` 单 server 翻页上限（防御非终止 cursor）/ per-server page cap for
 /// `list_skill_resources` (guards a non-terminating cursor)。对标 Python `_MAX_SKILL_LIST_PAGES`。
 const MAX_SKILL_LIST_PAGES: usize = 1000;
@@ -225,6 +228,11 @@ pub struct MCPServerManager {
     /// 三传输的服务器主动通知（tools/resources list_changed / resource updated）能上报给 Computer 消费者任务。
     /// 未注入（None）时客户端不转发通知，行为与历史一致。
     change_tx: Arc<RwLock<Option<mpsc::UnboundedSender<McpServerNotification>>>>,
+    /// Computer↔MCP 传输层连接状态确认变化（#308）内部通道：`(bundle_id, connected)`。
+    ///
+    /// **不**扩展公共 [`McpChangeKind`]（0.5.2 patch 不得破坏下游穷尽 match）；由 Computer 的
+    /// 单消费者任务与变化通知一起 `select!` 消费。
+    connection_tx: Arc<RwLock<Option<ConnectionStateSender>>>,
     /// client factory override（#152 测试接缝）/ client factory override（test seam）。
     ///
     /// `None` → [`start_client_by_id`](Self::start_client_by_id) 用真实 [`client_factory`]；
@@ -308,6 +316,7 @@ impl MCPServerManager {
             health_monitor_handle: Arc::new(RwLock::new(None)),
             retry_counts: Arc::new(RwLock::new(HashMap::new())),
             change_tx: Arc::new(RwLock::new(None)),
+            connection_tx: Arc::new(RwLock::new(None)),
             client_factory_override: Arc::new(RwLock::new(None)),
             oauth_clients: Arc::new(RwLock::new(HashMap::new())),
             oauth_credential_store: Arc::new(InMemoryOAuthCredentialStore::default()),
@@ -347,6 +356,7 @@ impl MCPServerManager {
             health_monitor_handle: Arc::new(RwLock::new(None)),
             retry_counts: Arc::new(RwLock::new(HashMap::new())),
             change_tx: Arc::new(RwLock::new(None)),
+            connection_tx: Arc::new(RwLock::new(None)),
             client_factory_override: Arc::new(RwLock::new(None)),
             oauth_clients: Arc::new(RwLock::new(HashMap::new())),
             oauth_credential_store: Arc::new(InMemoryOAuthCredentialStore::default()),
@@ -383,6 +393,11 @@ impl MCPServerManager {
     /// 创建的客户端携带 [`ClientNotifyCtx`]。已激活客户端不追溯注入（对齐"启动前接线"约定）。
     pub async fn set_change_sender(&self, tx: mpsc::UnboundedSender<McpServerNotification>) {
         *self.change_tx.write().await = Some(tx);
+    }
+
+    /// 注入连接状态确认变化发送端（#308；内部通道，不扩展公共 [`McpChangeKind`]）。
+    pub(crate) async fn set_connection_sender(&self, tx: ConnectionStateSender) {
+        *self.connection_tx.write().await = Some(tx);
     }
 
     /// 注入 client factory override（#152 测试接缝）/ inject a client factory override（test seam）。
@@ -2672,6 +2687,136 @@ impl MCPServerManager {
         results
     }
 
+    /// 带结构化诊断的 SKILL 枚举（#308）：按 server 并发、单 server 独立超时；任一页失败 / 翻页超限 →
+    /// `Failed`（**绝不**当作权威空集）；缺 `resources` capability → `NoResourcesCapability`（权威空）。
+    ///
+    /// 与旧 [`list_skill_resources`](Self::list_skill_resources)（有损投影，仅保留成功页）不同：调用方
+    /// （刷新引擎）据此区分「成功空集合 / 失败」并落实「枚举失败保留既有 refs」语义。
+    pub async fn enumerate_skill_resources_with_diagnostics(
+        &self,
+        bundle_id: Option<&str>,
+    ) -> SkillEnumerationReport {
+        let clients: Vec<(BundleId, StdArc<dyn MCPClientProtocol>)> = self
+            .active_clients
+            .read()
+            .await
+            .iter()
+            .filter(|(bid, _)| bundle_id.is_none() || bundle_id == Some(bid.as_str()))
+            .map(|(bid, client)| (bid.clone(), client.clone()))
+            .collect();
+        let servers_attempted = clients.len();
+        let servers =
+            futures::future::join_all(clients.into_iter().map(|(bid, client)| async move {
+                let outcome = match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    Self::enumerate_skill_resources_one(client.as_ref()),
+                )
+                .await
+                {
+                    Err(_) => SkillServerEnumerationOutcome::Failed {
+                        category: SkillEnumerationErrorCategory::Timeout,
+                        message: "SKILL enumeration timed out".to_string(),
+                    },
+                    Ok(Ok(resources)) => SkillServerEnumerationOutcome::Resources(resources),
+                    Ok(Err((SkillEnumerationErrorCategory::MissingResourcesCapability, _))) => {
+                        SkillServerEnumerationOutcome::NoResourcesCapability
+                    }
+                    Ok(Err((category, message))) => {
+                        SkillServerEnumerationOutcome::Failed { category, message }
+                    }
+                };
+                SkillServerEnumeration {
+                    bundle_id: bid,
+                    outcome,
+                }
+            }))
+            .await;
+        SkillEnumerationReport {
+            servers,
+            servers_attempted,
+        }
+    }
+
+    /// 枚举单个 server 的全量 `skill://` 资源（翻页穷举）；失败带分类返回。
+    async fn enumerate_skill_resources_one(
+        client: &dyn MCPClientProtocol,
+    ) -> Result<Vec<Resource>, (SkillEnumerationErrorCategory, String)> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        loop {
+            let (page, next) = client
+                .list_resources_page(cursor.clone())
+                .await
+                .map_err(|e| {
+                    let category = match &e {
+                        // 仅「首页未读到任何 skill:// 且无既有页」才是权威空集；翻页中途的
+                        // capability 错误不得当成功空列表（否则会移除既有 refs）。
+                        MCPClientError::CapabilityNotSupported(_)
+                            if pages == 0 && out.is_empty() =>
+                        {
+                            SkillEnumerationErrorCategory::MissingResourcesCapability
+                        }
+                        MCPClientError::CapabilityNotSupported(_) => {
+                            SkillEnumerationErrorCategory::Protocol
+                        }
+                        MCPClientError::ConnectionError(_) => {
+                            SkillEnumerationErrorCategory::Connection
+                        }
+                        MCPClientError::HttpAuthentication(_) => {
+                            SkillEnumerationErrorCategory::Authentication
+                        }
+                        MCPClientError::ProtocolError(_) => SkillEnumerationErrorCategory::Protocol,
+                        MCPClientError::TimeoutError(_) => SkillEnumerationErrorCategory::Timeout,
+                        _ => SkillEnumerationErrorCategory::Other,
+                    };
+                    (category, e.to_string())
+                })?;
+            out.extend(
+                page.into_iter()
+                    .filter(|resource| resource.uri.starts_with(SKILL_URI_PREFIX)),
+            );
+            pages += 1;
+            match next {
+                Some(c) => cursor = Some(c),
+                None => return Ok(out),
+            }
+            if pages >= MAX_SKILL_LIST_PAGES {
+                return Err((
+                    SkillEnumerationErrorCategory::CursorExhausted,
+                    format!(
+                        "server exceeded {MAX_SKILL_LIST_PAGES} pages (non-terminating cursor?)"
+                    ),
+                ));
+            }
+        }
+    }
+
+    /// 发布 Computer↔MCP 传输层连接状态确认变化（#308）：重连成功 / 确认 down，经**独立内部**
+    /// connection channel 交给 Computer 的单一消费者（不扩展公共 `McpChangeKind`），用于孤儿标记与重连恢复。
+    pub(crate) async fn notify_connection_state(&self, bundle_id: &BundleId, connected: bool) {
+        if let Some(tx) = self.connection_tx.read().await.as_ref() {
+            let _ = tx.send((bundle_id.clone(), connected));
+        }
+    }
+
+    /// 当前活跃（含 Error 待重连）client 的 bundle_id 集（对账用）。
+    pub(crate) async fn active_bundle_ids(&self) -> Vec<BundleId> {
+        self.active_clients.read().await.keys().cloned().collect()
+    }
+
+    /// 当前**已连接**（`ClientState::Connected`）的 bundle_id 集——惰性首装只覆盖已连接 source
+    /// （协议 skill.md §5/§8.4：不启动/不枚举未连接 server）。
+    pub(crate) async fn connected_bundle_ids(&self) -> Vec<BundleId> {
+        self.active_clients
+            .read()
+            .await
+            .iter()
+            .filter(|(_, client)| client.state() == ClientState::Connected)
+            .map(|(bundle_id, _)| bundle_id.clone())
+            .collect()
+    }
+
     /// 单页透传指定 MCP Server 的 `resources/list`（`client:get_resources` 路由层）。
     /// Single-page passthrough of a server's `resources/list` (the `client:get_resources` router)。
     ///
@@ -3189,6 +3334,8 @@ impl MCPServerManager {
                                         MCPServerConnectionState::Connected,
                                     );
                                     manager_ref.fire_projected_if_changed(&bundle_id).await;
+                                    // #308：重连成功 → 通知 reactor 做 scoped 首装/恢复孤儿。
+                                    manager_ref.notify_connection_state(&bundle_id, true).await;
                                     // 重置重试计数 / Reset retry count
                                     retry_counts.write().await.remove(&bundle_id);
                                 }
@@ -3208,6 +3355,10 @@ impl MCPServerManager {
                                             MCPServerConnectionState::AuthorizationRequired,
                                         );
                                         manager_ref.fire_projected_if_changed(&bundle_id).await;
+                                        // #308：认证边界属确认 down（数据面已退役）→ 标孤儿。
+                                        manager_ref
+                                            .notify_connection_state(&bundle_id, false)
+                                            .await;
                                         let mut clients = active_clients.write().await;
                                         if clients
                                             .get(&bundle_id)
@@ -3237,6 +3388,10 @@ impl MCPServerManager {
                                             MCPServerConnectionState::Error,
                                         );
                                         manager_ref.fire_projected_if_changed(&bundle_id).await;
+                                        // #308：连接已确认失败（Error）→ 标孤儿（SDK 文档化窗口内）。
+                                        manager_ref
+                                            .notify_connection_state(&bundle_id, false)
+                                            .await;
                                         retry_counts
                                             .write()
                                             .await
@@ -3250,6 +3405,8 @@ impl MCPServerManager {
                                 max_retries = policy.max_retries,
                                 "Max retries reached for MCP server, giving up"
                             );
+                            // #308：重试耗尽 = 确认 down → 标孤儿。
+                            manager_ref.notify_connection_state(&bundle_id, false).await;
                             // 可以考虑从活动客户端中移除 / Consider removing from active clients
                         }
                     } else {
@@ -3403,12 +3560,19 @@ impl SkillResourceManager for MCPServerManager {
         let key = BundleId::try_from(bundle_id).map_err(|e| {
             SkillStagingError(format!("read_resource '{uri}' from '{bundle_id}': {e}"))
         })?;
-        let result = self
-            .read_resource_by_id(&key, resource)
-            .await
-            .map_err(|e| {
-                SkillStagingError(format!("read_resource '{uri}' from '{bundle_id}': {e}"))
-            })?;
+        // #308：单资源读取加超时——防止 provider 对 `resources/read` 永不响应时物化无限挂起
+        // （刷新串行化下会拖死后续 stop_all/shutdown）。
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.read_resource_by_id(&key, resource),
+        )
+        .await
+        .map_err(|_| {
+            SkillStagingError(format!(
+                "read_resource '{uri}' from '{bundle_id}': timed out after 5s"
+            ))
+        })?
+        .map_err(|e| SkillStagingError(format!("read_resource '{uri}' from '{bundle_id}': {e}")))?;
 
         // 拼接 content blocks → 字节：文本按 UTF-8，二进制按 base64（MCP 标准编码）解码。
         // Concatenate content blocks → bytes: text as UTF-8, blob as standard-base64.
@@ -8724,6 +8888,74 @@ mod tests {
         assert_eq!(last.bundle_id, bundle_id);
         assert_eq!(last.activation, MCPServerActivationState::Started);
         assert_eq!(last.connection, MCPServerConnectionState::Connected);
+    }
+
+    #[tokio::test]
+    async fn health_reconnect_emits_connection_state_true() {
+        // #308：health 重连成功 → 内部连接通道发 (bundle, true)。
+        let status = Arc::new(RuntimeStatus::new());
+        let (manager, bundle_id, client) = health_ready_manager(
+            &status,
+            "conn-true",
+            live_state_client(
+                false,
+                &Arc::new(tokio::sync::Notify::new()),
+                &Arc::new(tokio::sync::Notify::new()),
+            ),
+        )
+        .await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        manager.set_connection_sender(tx).await;
+        let ready = client.health_ready.clone();
+        let release = client.health_release.clone();
+
+        let inspected = ready.notified();
+        manager.start_health_monitor().await;
+        tokio::time::timeout(Duration::from_secs(2), inspected)
+            .await
+            .expect("health monitor did not inspect the client");
+        release.notify_one();
+        let (emitted_bundle, connected) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("connection-state event not emitted")
+            .expect("connection-state channel closed");
+        assert_eq!(emitted_bundle, bundle_id);
+        assert!(connected, "重连成功必须发 connected=true");
+        manager.stop_health_monitor().await;
+    }
+
+    #[tokio::test]
+    async fn health_reconnect_failure_emits_connection_state_false() {
+        // #308：health 重连失败 → 内部连接通道发 (bundle, false)（确认 down）。
+        let status = Arc::new(RuntimeStatus::new());
+        let (manager, bundle_id, client) = health_ready_manager(
+            &status,
+            "conn-false",
+            live_state_client(
+                true,
+                &Arc::new(tokio::sync::Notify::new()),
+                &Arc::new(tokio::sync::Notify::new()),
+            ),
+        )
+        .await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        manager.set_connection_sender(tx).await;
+        let ready = client.health_ready.clone();
+        let release = client.health_release.clone();
+
+        let inspected = ready.notified();
+        manager.start_health_monitor().await;
+        tokio::time::timeout(Duration::from_secs(2), inspected)
+            .await
+            .expect("health monitor did not inspect the client");
+        release.notify_one();
+        let (emitted_bundle, connected) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("connection-state event not emitted")
+            .expect("connection-state channel closed");
+        assert_eq!(emitted_bundle, bundle_id);
+        assert!(!connected, "重连失败必须发 connected=false");
+        manager.stop_health_monitor().await;
     }
 
     // =========================================================================

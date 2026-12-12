@@ -111,6 +111,23 @@ jobs:
       - name: Test smcp-server-hyper
         run: cargo test -p smcp-server-hyper
 
+  # #308：真实 stdio MCP provider（静态 resources/list、不发 list_changed）的 SKILL 发现验收。
+  # 该测试依赖 Node（ubuntu-latest 预装），沿用仓库 `#[ignore]` 约定，由独立 CI job 用 --ignored 执行。
+  stdio-skill-discovery:
+    name: Real stdio SKILL discovery (#308)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install system deps (libdbus for keyring on Linux)
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+
+      - name: Run ignored real-stdio SKILL discovery test
+        run: cargo test -p smcp-computer --features cli --test mcp_skill_discovery_stdio -- --ignored
+
   macos-runner:
     name: macOS default runner and HTTP regressions
     runs-on: macos-latest
