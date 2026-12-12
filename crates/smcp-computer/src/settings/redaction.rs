@@ -405,16 +405,29 @@ pub(crate) fn redact_plugin_id_for_display(pid: &str) -> String {
         Some((plugin, marketplace)) => {
             let scrubbed = scrub_diagnostic_chars(plugin);
             let plugin_shown =
-                if decode_chain_any(&scrubbed, |form| form.contains(':') || form.contains('@')) {
+                if decode_chain_any(&scrubbed, |form| form.contains(':') || form.contains('@'))
+                    || (path_like_has_query_tail(plugin) && scrubbed.contains(['?', '#']))
+                {
                     REDACTED_GIT_SOURCE.to_string()
                 } else {
                     scrubbed
                 };
-            let marketplace_shown =
-                scrub_diagnostic_chars(&untrusted_name_for_display(marketplace));
-            format!("{plugin_shown}@{marketplace_shown}")
+            format!(
+                "{plugin_shown}@{}",
+                name_display_with_query_tail_guard(marketplace)
+            )
         }
-        None => scrub_diagnostic_chars(&untrusted_name_for_display(pid)),
+        None => name_display_with_query_tail_guard(pid),
+    }
+}
+
+/// 名字展示值 + 路径 `?`/`#` 尾部 fail-closed（手编 ledger 的 pid/名字可能带 query 形态凭据）。
+fn name_display_with_query_tail_guard(raw: &str) -> String {
+    let shown = scrub_diagnostic_chars(&untrusted_name_for_display(raw));
+    if path_like_has_query_tail(raw) && shown.contains(['?', '#']) {
+        REDACTED_GIT_SOURCE.to_string()
+    } else {
+        shown
     }
 }
 
@@ -1246,8 +1259,10 @@ mod tests {
     fn reason_url_cross_segment_credentials_fail_closed() {
         for raw in [
             "ssh://alice%3Ahunter2:22/x@example.com",
-            "ssh://alice%3Ahunter2:22/x@example.com?redir=a%40b",
-            "ssh://alice%3Ahunter2:22/x@example.com#frag@a",
+            // path 不含 `@` 的判别形态：凭据跨 authority（编码 `:`）与 query/fragment（`@`）。
+            "ssh://alice%3Ahunter2:22/repo?redir=a%40b",
+            "ssh://alice%3Ahunter2:22/repo#frag@a",
+            "ssh://alice%3Ahunter2/x@example.com",
             "git://alice%3Ahunter2:22/x@example.com",
             "https://alice%3Ahunter2:443/x@example.com",
             "https://example.com/team/alice%3Ahunter2/x@example.com",
@@ -1259,9 +1274,15 @@ mod tests {
                 "{raw} -> {got}"
             );
         }
+        // fake IPv6：bracket 内非合法地址 → 不豁免，跨段形态 fail-closed。
+        let fake = sanitize_settings_reason("bad: 1://[dead:cafe]/x@y");
+        assert!(!fake.contains("dead") && !fake.contains("x@y"), "{fake}");
         // python #328 负对照：字面 userinfo + IPv6 + 端口 + query `@` → 保留 host/path。
         let got = sanitize_settings_reason("bad: https://bob:t0ken@[::1]:8443/repo?x=a@b");
         assert_eq!(got, "bad: https://[::1]:8443/repo");
+        // 非 IPv6 字面 userinfo + 端口负对照：userinfo 已剥，host:port/path 保持可读。
+        let got = sanitize_settings_reason("bad: https://deploy:t0ken@example.com:8443/team/x");
+        assert_eq!(got, "bad: https://example.com:8443/team/x");
     }
 
     /// plugin id 展示：按首个 `@` 拆两段，plugin 段对 `:`/`@` 形态 fail-closed，marketplace 段走名字漏斗。
@@ -1280,6 +1301,16 @@ mod tests {
             redact_plugin_id_for_display("alice%3Apw%40host@acme"),
             "<redacted-git-source>@acme"
         );
+        // 无字面 `@` 的手编 ledger pid + 路径 query 尾：no-@ 分支同样 fail-closed。
+        assert_eq!(
+            redact_plugin_id_for_display("host/repo?token=SECRET"),
+            "<redacted-git-source>"
+        );
+        assert_eq!(
+            redact_plugin_id_for_display("figma@host/repo?token=SECRET"),
+            "figma@<redacted-git-source>"
+        );
+        assert_eq!(redact_plugin_id_for_display("local-plugin"), "local-plugin");
     }
 
     /// #314：`source_path` 展示值——干净 POSIX/盘符/device 路径逐字可读，凭据形态整值占位。

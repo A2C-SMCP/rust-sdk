@@ -650,8 +650,13 @@ pub async fn plugin_gc(
         }
         return EXIT_OK;
     }
+    // #314：孤儿 pid 来自手编 ledger（无字面 `@` 也可绕过校验），确认提示与结果输出均走展示漏斗。
+    let display_orphans: Vec<String> = orphans
+        .iter()
+        .map(|pid| redact_plugin_id_for_display(pid))
+        .collect();
     if let Some(confirm) = confirm {
-        if !confirm.confirm(&orphans.join(", ")).await {
+        if !confirm.confirm(&display_orphans.join(", ")).await {
             return plugin_err("aborted by user", json_output, EXIT_USER_ERROR, None);
         }
     }
@@ -665,7 +670,12 @@ pub async fn plugin_gc(
     )
     .await;
     if json_output {
-        print_json(&json!({ "removed": removed }));
+        print_json(&json!({
+            "removed": removed
+                .iter()
+                .map(|pid| redact_plugin_id_for_display(pid))
+                .collect::<Vec<_>>()
+        }));
         return EXIT_OK;
     }
     ok_msg(&format!(
@@ -674,7 +684,11 @@ pub async fn plugin_gc(
         if removed.is_empty() {
             "—".to_string()
         } else {
-            removed.join(", ")
+            removed
+                .iter()
+                .map(|pid| redact_plugin_id_for_display(pid))
+                .collect::<Vec<_>>()
+                .join(", ")
         }
     ))
 }
