@@ -64,7 +64,7 @@ use crate::settings::config::snapshot::ProvenanceScope;
 use crate::settings::policy::{LINUX_MANAGED_DIR, MACOS_MANAGED_DIR, WINDOWS_MANAGED_DIR};
 use crate::settings::raw_write;
 use crate::settings::redaction::{
-    sanitize_serde_error_reason, sanitize_source_path, sanitize_untrusted_value_for_reason,
+    sanitize_serde_error_reason, sanitize_source_path, server_name_for_display,
 };
 use crate::settings::schema::{
     sanitize_settings_error_for_display, SettingsScope, SettingsValidationError,
@@ -350,7 +350,9 @@ pub(crate) fn validate_server(
     scope: SettingsScope,
     source: Option<&str>,
 ) -> (Option<ResolvedMcpServer>, Vec<SettingsValidationError>) {
-    let fld = format!("servers.{name}");
+    // #319：field 是展示值——server 名先过名字漏斗（编码凭据 / `?`/`#` 尾 fail-closed），
+    // 避免 boot 审批流程的 `mcp.json: {err:?}` 行原样回显来源名。
+    let fld = format!("servers.{}", server_name_for_display(name));
     let Value::Object(obj) = sdef else {
         return (
             None,
@@ -377,10 +379,10 @@ pub(crate) fn validate_server(
     if let Some(n) = body.get("name") {
         if n.as_str() != Some(name) {
             let shown_value = match n.as_str() {
-                Some(text) => format!("{:?}", sanitize_untrusted_value_for_reason(text)),
+                Some(text) => format!("{:?}", server_name_for_display(text)),
                 None => "<non-string>".to_string(),
             };
-            let shown_name = format!("{:?}", sanitize_untrusted_value_for_reason(name));
+            let shown_name = format!("{:?}", server_name_for_display(name));
             let reason = format!(
                 "server 'name' field {shown_value} != map key {shown_name} (the map key is the canonical identity)"
             );
@@ -612,7 +614,7 @@ pub fn resolve_mcp_config(args: ResolveMcpConfigArgs<'_>) -> ResolvedMcpConfig {
                         // 校验后的模型序列化几乎不可能失败；真失败则记诊断、不阻断其余层。
                         Err(e) => errors.push(err(
                             SettingsScope::Embed,
-                            &format!("servers.{name}"),
+                            &format!("servers.{}", server_name_for_display(&name)),
                             &sanitize_serde_error_reason(
                                 "embed server config failed to serialize",
                                 &e,
@@ -1189,6 +1191,50 @@ mod tests {
             "{reason}"
         );
         assert!(reason.contains("details redacted"), "{reason}");
+    }
+
+    /// #319：server 名的 `?`/`#` 尾在 field 与 name/key 冲突 reason 中 fail-closed
+    /// （boot 审批流程的 `mcp.json: {err:?}` 行不得原样回显来源名）。
+    #[test]
+    fn validate_server_redacts_query_tail_names_in_field_and_reason_319() {
+        // 非法定义 → field 携带 server 名。
+        let bad = json!({"type": "bogus"});
+        let (none, errs) = validate_server("serve?token=SECRET", &bad, SettingsScope::User, None);
+        assert!(none.is_none());
+        assert_eq!(errs[0].field, "servers.<redacted-git-source>");
+        let debug = format!("{errs:?}");
+        for needle in ["serve?token=SECRET", "token", "SECRET"] {
+            assert!(
+                !debug.contains(needle),
+                "debug 不得回显 {needle:?}: {debug}"
+            );
+        }
+
+        // 显式 name 与 map key 冲突 → reason 内的两个名字都占位。
+        let mismatch = json!({
+            "type": "stdio",
+            "name": "other?token=SECRET",
+            "server_parameters": {"command": "/bin/true"}
+        });
+        let (none, errs) =
+            validate_server("serve#frag=SECRET", &mismatch, SettingsScope::User, None);
+        assert!(none.is_none());
+        assert_eq!(errs[0].field, "servers.<redacted-git-source>");
+        let reason = &errs[0].reason;
+        for needle in [
+            "serve#frag=SECRET",
+            "other?token=SECRET",
+            "token",
+            "SECRET",
+            "?",
+            "#",
+        ] {
+            assert!(
+                !reason.contains(needle),
+                "reason 不得回显 {needle:?}: {reason}"
+            );
+        }
+        assert!(reason.contains("<redacted-git-source>"), "{reason}");
     }
 
     /// #314：公共 `load_mcp_config_file` 的错误构造（`err`）同样净化 source_path。

@@ -88,6 +88,8 @@ fn plugin_gc_redacts_encoded_orphan_pids() {
         "plugins": {
             "keeper@acme": [{}],
             "host/repo?token=SECRET": [{}],
+            // #319：编码 query 尾（仅查字面会漏）在真实 CLI sink 同样 fail-closed。
+            "host/repo%3Ftoken%3DSECRET": [{}],
             "alice%3Apw%40host@acme": [{}]
         }
     });
@@ -116,7 +118,7 @@ fn plugin_gc_redacts_encoded_orphan_pids() {
         combined.contains("<redacted-git-source>"),
         "combined={combined}"
     );
-    for needle in ["SECRET", "%", "alice"] {
+    for needle in ["SECRET", "%", "token", "alice"] {
         assert!(
             !combined.contains(needle),
             "不得回显 {needle:?}: combined={combined}"
@@ -138,10 +140,159 @@ fn plugin_gc_redacts_encoded_orphan_pids() {
         removed.iter().any(|value| value == "<redacted-git-source>"),
         "{json}"
     );
-    for needle in ["SECRET", "%", "alice"] {
+    for needle in ["SECRET", "%", "token", "alice"] {
         assert!(
             !stdout.contains(needle),
             "json 不得回显 {needle:?}: {stdout}"
+        );
+    }
+}
+
+/// #319：boot 批准非 TTY skip 行（workspace mcp.json）的 server 名走名字漏斗：
+/// 编码凭据 / `?`/`#` 尾整值占位，干净 kebab 逐字不变。
+#[test]
+fn boot_approval_skip_redacts_workspace_server_names() {
+    let home = tempfile::tempdir().unwrap();
+    let skill_home = tempfile::tempdir().unwrap();
+    let tfrobot = home.path().join(".tfrobot");
+    fs::create_dir_all(&tfrobot).unwrap();
+    let mcp = serde_json::json!({
+        "servers": {
+            "alice%3Apw%40host": {"type": "stdio", "server_parameters": {"command": "/bin/true"}},
+            "serve?token=SECRET": {"type": "stdio", "server_parameters": {"command": "/bin/true"}},
+            "serve#frag=SECRET": {"type": "stdio", "server_parameters": {"command": "/bin/true"}},
+            "clean-server": {"type": "stdio", "server_parameters": {"command": "/bin/true"}},
+            // 非法定义：走 `⚠ mcp.json: {err:?}` 行（field 携 server 名），同属审批流程展示面。
+            "invalid%3Ftoken%3DSECRET": {"type": "bogus"}
+        },
+        // 同一 `mcp.json:` 警告行也展示 inputs.<id>；query-tail 必须同漏斗。
+        "inputs": [{"id": "input%3Ftoken%3DSECRET"}]
+    });
+    fs::write(tfrobot.join("mcp.json"), mcp.to_string()).unwrap();
+
+    let output = run_binary(home.path(), skill_home.path(), &["run"]);
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={stdout}; stderr={stderr}"
+    );
+
+    // 非 TTY：四个合法 project server 全部 Pending → skip 行（进入对应 sink）。
+    // 不断言全局行数（宿主 managed policy 可增减其它行）；只锁夹具对应行。
+    // 注意：CLI 无 managed policy 注入接缝；本测试假设宿主 policy 不会把 fixture server 判为
+    // Enabled/Disabled（否则 skip 行不出现）。
+    let skip_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.contains("skipped pending MCP server"))
+        .collect();
+    assert!(
+        skip_lines
+            .iter()
+            .filter(|line| line.contains("\"<redacted-git-source>\""))
+            .count()
+            >= 3,
+        "编码凭据 / query / fragment 尾应整值占位: stdout={stdout}"
+    );
+    assert!(
+        skip_lines
+            .iter()
+            .any(|line| line.contains("\"clean-server\"")),
+        "干净 kebab 名应逐字可读: stdout={stdout}"
+    );
+    // 非法 server / input 的 `mcp.json: {err:?}` 行：field/reason 同样不得回显原始名字。
+    assert!(stdout.contains("mcp.json:"), "stdout={stdout}");
+    assert!(
+        stdout.contains("inputs.<redacted-git-source>"),
+        "inputs.<id> 的 query 尾应走同一名字漏斗: stdout={stdout}"
+    );
+    for needle in ["alice", "%3A", "%40", "%3F", "token", "SECRET", "frag"] {
+        assert!(
+            !stdout.contains(needle),
+            "stdout 不得回显 {needle:?}: {stdout}"
+        );
+    }
+}
+
+/// #319：bundled pending 非 TTY skip 行的来源名（plugin 提供的 display name）走名字漏斗；
+/// `plugin_id` 保持可读。
+#[test]
+fn boot_approval_skip_redacts_bundled_server_names() {
+    let home = tempfile::tempdir().unwrap();
+    let skill_home = tempfile::tempdir().unwrap();
+    let tfrobot = home.path().join(".tfrobot");
+    fs::create_dir_all(&tfrobot).unwrap();
+    fs::write(
+        tfrobot.join("settings.json"),
+        serde_json::json!({"enabledPlugins": {"audit@acme": true}}).to_string(),
+    )
+    .unwrap();
+    // bundled 批准循环在 `resolved.servers.is_empty()` 时 early-return；`probe` 兼作正对照。
+    fs::write(
+        tfrobot.join("mcp.json"),
+        serde_json::json!({
+            "servers": {
+                "probe": {"type": "stdio", "server_parameters": {"command": "/bin/true"}}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let install = home.path().join("plugin-install");
+    let servers_dir = install.join("mcp-servers");
+    fs::create_dir_all(&servers_dir).unwrap();
+    fs::write(
+        servers_dir.join("alice%3Apw%40host.json"),
+        serde_json::json!({
+            "type": "stdio",
+            "name": "alice%3Apw%40host",
+            "server_parameters": {"command": "/bin/true"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        skill_home.path().join("installed_plugins.json"),
+        serde_json::json!({
+            "version": 1,
+            "plugins": {"audit@acme": [{"installPath": install.to_str().unwrap()}]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        skill_home.path().join("installed_plugins_intent.json"),
+        serde_json::json!({"version": 1, "installedPlugins": ["audit@acme"]}).to_string(),
+    )
+    .unwrap();
+
+    let output = run_binary(home.path(), skill_home.path(), &["run"]);
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={stdout}; stderr={stderr}"
+    );
+    // 注意：CLI 无 managed policy 注入接缝；与既有 boot 审批测试一样，本测试假设宿主
+    // 未配置企业 policy（否则 `enableAllProjectMcpServers` 可把 project server 判为 Enabled）。
+    assert!(
+        stdout.contains("skipped pending MCP server \"probe\""),
+        "审批门必须执行（正对照）: stdout={stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "skipped pending bundled MCP server \"<redacted-git-source>\" \
+             (plugin audit@acme, project-origin, no TTY)"
+        ),
+        "bundled skip 行应脱敏: stdout={stdout}"
+    );
+    for needle in ["alice", "%3A", "%40"] {
+        assert!(
+            !stdout.contains(needle),
+            "stdout 不得回显 {needle:?}: {stdout}"
         );
     }
 }

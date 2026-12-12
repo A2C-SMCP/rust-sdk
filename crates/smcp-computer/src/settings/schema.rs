@@ -112,8 +112,8 @@ pub(crate) fn is_marketplace_declaration_field(field: &str) -> bool {
 ///
 /// 在 **`validate_settings` 出口**调用一次，使 `SettingsValidationError` 的所有消费者（CLI 文本、
 /// `ConfigSnapshot` / `ImportReport` / `ValidationReport` 的 diagnostics、恢复报告）都拿到同一安全值。
-/// `field` 保留 `extraKnownMarketplaces` 前缀，前缀之后的整段与 `reason` 经
-/// [`untrusted_name_for_display`] 脱敏并清洗控制/格式字符。
+/// `field` 保留 `extraKnownMarketplaces` 前缀，前缀之后的整段经 `server_name_for_display`
+/// （名字漏斗 + `?`/`#` 尾 fail-closed）脱敏；`reason` 走令牌级 reason 漏斗；两者均清洗控制/格式字符。
 pub(crate) fn sanitized_marketplace_error(
     error: &SettingsValidationError,
 ) -> Option<SettingsValidationError> {
@@ -140,12 +140,11 @@ fn sanitize_marketplace_field(field: &str) -> String {
     sanitize_prefixed_name_field(field, &[FIELD_EXTRA_KNOWN_MARKETPLACES])
 }
 
-/// 不可信文本 → 诊断展示值：Git URL 凭据剥离 + 控制/格式字符替换为空格。
+/// 不可信名字 → 诊断展示值：名字漏斗（URL/scp-like + 编码凭据 + `?`/`#` 尾部 fail-closed）
+/// + 控制/格式字符清洗。`servers` / `inputs` / `enabledPlugins` / marketplace 名共用。
 pub(crate) fn sanitize_marketplace_text(text: &str) -> String {
-    scrub_diagnostic_chars(&super::redaction::untrusted_name_for_display(text))
+    super::redaction::server_name_for_display(text)
 }
-
-pub(crate) use super::redaction::scrub_diagnostic_chars;
 
 /// 保留字段前缀（`prefix.`），只对前缀之后的整段名字做名字漏斗脱敏（不按 `.` 拆分——名字可含点）。
 pub(crate) fn sanitize_prefixed_name_field(field: &str, prefixes: &[&str]) -> String {
@@ -1240,8 +1239,26 @@ mod tests {
         for (field, expected) in [
             ("servers.alice%3Apw%40host", "servers.<redacted-git-source>"),
             ("inputs.x%3Apw%40host", "inputs.<redacted-git-source>"),
+            // #319：query/fragment 尾（含编码）在共享名字漏斗同样 fail-closed。
+            (
+                "servers.serve%23frag%3DSECRET",
+                "servers.<redacted-git-source>",
+            ),
+            (
+                "inputs.serve%3Ftoken%3DSECRET",
+                "inputs.<redacted-git-source>",
+            ),
+            (
+                "enabledPlugins.serve%3Ftoken%3DSECRET",
+                "enabledPlugins.<redacted-git-source>",
+            ),
+            (
+                "extraKnownMarketplaces.serve%23frag%3DSECRET",
+                "extraKnownMarketplaces.<redacted-git-source>",
+            ),
             ("servers.figma-mcp", "servers.figma-mcp"),
             ("inputs.region", "inputs.region"),
+            ("extraKnownMarketplaces.acme", "extraKnownMarketplaces.acme"),
         ] {
             let error = SettingsValidationError {
                 scope: SettingsScope::User,
