@@ -51,7 +51,7 @@ use crate::skills::manifest::{
 };
 use crate::skills::naming::{synthesize_name, SkillNameSpec};
 use crate::skills::sources::{resolve_plugin_source, ResolvedPluginSource};
-use crate::skills::staging::{SKILLS_SUBDIR, SKILL_MD};
+use crate::skills::staging::{dir_resolves_within, SKILLS_SUBDIR, SKILL_MD};
 
 /// 每实体来源 scope（provenance）——re-export，使 consumer 从高层拿到 scope 枚举、不 import `settings::*`。
 pub use crate::settings::config::ProvenanceScope;
@@ -419,6 +419,10 @@ pub(crate) fn resolve_governance_snapshot(
     // --- 富字段直读 store ---
     let mk_file = load_known_marketplaces(home, env);
     let ledger = load_installed_plugins(home, env);
+    // #325 五次复审 🔴4：catalog 路径守卫所需 SKILL Home（home override 缺省 → env 解析）。
+    let resolved_skill_home = home
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| crate::skills::home::resolve_skill_home(env));
 
     // --- marketplaces（按 name 排序，确定性）---
     let mut mk_entries: Vec<(&String, &crate::settings::KnownMarketplaceEntry)> =
@@ -473,44 +477,56 @@ pub(crate) fn resolve_governance_snapshot(
         let mut diagnostics: Vec<GovernanceDiagnostic> = Vec::new();
         let (status, available_plugin_ids) = match install_location.as_deref() {
             None => (MarketplaceStatus::Known, Vec::new()),
-            Some(loc) => match read_marketplace_manifest(Path::new(loc)) {
-                Ok(manifest) => {
-                    // #125：读 catalog 时对每个条目内省目录声明能力（local source only，无网络），
-                    // 存入 `declared_by_id` 供 plugin 阶段挂载。仍产出排序后的 available id 集。
-                    let base = plugin_root_base(&manifest);
-                    let loc_path = Path::new(loc);
-                    let mut ids: Vec<String> = Vec::new();
-                    for e in iter_plugin_entries(&manifest) {
-                        let Some(pn) = e.get("name").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let pn = pn.trim();
-                        if !is_valid_marketplace_name(pn) {
-                            diagnostics.push(GovernanceDiagnostic::new(
-                                "plugin_entry_invalid",
-                                "plugin entry name must be lowercase kebab-case (1-64 characters)",
-                            ));
-                            continue;
-                        }
-                        let id = format!("{pn}@{name}");
-                        declared_by_id.insert(
-                            id.clone(),
-                            probe_declared_capabilities(loc_path, &base, pn, e),
-                        );
-                        ids.push(id);
-                    }
-                    // 排序：与 `plugin_ids` 一致、DTO 输出确定（不依赖 catalog 文件内条目排布）。
-                    ids.sort();
-                    (MarketplaceStatus::Available, ids)
-                }
-                Err(e) => {
+            Some(loc) => {
+                let loc_path = Path::new(loc);
+                // #325 五次复审 🔴4：catalog 读取前过共享路径边界守卫（symlink/逃逸 → degraded，
+                // 不读取盘外清单/plugin 元数据）。
+                if !dir_resolves_within(loc_path, &resolved_skill_home) {
                     diagnostics.push(GovernanceDiagnostic::new(
                         "catalog_unreadable",
-                        e.to_string(),
+                        "catalog path escapes SKILL Home or is symlink",
                     ));
                     (MarketplaceStatus::Degraded, Vec::new())
+                } else {
+                    match read_marketplace_manifest(loc_path) {
+                        Ok(manifest) => {
+                            // #125：读 catalog 时对每个条目内省目录声明能力（local source only，无网络），
+                            // 存入 `declared_by_id` 供 plugin 阶段挂载。仍产出排序后的 available id 集。
+                            let base = plugin_root_base(&manifest);
+                            let mut ids: Vec<String> = Vec::new();
+                            for e in iter_plugin_entries(&manifest) {
+                                let Some(pn) = e.get("name").and_then(Value::as_str) else {
+                                    continue;
+                                };
+                                let pn = pn.trim();
+                                if !is_valid_marketplace_name(pn) {
+                                    diagnostics.push(GovernanceDiagnostic::new(
+                                        "plugin_entry_invalid",
+                                        "plugin entry name must be lowercase kebab-case (1-64 characters)",
+                                    ));
+                                    continue;
+                                }
+                                let id = format!("{pn}@{name}");
+                                declared_by_id.insert(
+                                    id.clone(),
+                                    probe_declared_capabilities(loc_path, &base, pn, e),
+                                );
+                                ids.push(id);
+                            }
+                            // 排序：与 `plugin_ids` 一致、DTO 输出确定（不依赖 catalog 文件内条目排布）。
+                            ids.sort();
+                            (MarketplaceStatus::Available, ids)
+                        }
+                        Err(e) => {
+                            diagnostics.push(GovernanceDiagnostic::new(
+                                "catalog_unreadable",
+                                e.to_string(),
+                            ));
+                            (MarketplaceStatus::Degraded, Vec::new())
+                        }
+                    }
                 }
-            },
+            }
         };
         available_by_mp.insert(name.clone(), available_plugin_ids.clone());
 
@@ -1085,7 +1101,7 @@ mod tests {
         let td = TempDir::new().unwrap();
         let env = xdg_env(&td);
         let home = td.path().join("home");
-        let catalog = td.path().join("catalog");
+        let catalog = home.join("catalog");
         seed_catalog(
             &catalog,
             &["x=https://manifest:PW_PLUGIN@example.com/repo.git"],
@@ -1212,7 +1228,7 @@ mod tests {
         let td = TempDir::new().unwrap();
         let env = xdg_env(&td);
         let home = td.path().join("home");
-        let catalog = td.path().join("catalog");
+        let catalog = home.join("catalog");
         seed_catalog(&catalog, &["a"]);
         update_known_marketplaces(
             |f| {

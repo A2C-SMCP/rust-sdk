@@ -10,7 +10,7 @@
 *
 * 对标 Python `a2c_smcp/computer/cli/commands/plugin.py`：与 marketplace 同范式——handler 取显式资源
 * （`registry` / `home` / `env`）+ flags，返回退出码（0 成功 / 1 用户错 / 2 网络错），包裹
-* [`install_plugin`] / [`uninstall_plugin`] / [`enable_plugin`](crate::settings::installer::enable_plugin) / [`disable_plugin`] 四动词 +
+* [`install_plugin`] / [`uninstall_plugin`](crate::settings::installer::uninstall_plugin) / [`enable_plugin`](crate::settings::installer::enable_plugin) / [`disable_plugin`] 四动词 +
 * [`gc_plugins`]。MCP 注入回调统一由 [`McpInstallHooks`]（Rust 把 Python 的四独立可选回调收进一个 trait）注入：
 * REPL 经 [`super::CliMcpHooks`] 从活跃 `Computer` 装配；Typer 非交互（#54）传 `None`（ledger-only，MCP 挂载
 * 延到下次 REPL boot 经批准框落地）。
@@ -36,9 +36,9 @@ use super::{
     EXIT_USER_ERROR,
 };
 use crate::settings::installer::{
-    disable_plugin, enable_plugin_with_reclaim, install_plugin, uninstall_plugin, DisableOptions,
-    EnableOptions, EnableReclaimContext, InstallOptions, McpInstallHooks, PluginInstallError,
-    UninstallOptions,
+    disable_plugin, enable_plugin_with_reclaim, install_plugin, uninstall_plugin_detailed,
+    DisableOptions, EnableOptions, EnableReclaimContext, InstallOptions, McpInstallHooks,
+    PluginInstallError, UninstallOptions,
 };
 use crate::settings::reconciler::{gc_plugins, list_orphan_plugins, McpTeardown};
 use crate::settings::scope::EnvMap;
@@ -249,7 +249,37 @@ pub async fn plugin_uninstall(
     hooks: Option<&dyn McpInstallHooks>,
     json_output: bool,
 ) -> i32 {
-    match uninstall_plugin(
+    plugin_uninstall_with_changes(
+        registry,
+        home,
+        env,
+        plugin_id,
+        keep_servers,
+        non_plugin_bundle_ids,
+        hooks,
+        json_output,
+    )
+    .await
+    .0
+}
+
+/// [`plugin_uninstall`] 的 crate 内部细化入口（五次复审）：返回 `(退出码, 是否发生本地变更)`。
+///
+/// `Err` 但 `mutated=true`（如 hook 停摘失败 / 账本或 intent 写失败前已删 clone、已尝试停摘、已写部分账本）
+/// 也视为已变更，供 REPL 标脏/广播；零变更 Err（Precondition / 首个 InstallPathRemovalFailed / no-op）为
+/// false。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn plugin_uninstall_with_changes(
+    registry: &mut SkillRegistry,
+    home: &Path,
+    env: Option<&EnvMap>,
+    plugin_id: &str,
+    keep_servers: bool,
+    non_plugin_bundle_ids: &HashSet<BundleId>,
+    hooks: Option<&dyn McpInstallHooks>,
+    json_output: bool,
+) -> (i32, bool) {
+    let outcome = match uninstall_plugin_detailed(
         plugin_id,
         registry,
         home,
@@ -263,32 +293,38 @@ pub async fn plugin_uninstall(
     )
     .await
     {
-        Ok(true) => {}
-        Ok(false) => {
-            return plugin_err(
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            let code = plugin_err(
+                &failure.error.to_string(),
+                json_output,
+                EXIT_USER_ERROR,
+                uninstall_failure_error_code(&failure.error),
+            );
+            return (code, failure.mutated);
+        }
+    };
+    if !outcome.removed {
+        return (
+            plugin_err(
                 &format!("plugin {plugin_id:?} not installed (no-op)"),
                 json_output,
                 EXIT_USER_ERROR,
                 None,
-            )
-        }
-        Err(e) => {
-            return plugin_err(
-                &e.to_string(),
-                json_output,
-                EXIT_USER_ERROR,
-                uninstall_failure_error_code(&e),
-            )
-        }
+            ),
+            outcome.mutated,
+        );
     }
-    if json_output {
+    let code = if json_output {
         print_json(&json!({ "uninstalled": plugin_id, "keptServers": keep_servers }));
-        return EXIT_OK;
-    }
-    ok_msg(&format!(
-        "uninstalled {plugin_id:?}{}",
-        if keep_servers { " (servers kept)" } else { "" }
-    ))
+        EXIT_OK
+    } else {
+        ok_msg(&format!(
+            "uninstalled {plugin_id:?}{}",
+            if keep_servers { " (servers kept)" } else { "" }
+        ))
+    };
+    (code, outcome.mutated)
 }
 
 /// 该记录的 enable 写盘锚点：记录自带 `projectPath` 优先；缺失（如 rematerialize 后记录恒为
@@ -1516,5 +1552,87 @@ mod tests {
             "迁移后 intent 含该 plugin → 非孤儿 → gc 保留"
         );
         assert!(install_path.exists());
+    }
+
+    /// #325 五次复审 🔴1：CLI 细化入口 `plugin_uninstall_with_changes` 在失败但已部分变更（mutated）
+    /// 时返回 changed=true（REPL/调用方标脏）；零变更 Precondition / no-op 返回 changed=false。
+    #[tokio::test]
+    async fn plugin_uninstall_with_changes_reports_mutated_false_for_zero_change_325() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        update_installed_plugins(
+            |file| {
+                file.account.plugins.insert(
+                    "audit@acme".to_string(),
+                    vec![InstalledPluginRecord {
+                        install_path: None,
+                        mcp_servers: Vec::new(),
+                        extra: Map::new(),
+                    }],
+                );
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins_intent(
+            |file| {
+                file.account
+                    .installed_plugins
+                    .insert("audit@acme".to_string());
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        // 账本锁替换为目录 → 账本写失败（此前已置 mutated）。
+        let lock = home.join("installed_plugins.json.lock");
+        let _ = std::fs::remove_file(&lock);
+        std::fs::create_dir_all(&lock).unwrap();
+        let mut registry = SkillRegistry::new();
+        let (code, changed) = plugin_uninstall_with_changes(
+            &mut registry,
+            home,
+            Some(&env),
+            "audit@acme",
+            false,
+            &HashSet::new(),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert!(changed, "Err 且 mutated=true 必须回报 changed=true");
+
+        // 零变更 Precondition（非法 id）→ changed=false。
+        let (code, changed) = plugin_uninstall_with_changes(
+            &mut registry,
+            home,
+            Some(&env),
+            "bad-id",
+            false,
+            &HashSet::new(),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert!(!changed, "零变更 Precondition Err 不得回报 changed");
+
+        // no-op（未安装）→ changed=false。
+        let (code, changed) = plugin_uninstall_with_changes(
+            &mut registry,
+            home,
+            Some(&env),
+            "ghost@acme",
+            false,
+            &HashSet::new(),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert!(!changed, "no-op 不得回报 changed");
     }
 }

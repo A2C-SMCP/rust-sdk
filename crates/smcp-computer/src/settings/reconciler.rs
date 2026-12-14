@@ -37,7 +37,11 @@
 //! - **refresh 改名拒绝**（§5.14 / #267）：`autoUpdate` / 显式 `refresh` / clone 缺失重克隆一律经
 //!   `refresh_marketplace_clone` 的 fetch → 来料清单名预校验 → ff / staged swap；改名 / 缺失 / 非法 /
 //!   损坏清单在提交前拒绝（`reason="marketplace_manifest_name_changed"` 等），旧注册/内容/能力保留，
-//!   不进入 degraded。**离线复用**（clone 在 + 非 refresh）仍走 [`stage_marketplace_skills`]，不触网。
+//!   不进入 degraded。**离线复用**（clone 在 + 非 refresh，含 baseline Some/None）仍走
+//!   [`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills)（`recorder=None`），不触网；stage 后先重验 clone 路径/清单身份，再经
+//!   必需 trait 方法 `update_known_marketplaces` 单次锁内条件 RMW（同源 + 快照 baseline 未漂移）持久化
+//!   元数据 + applied baseline 并完整回读；失败/冲突/回读不一致恢复 registry 快照、归 `failed`
+//!   （reason `marketplace_offline_baseline_persist_failed`）。
 //! - **声明式 re-add 引用门**（§5.14 / #267）：账本 + clone 均缺失且 `installedPlugins` **安装意图**仍含
 //!   `<plugin>@<name>` → 拒绝（`reason="marketplace_dangling_references"`），不 clone/不注册/不写账本。
 //!   仅 `enabledPlugins` 残留不阻断——那是首次声明式安装的合法期望态；显式 add 路径的完整引用守卫由
@@ -51,13 +55,13 @@
 //! 真实实现的注入（含同一对象复用为 staging 记录器）归 **#68 INT-01**。bundled MCP server 的起停经
 //! [`gc_plugins`] 的 [`McpTeardown`] 回调注入，真正接线（MCP manager）由 computer.py 集成承担。
 //!
-//! 并发 / Concurrency：[`reconcile`] **串行** stage 各 marketplace（不并发），遵守 [`stage_marketplace_skills`]
+//! 并发 / Concurrency：[`reconcile`] **串行** stage 各 marketplace（不并发），遵守 [`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills)
 //! 文档化的同步 `file_lock` 阻塞约束。
 //!
 //! [`resolve_settings`]: crate::settings::scope::resolve_settings
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use indexmap::{IndexMap, IndexSet};
@@ -81,9 +85,10 @@ use crate::skills::sources::{
 };
 use crate::skills::staging::{
     dir_resolves_within, external_plugin_dir, git_head_sha, git_remote_origin, is_git_repo_root,
-    read_manifest_at_head, refresh_marketplace_clone, same_source_url, stage_marketplace_skills,
-    validate_marketplace_manifest_for_offline_reuse, KnownMarketplaceRecorder,
-    MarketplaceStageOptions, MarketplaceStageOutcome, DEFAULT_GIT_TIMEOUT, EXTERNAL_PLUGINS_NS,
+    path_walk_within_root, read_manifest_at_head, refresh_marketplace_clone, same_source_url,
+    stage_marketplace_skills_checked, validate_marketplace_manifest_for_offline_reuse,
+    KnownMarketplaceRecorder, MarketplaceStageOptions, MarketplaceStageOutcome, PathWalkError,
+    DEFAULT_GIT_TIMEOUT, EXTERNAL_PLUGINS_NS,
 };
 
 // ===========================================================================
@@ -212,6 +217,31 @@ pub trait SkillGovernanceStore: KnownMarketplaceRecorder {
     }
     /// RMW 修改 `installed_plugins.json` / Read-modify-write。
     fn update_installed_plugins(&self, mutate: &mut dyn FnMut(&mut InstalledPlugins));
+    /// 事务式移除 `installed_plugins.json` 中的单个 pid（#325 五次复审 🟡6）。
+    ///
+    /// 默认实现（兼容外部 / fake store）：先 `update_installed_plugins`，再经
+    /// [`try_load_installed_plugins`](Self::try_load_installed_plugins) 回读确认 pid 已消失；回读
+    /// `Err` 或 pid 仍在 → 构造 `SettingsStoreError` 返回 `Err`（调用方 fail-closed，保留 SKILL / MCP）。
+    /// 文件式 [`FileSkillGovernanceStore`](crate::settings::store::FileSkillGovernanceStore) 覆写为
+    /// 严格锁内 RMW：损坏账本读取直接 `Err`（不触发损坏恢复改名 / 不改写为空文件）、写失败 `Err`、
+    /// 成功后确认移除。
+    fn try_remove_installed_plugin(
+        &self,
+        pid: &str,
+    ) -> Result<(), crate::settings::store::SettingsStoreError> {
+        let drop_pid = pid.to_string();
+        self.update_installed_plugins(&mut |data| {
+            data.plugins.shift_remove(&drop_pid);
+        });
+        let after = self.try_load_installed_plugins()?;
+        if after.plugins.contains_key(pid) {
+            return Err(crate::settings::store::SettingsStoreError::Io {
+                path: std::path::PathBuf::from("installed_plugins.json"),
+                source: std::io::Error::other("installed plugin entry still present after update"),
+            });
+        }
+        Ok(())
+    }
     /// 读取 `installed_plugins_intent.json`（全局安装意图，v0.3.0）快照 / Load the install-intent snapshot。
     ///
     /// **必需方法（#267 审查 🟡10）**：reconcile 的声明式 re-add 引用门依赖它 fail-closed；早期版本提供
@@ -385,7 +415,7 @@ pub(crate) fn intent_reference_ids(
 /// 某 marketplace 下**启用**（`true`）的 plugin 名集合 / Enabled (`true`) plugin names for a marketplace。
 ///
 /// `enabledPlugins` key 形如 `<plugin>@<mp>`；返回去掉 `@<mp>` 后缀的 `<plugin>` 集合，作
-/// [`stage_marketplace_skills`] 的 plugin_filter（缺启用项 → 空集 → 仅 clone catalog、不注册 SKILL）。
+/// [`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills) 的 plugin_filter（缺启用项 → 空集 → 仅 clone catalog、不注册 SKILL）。
 fn enabled_plugin_names_for(marketplace: &str, declared: &Map<String, Value>) -> HashSet<String> {
     let Some(Value::Object(raw)) = declared.get("enabledPlugins") else {
         return HashSet::new();
@@ -406,111 +436,55 @@ fn enabled_plugin_names_for(marketplace: &str, declared: &Map<String, Value>) ->
 // ===========================================================================
 // 安全删除 / Guarded removal
 // ===========================================================================
-/// 词法相对段：`path` 必须严格位于 `home` 下且只由普通组件组成（拒越界 / `..` / `.` / 根 / 空前缀）。
-fn home_relative_segments(path: &Path, home: &Path) -> Option<Vec<std::ffi::OsString>> {
-    let rel = path.strip_prefix(home).ok()?;
-    let mut segments = Vec::new();
-    for component in rel.components() {
-        match component {
-            std::path::Component::Normal(segment) => segments.push(segment.to_os_string()),
-            _ => return None,
-        }
-    }
-    if segments.is_empty() {
-        None
-    } else {
-        Some(segments)
-    }
-}
-
 /// [`safe_rmtree`] 的安全预检：`true` = 路径位于 `home` 内、现有祖先/自身各段均非符号链接，且
 /// （若存在）解析后仍等于 `canonicalize(home)/词法相对`；路径不存在时同样先验证既有前缀再返回 `true`。
 ///
 /// #325：`NotFound` 不得早于 containment/symlink 守卫返回——祖先为逃逸/悬空 symlink 时叶子即使
 /// 不存在也必须拒绝（`false`）；盘外不存在的路径同样 `false`。
 ///
+/// #325 五次复审 🟡13：逐段遍历实现与 staging `dir_resolves_within` 共享 [`path_walk_within_root`]
+/// （删除预检要求 `home` 必存在、叶子若存在必须是目录），避免两份守卫漂移。
+///
 /// **已知竞态限制（非阻塞，有意保留）**：预检（本函数）与后续 `remove_dir_all` 是两个独立窗口——
 /// 并发进程若在两者之间把路径段替换为符号链接/移到别处，预检结论可能过期（TOCTOU）。本单不采用
 /// fd-based（`openat`/`O_NOFOLLOW`）重写，与 Python `_safe_rmtree` 保持同一限制；单用户本机场景下
 /// 由调用方串行文件锁 + 路径语义缓解，安全敏感场景需另行加固。
 pub(crate) fn removal_path_is_safe(path: &Path, home: &Path) -> bool {
-    let Some(segments) = home_relative_segments(path, home) else {
-        tracing::error!(
-            path = %path.display(),
-            home = %home.display(),
-            "reconcile: refusing to remove path outside SKILL Home"
-        );
-        return false;
-    };
-    let Ok(real_home) = std::fs::canonicalize(home) else {
-        tracing::warn!(home = %home.display(), "reconcile: failed to resolve SKILL Home; refusing removal");
-        return false;
-    };
-    let mut current = home.to_path_buf();
-    let mut existing_rel = PathBuf::new();
-    for segment in &segments {
-        current.push(segment);
-        match std::fs::symlink_metadata(&current) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    tracing::error!(
-                        path = %path.display(),
-                        "reconcile: refusing to remove symlink or path containing symlinked component"
-                    );
-                    return false;
-                }
-                if !meta.is_dir() {
-                    tracing::warn!(
-                        path = %path.display(),
-                        "reconcile: refusing to remove non-directory path"
-                    );
-                    return false;
-                }
-                existing_rel.push(segment);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // 叶子/中间段缺失：仍须验证最深已存在祖先解析后与 `real_home/相对` 一致（既有段已逐段
-                // 确认非 symlink 目录；此处校验 canonicalize 不因挂载/大小写等偏离）。
-                let safe = if existing_rel.as_os_str().is_empty() {
-                    true
-                } else {
-                    let expected = real_home.join(&existing_rel);
-                    std::fs::canonicalize(home.join(&existing_rel))
-                        .is_ok_and(|actual| actual == expected)
-                };
-                if !safe {
+    match path_walk_within_root(path, home, false, false) {
+        Ok(()) => true,
+        Err(error) => {
+            match error {
+                PathWalkError::OutsideRoot
+                | PathWalkError::CanonicalizeMismatch
+                | PathWalkError::RootUnresolvable => {
                     tracing::error!(
                         path = %path.display(),
                         home = %home.display(),
                         "reconcile: refusing to remove path outside SKILL Home"
                     );
                 }
-                return safe;
+                PathWalkError::SymlinkComponent => {
+                    tracing::error!(
+                        path = %path.display(),
+                        "reconcile: refusing to remove symlink or path containing symlinked component"
+                    );
+                }
+                PathWalkError::NonDirectoryComponent => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "reconcile: refusing to remove non-directory path"
+                    );
+                }
+                PathWalkError::StatFailed => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "reconcile: failed to stat path; refusing removal"
+                    );
+                }
             }
-            Err(e) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "reconcile: failed to stat path; refusing removal"
-                );
-                return false;
-            }
+            false
         }
     }
-    let rel: PathBuf = segments.iter().collect();
-    let Ok(real_path) = std::fs::canonicalize(path) else {
-        tracing::warn!(path = %path.display(), "reconcile: failed to resolve path; refusing removal");
-        return false;
-    };
-    if !is_within(&real_path, &real_home) || real_path != real_home.join(rel) {
-        tracing::error!(
-            path = %path.display(),
-            home = %home.display(),
-            "reconcile: refusing to remove path outside SKILL Home"
-        );
-        return false;
-    }
-    true
 }
 
 /// 仅当 `path`（**解析符号链接后**）位于 SKILL Home 内才递归删除 / rmtree only within SKILL Home。
@@ -690,7 +664,8 @@ const REASON_LEDGER_REBIND_CLONE_CHANGED: &str = "marketplace_ledger_rebind_clon
 /// rebind 经 `update_known_marketplaces` 落账后回读校验失败（写失败 / 存储丢弃条目；#325 不冒成功）。
 const REASON_LEDGER_REBIND_PERSIST_FAILED: &str = "marketplace_ledger_rebind_persist_failed";
 
-/// 离线 legacy（baseline=None）复用观测到的基线持久化失败/冲突（#325 不冒成功，fail-closed）。
+/// 离线复用（全部 baseline 形态：None/Some）持久化账本元数据 + applied baseline 失败/冲突/回读不一致
+/// /落账前 clone 变化（#325 不冒成功，fail-closed）。
 const REASON_OFFLINE_BASELINE_PERSIST_FAILED: &str = "marketplace_offline_baseline_persist_failed";
 
 /// marketplace source Value → 安全展示值（日志/诊断边界）。
@@ -996,25 +971,29 @@ async fn verify_rebind_clone_state(
     Ok(head)
 }
 
-/// #325：离线 legacy（baseline=None）复用持久化观测基线与账本元数据（单次锁内条件 RMW）。
+/// #325：离线复用（全部 baseline 形态）持久化账本元数据与应用基线（单次锁内条件 RMW）。
 ///
-/// 与 rebind 同法：stage 不传 recorder，stage 成功后用必需 trait 方法 `update_known_marketplaces`
-/// 在锁内条件写入——要求账本条目存在、source 与声明源 §5.14 同源，且既有 baseline 为 `None`
-/// （闭包内用 [`compose_known_marketplace_entry`] 同时写 installLocation/commitSha/autoUpdate/lastUpdated
-/// 并保留未知扩展键，再写入观测 baseline）；既有 baseline 等于 observed 时视为幂等（不覆盖元数据）；
-/// 条目缺失 / 源变 / baseline 冲突 / 闭包未调用 / 回读不一致 → fail-closed（Err）。
+/// 五次复审：所有 offline 分支 stage 均不传 recorder，stage 成功后经必需 trait 方法
+/// `update_known_marketplaces` 在锁内条件写入——要求账本条目存在、source 与声明源 §5.14 同源、当前
+/// baseline == reconcile 快照 baseline（`Some(b)` 或 `None`；legacy 快照 None 时并发已落同 observed
+/// baseline 视为幂等不覆盖）；闭包用 [`compose_known_marketplace_entry`] 写 installLocation/commitSha/
+/// autoUpdate/lastUpdated + applied_baseline（保留未知键）并带出 `composed` 快照；回读要求**完整条目等于
+/// expected**（不再只比 source+baseline，observed_baseline=None 时写失败也会被捕获）；缺失 / 源变 / 基线
+/// 漂移 / 闭包未调用 / 回读不一致 → fail-closed（Err）。
 #[allow(clippy::too_many_arguments)]
-fn persist_offline_legacy_entry(
+fn persist_offline_entry(
     store: &dyn SkillGovernanceStore,
     name: &str,
     source: &Value,
-    observed_baseline: Option<&str>,
+    snapshot_baseline: Option<&str>,
+    applied_baseline: Option<&str>,
     install_location: &Path,
     commit_sha: Option<&str>,
     auto_update: bool,
     changed: bool,
 ) -> Result<(), (&'static str, String)> {
     let mut state: Option<RebindWriteState> = None;
+    let mut expected_entry: Option<KnownMarketplaceEntry> = None;
     let write_name = name.to_string();
     store.update_known_marketplaces(&mut |data| match data.marketplaces.get_mut(&write_name) {
         Some(existing) => {
@@ -1024,30 +1003,32 @@ fn persist_offline_legacy_entry(
                 state = Some(RebindWriteState::Conflict);
                 return;
             }
-            match (
-                existing.manifest_name_baseline.as_deref(),
-                observed_baseline,
-            ) {
-                (None, _) => {
-                    let prior = existing.clone();
-                    let composed = compose_known_marketplace_entry(
-                        Some(&prior),
-                        MarketplaceEntryFields {
-                            source,
-                            manifest_name_baseline: observed_baseline,
-                            install_location,
-                            commit_sha,
-                            auto_update,
-                            changed,
-                        },
-                    );
-                    *existing = composed;
-                    state = Some(RebindWriteState::Inserted);
-                }
-                (Some(current), Some(observed)) if current == observed => {
-                    state = Some(RebindWriteState::AlreadyConsistent);
-                }
-                _ => state = Some(RebindWriteState::Conflict),
+            let current = existing.manifest_name_baseline.as_deref();
+            if current == snapshot_baseline {
+                let prior = existing.clone();
+                let composed = compose_known_marketplace_entry(
+                    Some(&prior),
+                    MarketplaceEntryFields {
+                        source,
+                        manifest_name_baseline: applied_baseline,
+                        install_location,
+                        commit_sha,
+                        auto_update,
+                        changed,
+                    },
+                );
+                *existing = composed.clone();
+                expected_entry = Some(composed);
+                state = Some(RebindWriteState::Inserted);
+            } else if snapshot_baseline.is_none()
+                && applied_baseline.is_some()
+                && current == applied_baseline
+            {
+                // legacy 快照 None：并发已落同一观测基线 → 幂等不覆盖其元数据。
+                expected_entry = Some(existing.clone());
+                state = Some(RebindWriteState::AlreadyConsistent);
+            } else {
+                state = Some(RebindWriteState::Conflict);
             }
         }
         None => state = Some(RebindWriteState::Conflict),
@@ -1057,7 +1038,7 @@ fn persist_offline_legacy_entry(
         Some(RebindWriteState::Conflict) => {
             return Err((
                 REASON_OFFLINE_BASELINE_PERSIST_FAILED,
-                "ledger entry missing, source changed, or baseline conflicts".to_string(),
+                "ledger entry missing, source changed, or baseline drift/conflict".to_string(),
             ));
         }
         None => {
@@ -1067,18 +1048,53 @@ fn persist_offline_legacy_entry(
             ));
         }
     }
-    let persisted = store
+    let Some(expected) = expected_entry else {
+        return Err((
+            REASON_OFFLINE_BASELINE_PERSIST_FAILED,
+            "missing expected ledger entry snapshot".to_string(),
+        ));
+    };
+    let stored = store
         .load_known_marketplaces()
         .marketplaces
         .get(name)
-        .is_some_and(|entry| {
-            compare_marketplace_sources(&entry.source, source) == MarketplaceSourceRelation::Same
-                && entry.manifest_name_baseline.as_deref() == observed_baseline
-        });
-    if !persisted {
+        .cloned();
+    if stored.as_ref() != Some(&expected) {
         return Err((
             REASON_OFFLINE_BASELINE_PERSIST_FAILED,
-            "readback mismatch after persisting legacy ledger entry".to_string(),
+            "readback mismatch after persisting offline ledger entry".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// #325 五次复审：offline persist 前重验 clone 路径与清单身份（validate/stage 后可能被并发替换为
+/// 逃逸 symlink / 不同仓库；失败恢复 registry 快照、归 failed、不写账本）。
+fn recheck_offline_clone_before_persist(
+    name: &str,
+    snapshot_baseline: Option<&str>,
+    expected_applied_baseline: Option<&str>,
+    clone_dir: &Path,
+    home: &Path,
+) -> Result<(), (&'static str, String)> {
+    if !dir_resolves_within(clone_dir, home) {
+        return Err((
+            REASON_OFFLINE_BASELINE_PERSIST_FAILED,
+            "clone path escapes SKILL Home before persist".to_string(),
+        ));
+    }
+    let decision =
+        validate_marketplace_manifest_for_offline_reuse(name, snapshot_baseline, clone_dir, home)
+            .map_err(|e| {
+            (
+                REASON_OFFLINE_BASELINE_PERSIST_FAILED,
+                format!("clone manifest revalidation failed before persist: {e}"),
+            )
+        })?;
+    if decision.applied_baseline.as_deref() != expected_applied_baseline {
+        return Err((
+            REASON_OFFLINE_BASELINE_PERSIST_FAILED,
+            "clone manifest identity changed before persist".to_string(),
         ));
     }
     Ok(())
@@ -1097,11 +1113,16 @@ fn persist_offline_legacy_entry(
 ///   `update_known_marketplaces` 在锁内 RMW 条件写入（条目缺失 → 插入；同源且 baseline 一致 → 幂等保留；
 ///   冲突 → fail-closed 不覆盖）并回读校验；失败恢复 registry 快照。不一致 / origin 不可读 / 清单非法 /
 ///   并发冲突 / clone 变化 / 落账失败 → 归 `failed` 并记对应 `marketplace_ledger_rebind_*` reason 的 ERROR。
-/// - **离线复用**（clone 在 + 非 refresh，含 legacy baseline）→ 先经共享路径边界守卫（叶子/中间段
-///   symlink/逃逸 → `failed`，不读不注册）再按 refresh 同一策略校验清单（`apply_manifest_policy` 的
-///   baseline 语义 + `plugins` 必须为数组）；非法归 `failed`（validation）。legacy（baseline=None）离线
-///   复用 stage 不传 recorder，stage 后单次锁内 RMW 条件写元数据 + 观测 baseline（写失败/冲突/回读不一致
-///   → 恢复 registry 快照、归 `failed`，reason `marketplace_offline_baseline_persist_failed`）。
+/// - **离线复用**（clone 在 + 非 refresh，含 legacy baseline=None 与 baseline=Some）→ 先经共享路径边界
+///   守卫（叶子/中间段 symlink/逃逸 → `failed`，不读不注册）再按 refresh 同一策略校验清单
+///   （`apply_manifest_policy` 的 baseline 语义 + `plugins` 必须为数组）；非法归 `failed`（validation）。
+///   **全部离线分支** stage 均不传 recorder（避免先无条件覆盖并发源/元数据且写失败无法回滚）；stage 后
+///   先重验 clone 路径/清单身份（防并发替换/改名），再经必需 trait 方法 `update_known_marketplaces` 单次
+///   锁内条件 RMW：要求条目存在 ∧ source 与声明源 §5.14 同源 ∧ 当前 baseline == reconcile 快照 baseline
+///   （`Some(b)` 或 `None`；legacy 快照 None 时并发已落同一观测基线视为幂等）→ compose
+///   installLocation/commitSha/autoUpdate/lastUpdated + applied_baseline（保留未知键）；缺失/异源/基线
+///   漂移/写失败/回读完整条目不等于 composed → 恢复 staging 前 registry 快照、归 `failed`，reason
+///   `marketplace_offline_baseline_persist_failed`（账本保持原状）。
 /// - **sourceChanged**（`compare_marketplace_sources(record.source, decl.source) != Same`）→ **拒绝**
 ///   （runtime-contract §5.14）：不注销 SKILL、不 `rmtree`、不 stage/pull，归 `failed` 并记
 ///   `reason="marketplace_source_conflict"` 的 ERROR；旧注册、旧物化内容与旧运行时能力保持 active。换源必须
@@ -1242,23 +1263,17 @@ pub async fn reconcile(
                     empty_source.clone()
                 }
             });
-        // #325：rebind 路径在 staging 前对 registry 快照（落账/校验失败时回滚，保证报告与 registry 一致）；
-        // 且 rebind 的 stage 不传 recorder——由下方落账步骤经 `update_known_marketplaces` 单点写入。
-        // legacy 离线基线持久化同样在 stage 后条件写：先快照以防写失败回滚。
+        // #325：rebind 与全部 offline 分支 stage 均不传 recorder——stage 成功后经 `update_known_marketplaces`
+        // 单点条件写（避免 recorder 先无条件覆盖并发源/元数据且写失败无法回滚）；staging 前快照 registry
+        // 以便落账失败回滚。
         let offline_branch = !do_refresh && present_before;
-        let legacy_offline = offline_branch
-            && record
-                .and_then(|r| r.manifest_name_baseline.as_deref())
-                .is_none();
-        let mut registry_snapshot = rebind_plan.as_ref().map(|_| registry.clone());
-        // #325 四次复审：legacy offline（baseline=None）与 rebind 同法——stage 不传 recorder（避免 record
-        // 先无条件覆盖并发变更/写失败无法回滚），stage 成功后单次锁内 RMW 条件写元数据+基线。
-        if legacy_offline && registry_snapshot.is_none() {
-            registry_snapshot = Some(registry.clone());
-        }
-        let mut legacy_offline_pending: Option<Option<String>> = None;
+        let baseline_snapshot: Option<String> =
+            record.and_then(|r| r.manifest_name_baseline.clone());
+        // #325 五次复审：失败分支统一可回滚 staging 前 registry 快照（含在线 refresh/clone 的守卫失败）。
+        let registry_snapshot = Some(registry.clone());
+        let mut offline_applied_baseline: Option<Option<String>> = None;
         let recorder: Option<&dyn KnownMarketplaceRecorder> =
-            if rebind_plan.is_some() || legacy_offline {
+            if rebind_plan.is_some() || offline_branch {
                 None
             } else {
                 Some(store.as_recorder())
@@ -1285,14 +1300,12 @@ pub async fn reconcile(
         } else {
             // #325：离线复用先按 refresh 同一策略校验清单（name 策略 + `plugins` 数组结构），
             // 非法（损坏/缺 name/非法 name/plugins 非数组/有 baseline 时改名）归 `failed`（validation）。
-            let baseline = record.and_then(|r| r.manifest_name_baseline.as_deref());
+            let baseline = baseline_snapshot.as_deref();
             match validate_marketplace_manifest_for_offline_reuse(name, baseline, &clone_dir, home)
             {
                 Ok(decision) => {
-                    if legacy_offline {
-                        legacy_offline_pending = Some(decision.applied_baseline.clone());
-                    }
-                    let registered = stage_marketplace_skills(
+                    offline_applied_baseline = Some(decision.applied_baseline.clone());
+                    let staged = stage_marketplace_skills_checked(
                         name,
                         &source_for_stage,
                         registry,
@@ -1307,10 +1320,14 @@ pub async fn reconcile(
                         },
                     )
                     .await;
+                    // #325 五次复审 🟡7：守卫拒绝（如并发替换为 symlink）→ 结构化失败，归 failed 并恢复
+                    // registry 快照，不写账本。
                     MarketplaceStageOutcome {
-                        registered,
+                        registered: staged.registered,
+                        changed: false,
+                        failure: staged.failure,
                         advisory: decision.advisory,
-                        ..MarketplaceStageOutcome::default()
+                        commit_sha: None,
                     }
                 }
                 Err(failure) => {
@@ -1364,31 +1381,55 @@ pub async fn reconcile(
             continue;
         }
 
-        // #325 四次复审：legacy 离线 stage 完成后单次锁内 RMW 条件写（元数据 compose + 观测基线），
-        // 并发源变更/条目删除/冲突/未调用闭包/回读不一致 → 恢复 registry 快照、归 failed，账本保持不变。
-        if let Some(observed) = legacy_offline_pending.as_ref() {
-            let commit_sha = git_head_sha(&clone_dir, timeout, options.env).await;
-            if let Err((reason, detail)) = persist_offline_legacy_entry(
-                store,
-                name,
-                &source_for_stage,
-                observed.as_deref(),
-                &clone_dir,
-                commit_sha.as_deref(),
-                auto_update,
-                outcome.changed,
-            ) {
-                tracing::error!(
-                    marketplace = %name,
-                    reason = reason,
-                    detail = %detail,
-                    "reconcile: failed to persist legacy offline ledger entry (baseline/metadata)"
-                );
-                if let Some(snapshot) = &registry_snapshot {
-                    *registry = snapshot.clone();
+        // #325 五次复审：全部 offline 分支 stage 完成后统一：先重验 clone 路径/清单身份（防并发替换），
+        // 再单次锁内 RMW 条件写（快照 baseline 未漂移时 compose 元数据 + applied_baseline，完整回读）；
+        // 失败恢复 registry 快照、归 failed，账本保持不变。
+        if offline_branch && rebind_plan.is_none() {
+            if let Some(applied) = offline_applied_baseline.as_ref() {
+                let snapshot_baseline = baseline_snapshot.as_deref();
+                if let Err((reason, detail)) = recheck_offline_clone_before_persist(
+                    name,
+                    snapshot_baseline,
+                    applied.as_deref(),
+                    &clone_dir,
+                    home,
+                ) {
+                    tracing::error!(
+                        marketplace = %name,
+                        reason = reason,
+                        detail = %detail,
+                        "reconcile: offline clone changed before ledger persist"
+                    );
+                    if let Some(snapshot) = &registry_snapshot {
+                        *registry = snapshot.clone();
+                    }
+                    report.failed.push(name.clone());
+                    continue;
                 }
-                report.failed.push(name.clone());
-                continue;
+                let commit_sha = git_head_sha(&clone_dir, timeout, options.env).await;
+                if let Err((reason, detail)) = persist_offline_entry(
+                    store,
+                    name,
+                    &source_for_stage,
+                    snapshot_baseline,
+                    applied.as_deref(),
+                    &clone_dir,
+                    commit_sha.as_deref(),
+                    auto_update,
+                    outcome.changed,
+                ) {
+                    tracing::error!(
+                        marketplace = %name,
+                        reason = reason,
+                        detail = %detail,
+                        "reconcile: failed to persist offline ledger entry (baseline/metadata)"
+                    );
+                    if let Some(snapshot) = &registry_snapshot {
+                        *registry = snapshot.clone();
+                    }
+                    report.failed.push(name.clone());
+                    continue;
+                }
             }
         }
 
@@ -1436,13 +1477,14 @@ pub async fn reconcile(
                 changed: outcome.changed,
             };
             let mut write_state: Option<RebindWriteState> = None;
+            let mut expected_entry: Option<KnownMarketplaceEntry> = None;
             let write_name = name.clone();
             store.update_known_marketplaces(&mut |data| match data.marketplaces.get(&write_name) {
                 None => {
-                    data.marketplaces.insert(
-                        write_name.clone(),
-                        compose_known_marketplace_entry(None, fields),
-                    );
+                    let composed = compose_known_marketplace_entry(None, fields);
+                    data.marketplaces
+                        .insert(write_name.clone(), composed.clone());
+                    expected_entry = Some(composed);
                     write_state = Some(RebindWriteState::Inserted);
                 }
                 Some(existing) => {
@@ -1454,11 +1496,12 @@ pub async fn reconcile(
                         == MarketplaceSourceRelation::Same;
                     let same_baseline =
                         existing.manifest_name_baseline.as_deref() == Some(plan.baseline.as_str());
-                    write_state = Some(if same_source && same_baseline {
-                        RebindWriteState::AlreadyConsistent
+                    if same_source && same_baseline {
+                        expected_entry = Some(existing.clone());
+                        write_state = Some(RebindWriteState::AlreadyConsistent);
                     } else {
-                        RebindWriteState::Conflict
-                    });
+                        write_state = Some(RebindWriteState::Conflict);
+                    }
                 }
             });
             match write_state {
@@ -1486,15 +1529,12 @@ pub async fn reconcile(
                     continue;
                 }
             }
-            let persisted = store
+            let stored = store
                 .load_known_marketplaces()
                 .marketplaces
                 .get(name)
-                .is_some_and(|entry| {
-                    compare_marketplace_sources(&entry.source, &plan.source)
-                        == MarketplaceSourceRelation::Same
-                        && entry.manifest_name_baseline.as_deref() == Some(plan.baseline.as_str())
-                });
+                .cloned();
+            let persisted = expected_entry.is_some() && stored == expected_entry;
             if !persisted {
                 tracing::error!(
                     marketplace = %name,
@@ -1738,8 +1778,15 @@ pub fn reclaimable_mcp_deps(
 /// #325：任一独占外部 clone 删除失败（`InstallPathRemoval::Failed`）→ 该 pid 整条跳过（不注销 SKILL、
 /// 不停摘 MCP、不删账本、不进返回列表；对齐 python `InstallPathRemovalError` fail-closed）；成功清理后
 /// 同步从内存账本视图移除该 pid，使同批后续孤儿不再把已清理 pid 当成依赖者（共享 MCP 依赖可回收）。
-/// 账本写失败或严格回读失败（`try_load_installed_plugins` Err/仍含 pid）→ 保留账本、SKILL、MCP 并 skip
-/// 该 pid；独占外部 clone 可能已先删（重试 gc 可收敛）。
+///
+/// #325 五次复审 🟡6：**账本移除为严格事务接口** [`SkillGovernanceStore::try_remove_installed_plugin`]
+/// （gc 在任何 SKILL 注销 / MCP 停摘 / 内存视图移除 / `removed` 计数之前调用）：
+/// - File store 在单把锁内走 strict RMW：损坏/读取失败 → `Err` 且不重写/不改名账本；写失败 → `Err`；
+///   写成功即确认条目已移除；
+/// - 默认外部/fake store：先 `update_installed_plugins`，再 `try_load_installed_plugins` 确认 pid 消失；
+///   回读 `Err` 或仍含 pid → `Err`；
+/// - 任一 `Err` → ERROR 诊断 + skip 该 pid：**保留账本、SKILL、MCP**（可重试）；独占外部 clone 可能已先删
+///   （重试 gc 可收敛）。初始账本快照亦严格读取：损坏/不可读时整批 skip、零清理零重写。
 pub async fn gc_plugins(
     plugin_ids: &[String],
     registry: &mut SkillRegistry,
@@ -1748,7 +1795,18 @@ pub async fn gc_plugins(
     non_plugin_bundle_ids: &HashSet<BundleId>,
     mcp_teardown: Option<&dyn McpTeardown>,
 ) -> Vec<String> {
-    let mut installed = store.load_installed_plugins();
+    // #325 五次复审 🟡6：初始快照走严格读——账本损坏/不可读时直接 fail-closed 返回空，不触发损坏
+    // 恢复改名 / 不按降级空账本误判，也不触碰任何 SKILL / MCP / 外部 clone。
+    let mut installed = match store.try_load_installed_plugins() {
+        Ok(view) => view,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "gc: failed to strictly load installed_plugins; skipping all (ledger, skills and MCP servers kept, retryable)"
+            );
+            return Vec::new();
+        }
+    };
     let mut removed: Vec<String> = Vec::new();
     for pid in plugin_ids {
         let Some(records) = installed.plugins.get(pid) else {
@@ -1790,27 +1848,14 @@ pub async fn gc_plugins(
         let other = other_plugin_mcp_deps(&installed, pid);
         let reclaim = reclaimable_mcp_deps(&deps, &other, non_plugin_bundle_ids);
 
-        // 二次复审：先写账本并回读确认 pid 已消失，确认成功后才同步内存视图 / 注销 SKILL / 停摘 MCP /
-        // 计入 removed；写失败（store 吞错/丢弃更新）→ 保留 pid、skip 该 pid（不停摘共享依赖、不冒成功）。
-        let drop_pid = pid.clone();
-        store.update_installed_plugins(&mut |data| {
-            data.plugins.shift_remove(&drop_pid);
-        });
-        let ledger_removed = match store.try_load_installed_plugins() {
-            Ok(after) => !after.plugins.contains_key(pid),
-            Err(e) => {
-                tracing::error!(
-                    plugin = %pid,
-                    error = %e,
-                    "gc: failed to read back installed_plugins after update; keeping ledger, skills and MCP servers (retryable)"
-                );
-                continue;
-            }
-        };
-        if !ledger_removed {
+        // #325 五次复审 🟡6：账本移除走严格事务接口（File store 锁内 strict RMW：损坏不重写、写失败 Err；
+        // 默认 fake/custom store 更新后严格回读确认）。必须在注销 SKILL / 停摘 MCP / 内存视图移除之前；
+        // Err → 保留账本 / SKILL / MCP 并 skip 该 pid（可重试）。
+        if let Err(e) = store.try_remove_installed_plugin(pid) {
             tracing::error!(
                 plugin = %pid,
-                "gc: failed to persist installed_plugins removal; keeping ledger, skills and MCP servers (retryable)"
+                error = %e,
+                "gc: failed to transactionally remove installed_plugins entry; keeping ledger, skills and MCP servers (retryable)"
             );
             continue;
         }
@@ -2935,6 +2980,10 @@ mod tests {
         assert!(removed.is_empty(), "删除失败不得计入 removed: {removed:?}");
         let logs_text = logs.contents();
         assert!(
+            logs_text.contains("gc: failed to remove exclusive plugin clone"),
+            "日志必须实际命中目标消息: {logs_text}"
+        );
+        assert!(
             !logs_text.contains("SECRET") && !logs_text.contains("pw@host"),
             "gc 失败日志不得回显凭据形态 installPath: {logs_text}"
         );
@@ -3105,6 +3154,172 @@ mod tests {
         let ledger = store.load_installed_plugins();
         assert!(ledger.plugins.contains_key("a@mp"));
         assert!(ledger.plugins.contains_key("b@mp"));
+    }
+
+    /// #325 五次复审 🟡6：File store 损坏账本 → gc 严格加载 fail-closed 返回空：账本逐字节不变、无
+    /// `.corrupt` 改名/空文件重写、外部树/SKILL/MCP 全保留；直接事务方法同样 Err 不重写。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gc_file_store_corrupt_ledger_skips_without_rewrite_or_cleanup_325() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let store = crate::settings::store::FileSkillGovernanceStore::new(&home);
+        let ext = external_plugin_dir(&home, "acme", "audit");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("keep"), b"x").unwrap();
+        let ledger_path = crate::settings::store::installed_plugins_path(Some(&home), None);
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&ledger_path, corrupt).unwrap();
+        let mut reg = SkillRegistry::new();
+        reg.register(mp_ref("audit:code-review", "acme", &home));
+        let teardown = RecordingTeardown {
+            torn: Mutex::new(Vec::new()),
+        };
+        let (logs, subscriber) = capture_subscriber();
+        let removed = gc_plugins(
+            &["audit@acme".to_string()],
+            &mut reg,
+            &home,
+            &store,
+            &HashSet::new(),
+            Some(&teardown),
+        )
+        .with_subscriber(subscriber)
+        .await;
+        assert!(removed.is_empty(), "{removed:?}");
+        assert_eq!(
+            std::fs::read(&ledger_path).unwrap(),
+            corrupt,
+            "损坏账本不得被重写/清空"
+        );
+        let sibling_names: Vec<String> = std::fs::read_dir(&home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            sibling_names
+                .iter()
+                .all(|n| !n.contains("corrupt") && !n.ends_with(".bak")),
+            "不得触发损坏改名/备份或写入空账本: {sibling_names:?}"
+        );
+        assert!(ext.join("keep").exists(), "外部树不得被清理");
+        assert!(reg.contains("audit:code-review"), "SKILL 不得注销");
+        assert!(teardown.torn.lock().unwrap().is_empty(), "不得停摘 MCP");
+        assert!(
+            logs.contents()
+                .contains("failed to strictly load installed_plugins"),
+            "{}",
+            logs.contents()
+        );
+
+        let err = store
+            .try_remove_installed_plugin("audit@acme")
+            .expect_err("损坏账本严格事务必须 Err");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            std::fs::read(&ledger_path).unwrap(),
+            corrupt,
+            "事务方法 Err 亦不得重写损坏账本"
+        );
+    }
+
+    /// #325 五次复审 🟡6：File store 事务方法写失败 → Err（账本/SKILL/MCP 保留可重试）；移除锁障碍后
+    /// 重试成功 → 账本条目移除、SKILL 注销、MCP 停摘。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gc_file_store_transaction_write_failure_then_success_325() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let store = crate::settings::store::FileSkillGovernanceStore::new(&home);
+        let ext = external_plugin_dir(&home, "acme", "audit");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("keep"), b"x").unwrap();
+        let pid = "audit@acme".to_string();
+        crate::settings::store::update_installed_plugins(
+            move |file| {
+                file.account.plugins.insert(
+                    pid,
+                    vec![InstalledPluginRecord {
+                        install_path: Some(ext.to_string_lossy().into_owned()),
+                        mcp_servers: vec![BundleId::try_from("audit-mcp".to_string()).unwrap()],
+                        extra: Map::new(),
+                    }],
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        let ledger_path = crate::settings::store::installed_plugins_path(Some(&home), None);
+        let lock_path = home.join("installed_plugins.json.lock");
+        // 把旁车锁文件替换为目录 → 严格 RMW 获取锁/打开失败 → Err。
+        let _ = std::fs::remove_file(&lock_path);
+        std::fs::create_dir_all(&lock_path).unwrap();
+        let mut reg = SkillRegistry::new();
+        reg.register(mp_ref("audit:code-review", "acme", &home));
+        let teardown = RecordingTeardown {
+            torn: Mutex::new(Vec::new()),
+        };
+        let (logs, subscriber) = capture_subscriber();
+        let removed = gc_plugins(
+            &["audit@acme".to_string()],
+            &mut reg,
+            &home,
+            &store,
+            &HashSet::new(),
+            Some(&teardown),
+        )
+        .with_subscriber(subscriber)
+        .await;
+        assert!(removed.is_empty(), "写失败不得报 removed: {removed:?}");
+        assert!(
+            crate::settings::store::load_installed_plugins(Some(&home), None)
+                .account
+                .plugins
+                .contains_key("audit@acme"),
+            "写失败必须保留账本条目以便重试"
+        );
+        assert!(reg.contains("audit:code-review"), "写失败不得注销 SKILL");
+        assert!(
+            teardown.torn.lock().unwrap().is_empty(),
+            "写失败不得停摘 MCP"
+        );
+        assert!(
+            logs.contents()
+                .contains("failed to transactionally remove installed_plugins entry"),
+            "{}",
+            logs.contents()
+        );
+        // 账本文件仍合法且未被清空。
+        assert!(ledger_path.exists());
+
+        // 移除锁障碍 → 重试 gc 成功收敛。
+        std::fs::remove_dir_all(&lock_path).unwrap();
+        let removed = gc_plugins(
+            &["audit@acme".to_string()],
+            &mut reg,
+            &home,
+            &store,
+            &HashSet::new(),
+            Some(&teardown),
+        )
+        .await;
+        assert_eq!(removed, vec!["audit@acme".to_string()]);
+        assert!(
+            !crate::settings::store::load_installed_plugins(Some(&home), None)
+                .account
+                .plugins
+                .contains_key("audit@acme"),
+            "成功重试后账本条目移除"
+        );
+        assert!(!reg.contains("audit:code-review"));
+        assert_eq!(
+            *teardown.torn.lock().unwrap(),
+            vec!["audit-mcp".to_string()]
+        );
     }
 
     // ---- reconcile 四分支（真实 git，离线 file://）/ real-git integration ------
@@ -4840,10 +5055,11 @@ mod tests {
 
         // 条目缺失。
         let store = InstrumentedStore::new("acme");
-        let err = persist_offline_legacy_entry(
+        let err = persist_offline_entry(
             &store,
             "acme",
             &source,
+            None,
             Some("acme"),
             location,
             None,
@@ -4858,10 +5074,11 @@ mod tests {
         // 源变更（load 后并发改成 S2）→ 冲突不覆盖。
         let store = InstrumentedStore::new("acme");
         seed(&store, &other_source, None, "concurrent");
-        let err = persist_offline_legacy_entry(
+        let err = persist_offline_entry(
             &store,
             "acme",
             &source,
+            None,
             Some("acme"),
             location,
             None,
@@ -4888,10 +5105,11 @@ mod tests {
         let store = InstrumentedStore::new("acme");
         seed(&store, &source, None, "keep");
         store.set_skip_update_closure(true);
-        let err = persist_offline_legacy_entry(
+        let err = persist_offline_entry(
             &store,
             "acme",
             &source,
+            None,
             Some("acme"),
             location,
             None,
@@ -4913,10 +5131,11 @@ mod tests {
         // 已有同 observed baseline → 幂等（不覆盖元数据）。
         let store = InstrumentedStore::new("acme");
         seed(&store, &source, Some("acme"), "keep");
-        persist_offline_legacy_entry(
+        persist_offline_entry(
             &store,
             "acme",
             &source,
+            None,
             Some("acme"),
             location,
             Some("deadbeef"),
@@ -4943,10 +5162,11 @@ mod tests {
         // 已有不同 baseline → 冲突不覆盖。
         let store = InstrumentedStore::new("acme");
         seed(&store, &source, Some("other"), "keep");
-        let err = persist_offline_legacy_entry(
+        let err = persist_offline_entry(
             &store,
             "acme",
             &source,
+            None,
             Some("acme"),
             location,
             None,
@@ -4968,10 +5188,11 @@ mod tests {
         let store = InstrumentedStore::new("acme");
         seed(&store, &source, None, "keep");
         store.set_drop_updates(true);
-        let err = persist_offline_legacy_entry(
+        let err = persist_offline_entry(
             &store,
             "acme",
             &source,
+            None,
             Some("acme"),
             location,
             Some("deadbeef"),
@@ -5024,10 +5245,11 @@ mod tests {
                 },
             );
         });
-        persist_offline_legacy_entry(
+        persist_offline_entry(
             &store,
             "acme",
             &source,
+            None,
             Some("acme"),
             &location,
             Some("deadbeef"),
@@ -5062,6 +5284,447 @@ mod tests {
             Some("2020-01-01T00:00:00Z"),
             "changed=false 保留既有 lastUpdated"
         );
+    }
+
+    /// #325 五次复审 🔴2：observed_baseline=None 时回读必须比对**完整 composed 条目**（不能只比
+    /// source+baseline，否则 store 丢弃写入仍假成功）。
+    #[test]
+    fn persist_offline_entry_observed_none_readback_full_equality_325() {
+        let tmp = TempDir::new().unwrap();
+        let location = tmp.path().join("marketplace/acme");
+        std::fs::create_dir_all(&location).unwrap();
+        let source = serde_json::json!({"type": "git", "url": "https://github.com/acme/repo.git"});
+        let seed = |store: &InstrumentedStore, src: &Value| {
+            let src = src.clone();
+            store.update_known_marketplaces(&mut |data| {
+                data.marketplaces.insert(
+                    "acme".to_string(),
+                    KnownMarketplaceEntry {
+                        source: src.clone(),
+                        manifest_name_baseline: None,
+                        extra: Map::from_iter([(
+                            "sentinel".to_string(),
+                            Value::String("keep".to_string()),
+                        )]),
+                    },
+                );
+            });
+        };
+
+        // observed=None + 写丢弃 → 旧条目 source/baseline 相同但元数据不同；必须失败。
+        let store = InstrumentedStore::new("acme");
+        seed(&store, &source);
+        store.set_drop_updates(true);
+        let err = persist_offline_entry(
+            &store,
+            "acme",
+            &source,
+            None,
+            None,
+            &location,
+            Some("deadbeef"),
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, REASON_OFFLINE_BASELINE_PERSIST_FAILED);
+        let entry = store
+            .load_known_marketplaces()
+            .marketplaces
+            .get("acme")
+            .cloned()
+            .unwrap();
+        assert_eq!(entry.manifest_name_baseline, None);
+        assert!(entry.extra.get("installLocation").is_none());
+        assert!(entry.extra.get("commitSha").is_none());
+
+        // observed=None 成功 → compose 元数据写入（baseline 保持 None）。
+        let store = InstrumentedStore::new("acme");
+        seed(&store, &source);
+        persist_offline_entry(
+            &store,
+            "acme",
+            &source,
+            None,
+            None,
+            &location,
+            Some("deadbeef"),
+            true,
+            false,
+        )
+        .unwrap();
+        let entry = store
+            .load_known_marketplaces()
+            .marketplaces
+            .get("acme")
+            .cloned()
+            .unwrap();
+        assert_eq!(entry.manifest_name_baseline, None);
+        assert_eq!(
+            entry.extra.get("sentinel").and_then(Value::as_str),
+            Some("keep")
+        );
+        assert!(entry
+            .extra
+            .get("installLocation")
+            .and_then(Value::as_str)
+            .is_some());
+        assert_eq!(
+            entry.extra.get("commitSha").and_then(Value::as_str),
+            Some("deadbeef")
+        );
+        assert_eq!(entry.extra.get("autoUpdate"), Some(&Value::Bool(true)));
+        assert!(entry.extra.contains_key("lastUpdated"));
+    }
+
+    /// #325 五次复审 🔴3：baseline Some 离线条件 RMW——同源+快照基线一致才 compose；基线漂移/异源/写失败
+    /// 均 fail-closed 且不覆盖既有条目。
+    #[test]
+    fn persist_offline_entry_baseline_some_conditional_325() {
+        let tmp = TempDir::new().unwrap();
+        let location = tmp.path().join("marketplace/acme");
+        std::fs::create_dir_all(&location).unwrap();
+        let source = serde_json::json!({"type": "git", "url": "https://github.com/acme/repo.git"});
+        let other_source =
+            serde_json::json!({"type": "git", "url": "https://github.com/other/repo.git"});
+        let seed =
+            |store: &InstrumentedStore, src: &Value, baseline: Option<&str>, sentinel: &str| {
+                let src = src.clone();
+                let baseline = baseline.map(str::to_string);
+                let sentinel = sentinel.to_string();
+                store.update_known_marketplaces(&mut |data| {
+                    data.marketplaces.insert(
+                        "acme".to_string(),
+                        KnownMarketplaceEntry {
+                            source: src.clone(),
+                            manifest_name_baseline: baseline.clone(),
+                            extra: Map::from_iter([(
+                                "sentinel".to_string(),
+                                Value::String(sentinel.clone()),
+                            )]),
+                        },
+                    );
+                });
+            };
+
+        // 成功：快照 Some(acme)，compose 元数据并保留未知键。
+        let store = InstrumentedStore::new("acme");
+        seed(&store, &source, Some("acme"), "keep");
+        persist_offline_entry(
+            &store,
+            "acme",
+            &source,
+            Some("acme"),
+            Some("acme"),
+            &location,
+            Some("deadbeef"),
+            false,
+            false,
+        )
+        .unwrap();
+        let entry = store
+            .load_known_marketplaces()
+            .marketplaces
+            .get("acme")
+            .cloned()
+            .unwrap();
+        assert_eq!(entry.manifest_name_baseline.as_deref(), Some("acme"));
+        assert_eq!(
+            entry.extra.get("sentinel").and_then(Value::as_str),
+            Some("keep")
+        );
+        assert_eq!(
+            entry.extra.get("commitSha").and_then(Value::as_str),
+            Some("deadbeef")
+        );
+
+        // 基线漂移（快照 acme，当前 other）→ conflict 不覆盖。
+        let store = InstrumentedStore::new("acme");
+        seed(&store, &source, Some("other"), "keep");
+        let err = persist_offline_entry(
+            &store,
+            "acme",
+            &source,
+            Some("acme"),
+            Some("acme"),
+            &location,
+            Some("deadbeef"),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, REASON_OFFLINE_BASELINE_PERSIST_FAILED);
+        let entry = store
+            .load_known_marketplaces()
+            .marketplaces
+            .get("acme")
+            .cloned()
+            .unwrap();
+        assert_eq!(entry.manifest_name_baseline.as_deref(), Some("other"));
+        assert!(entry.extra.get("installLocation").is_none());
+
+        // 异源（并发 S2）→ 冲突不覆盖。
+        let store = InstrumentedStore::new("acme");
+        seed(&store, &other_source, Some("acme"), "concurrent");
+        let err = persist_offline_entry(
+            &store,
+            "acme",
+            &source,
+            Some("acme"),
+            Some("acme"),
+            &location,
+            Some("deadbeef"),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, REASON_OFFLINE_BASELINE_PERSIST_FAILED);
+        let entry = store
+            .load_known_marketplaces()
+            .marketplaces
+            .get("acme")
+            .cloned()
+            .unwrap();
+        assert_eq!(entry.source, other_source);
+        assert_eq!(
+            entry.extra.get("sentinel").and_then(Value::as_str),
+            Some("concurrent")
+        );
+        assert!(entry.extra.get("installLocation").is_none());
+
+        // 写失败（丢弃更新）→ 完整条目回读不一致；元数据未改写。
+        let store = InstrumentedStore::new("acme");
+        seed(&store, &source, Some("acme"), "keep");
+        store.set_drop_updates(true);
+        let err = persist_offline_entry(
+            &store,
+            "acme",
+            &source,
+            Some("acme"),
+            Some("acme"),
+            &location,
+            Some("deadbeef"),
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, REASON_OFFLINE_BASELINE_PERSIST_FAILED);
+        let entry = store
+            .load_known_marketplaces()
+            .marketplaces
+            .get("acme")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            entry.extra.get("sentinel").and_then(Value::as_str),
+            Some("keep")
+        );
+        assert!(entry.extra.get("installLocation").is_none());
+        assert!(entry.extra.get("commitSha").is_none());
+    }
+
+    /// #325 五次复审 🟡9：offline persist 前 precheck——路径被替换为 leaf symlink / 清单身份变化均拒绝。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recheck_offline_clone_before_persist_rejects_escape_and_identity_change_325() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let repo = make_marketplace_repo(tmp.path(), "review code");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let url = format!("file://{}", repo.display());
+        let clone_dir = clone_catalog(&home, &url, "acme");
+        assert!(recheck_offline_clone_before_persist(
+            "acme",
+            Some("acme"),
+            Some("acme"),
+            &clone_dir,
+            &home,
+        )
+        .is_ok());
+
+        // 清单身份变化（name 改名，合法数组）→ 拒绝。
+        rewrite_manifest_name(&repo, "acme-v2");
+        let manifest_path = clone_dir.join(".tfrobot-plugin/marketplace.json");
+        std::fs::write(
+            &manifest_path,
+            std::fs::read_to_string(repo.join(".tfrobot-plugin/marketplace.json")).unwrap(),
+        )
+        .unwrap();
+        let err = recheck_offline_clone_before_persist(
+            "acme",
+            Some("acme"),
+            Some("acme"),
+            &clone_dir,
+            &home,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, REASON_OFFLINE_BASELINE_PERSIST_FAILED);
+        assert!(err.1.contains("revalidation failed") || err.1.contains("identity changed"));
+
+        // 路径被替换为叶子 symlink → 守卫拒绝。
+        let other_tmp = TempDir::new().unwrap();
+        let outside_repo = make_marketplace_repo(&other_tmp.path().join("out"), "review code");
+        let home2 = other_tmp.path().join("home");
+        std::fs::create_dir_all(home2.join("marketplace")).unwrap();
+        let clone2 = marketplace_skill_dir(&home2, "acme", &[]);
+        symlink(&outside_repo, &clone2).unwrap();
+        let err = recheck_offline_clone_before_persist(
+            "acme",
+            Some("acme"),
+            Some("acme"),
+            &clone2,
+            &home2,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, REASON_OFFLINE_BASELINE_PERSIST_FAILED);
+        assert!(err.1.contains("escapes SKILL Home"), "{err:?}");
+    }
+
+    /// #325 五次复审 🔴3：baseline Some 下离线 reconcile 遇到并发异源 S2 → 条件 RMW 冲突不覆盖、失败、
+    /// registry 回滚、账本保持 S2。
+    #[tokio::test]
+    async fn reconcile_offline_baseline_some_concurrent_source_not_overwritten_325() {
+        let tmp = TempDir::new().unwrap();
+        let repo = make_marketplace_repo(tmp.path(), "review code");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let url = format!("file://{}", repo.display());
+        clone_catalog(&home, &url, "acme");
+        let store = InstrumentedStore::new("acme");
+        let seed_url = url.clone();
+        store.update_known_marketplaces(&mut |data| {
+            data.marketplaces.insert(
+                "acme".to_string(),
+                KnownMarketplaceEntry {
+                    source: serde_json::json!({"type": "git", "url": seed_url.clone()}),
+                    manifest_name_baseline: Some("acme".to_string()),
+                    extra: Map::from_iter([(
+                        "sentinel".to_string(),
+                        Value::String("keep".to_string()),
+                    )]),
+                },
+            );
+        });
+        let concurrent_source =
+            serde_json::json!({"type": "git", "url": "https://github.com/other/repo.git"});
+        store.inject_before_update(
+            "acme",
+            KnownMarketplaceEntry {
+                source: concurrent_source.clone(),
+                manifest_name_baseline: Some("acme".to_string()),
+                extra: Map::from_iter([(
+                    "sentinel".to_string(),
+                    Value::String("concurrent".to_string()),
+                )]),
+            },
+        );
+        let d = declared(serde_json::json!({
+            "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url}}},
+            "enabledPlugins": {"audit@acme": true}
+        }));
+        let mut reg = SkillRegistry::new();
+        reg.register(mp_ref("sentinel:s", "other", &home));
+        let (logs, subscriber) = capture_subscriber();
+        let r = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default())
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(r.failed, vec!["acme".to_string()], "{r:?}");
+        assert!(
+            r.up_to_date.is_empty() && r.registered_skills.is_empty(),
+            "{r:?}"
+        );
+        assert!(!reg.contains("audit:code-review"));
+        assert!(reg.contains("sentinel:s"));
+        assert!(
+            logs.contents()
+                .contains("marketplace_offline_baseline_persist_failed"),
+            "{}",
+            logs.contents()
+        );
+        let entry = store
+            .load_known_marketplaces()
+            .marketplaces
+            .get("acme")
+            .cloned()
+            .unwrap();
+        assert_eq!(entry.source, concurrent_source, "并发异源不得覆盖");
+        assert_eq!(entry.manifest_name_baseline.as_deref(), Some("acme"));
+        assert_eq!(
+            entry.extra.get("sentinel").and_then(Value::as_str),
+            Some("concurrent")
+        );
+        assert!(
+            entry.extra.get("installLocation").is_none(),
+            "stage 不得经 recorder 改写元数据"
+        );
+    }
+
+    /// #325 五次复审 🔴3：baseline Some 离线元数据写失败（丢弃更新）被完整回读捕获 → 回滚 registry、
+    /// failed、账本元数据未改写。
+    #[tokio::test]
+    async fn reconcile_offline_baseline_some_metadata_write_failure_rolled_back_325() {
+        let tmp = TempDir::new().unwrap();
+        let repo = make_marketplace_repo(tmp.path(), "review code");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let url = format!("file://{}", repo.display());
+        clone_catalog(&home, &url, "acme");
+        let store = InstrumentedStore::new("acme");
+        let seed_url = url.clone();
+        store.update_known_marketplaces(&mut |data| {
+            data.marketplaces.insert(
+                "acme".to_string(),
+                KnownMarketplaceEntry {
+                    source: serde_json::json!({"type": "git", "url": seed_url.clone()}),
+                    manifest_name_baseline: Some("acme".to_string()),
+                    extra: Map::from_iter([(
+                        "sentinel".to_string(),
+                        Value::String("keep".to_string()),
+                    )]),
+                },
+            );
+        });
+        store.set_drop_updates(true);
+        let d = declared(serde_json::json!({
+            "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url}}},
+            "enabledPlugins": {"audit@acme": true}
+        }));
+        let mut reg = SkillRegistry::new();
+        reg.register(mp_ref("sentinel:s", "other", &home));
+        let (logs, subscriber) = capture_subscriber();
+        let r = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default())
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(r.failed, vec!["acme".to_string()], "{r:?}");
+        assert!(
+            r.up_to_date.is_empty() && r.registered_skills.is_empty(),
+            "{r:?}"
+        );
+        assert!(!reg.contains("audit:code-review"), "必须回滚 stage 注册");
+        assert!(reg.contains("sentinel:s"));
+        assert!(
+            logs.contents()
+                .contains("marketplace_offline_baseline_persist_failed"),
+            "{}",
+            logs.contents()
+        );
+        let entry = store
+            .load_known_marketplaces()
+            .marketplaces
+            .get("acme")
+            .cloned()
+            .unwrap();
+        assert_eq!(entry.manifest_name_baseline.as_deref(), Some("acme"));
+        assert_eq!(
+            entry.extra.get("sentinel").and_then(Value::as_str),
+            Some("keep")
+        );
+        assert!(
+            entry.extra.get("installLocation").is_none(),
+            "写失败后账本元数据不得被改写"
+        );
+        assert!(entry.extra.get("commitSha").is_none());
     }
 
     /// #325 四次复审 🔴4：legacy 离线 stage 不传 recorder；并发在 load 后把条目改成异源 → 条件写冲突，

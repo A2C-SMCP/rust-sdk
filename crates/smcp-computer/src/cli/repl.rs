@@ -29,7 +29,7 @@ use super::commands::marketplace::{
 };
 use super::commands::plugin::{
     plugin_disable, plugin_enable_with_paths, plugin_gc, plugin_info, plugin_install, plugin_list,
-    plugin_uninstall, PluginInstallOptions,
+    plugin_uninstall_with_changes, PluginInstallOptions,
 };
 use super::commands::settings::{
     is_emit_key, settings_edit, settings_get, settings_set, settings_show,
@@ -303,7 +303,7 @@ pub async fn dispatch_plugin<S: Session>(comp: &Computer<S>, parts: &[&str]) {
             // 用户/宿主自有 server。
             let non_plugin = comp.non_plugin_declared_bundle_ids(&home, None);
             let mut registry = reg_arc.write().await;
-            let code = plugin_uninstall(
+            let (_code, changed) = plugin_uninstall_with_changes(
                 &mut registry,
                 &home,
                 None,
@@ -315,7 +315,8 @@ pub async fn dispatch_plugin<S: Session>(comp: &Computer<S>, parts: &[&str]) {
             )
             .await;
             drop(registry);
-            if code == EXIT_OK {
+            // 五次复审：Err 但已发生部分变更（mutated=true）也须标脏/广播；零变更 Err/ no-op 不标脏。
+            if changed {
                 comp.mark_skills_dirty();
             }
         }
@@ -614,6 +615,87 @@ mod tests {
         assert!(
             !home.join("marketplace").join(&mp).exists(),
             "拒绝不得留下 clone"
+        );
+    }
+
+    /// #325 五次复审 🔴1：REPL `plugin uninstall` 遇 Err 但 mutated=true（账本写失败前已有变更）→ 必须
+    /// 标脏；零变更 Precondition Err 不标脏。
+    #[tokio::test]
+    async fn repl_plugin_uninstall_mutated_failure_marks_dirty_and_precondition_does_not_325() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let xdg: crate::settings::scope::EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            tmp.path().join("xdg").to_string_lossy().into_owned(),
+        ))
+        .collect();
+        crate::settings::store::update_installed_plugins(
+            |file| {
+                file.account.plugins.insert(
+                    "audit@acme".to_string(),
+                    vec![crate::settings::InstalledPluginRecord::default()],
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins_intent(
+            |file| {
+                file.account
+                    .installed_plugins
+                    .insert("audit@acme".to_string());
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        let lock = home.join("installed_plugins.json.lock");
+        let _ = std::fs::remove_file(&lock);
+        std::fs::create_dir_all(&lock).unwrap();
+        let comp = Computer::new(
+            "c325repl",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_config_env(xdg.clone())
+        .with_blob_cache_root(tmp.path().join("blob"));
+        assert!(!comp.skill_settlement_pending());
+        dispatch_plugin(&comp, &["plugin", "uninstall", "audit@acme"]).await;
+        assert!(
+            comp.skill_settlement_pending(),
+            "Err 但 mutated=true 必须标脏"
+        );
+
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        let home2 = tmp2.path().join("home");
+        std::fs::create_dir_all(&home2).unwrap();
+        let xdg2: crate::settings::scope::EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            tmp2.path().join("xdg").to_string_lossy().into_owned(),
+        ))
+        .collect();
+        let comp2 = Computer::new(
+            "c325repl2",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home2)
+        .with_config_env(xdg2)
+        .with_blob_cache_root(tmp2.path().join("blob"));
+        assert!(!comp2.skill_settlement_pending());
+        dispatch_plugin(&comp2, &["plugin", "uninstall", "bad-id"]).await;
+        assert!(
+            !comp2.skill_settlement_pending(),
+            "零变更 Precondition Err 不得标脏"
         );
     }
 }

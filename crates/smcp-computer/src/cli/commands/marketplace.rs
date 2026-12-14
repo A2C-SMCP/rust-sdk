@@ -575,6 +575,11 @@ fn prune_failure_message(
 /// `non_plugin_bundle_ids`：#139 回收判据「非用户声明」数据源（`origin != plugin` 全集）——MUST 由持有
 /// `Computer` 的调用方经 `Computer::non_plugin_declared_bundle_ids` 供给；空集会连坐用户/宿主自有 server。
 /// `opts.hooks == None` 的路径不停摘，该集未被读取。
+///
+/// # Errors（退出码映射）
+/// 级联卸载失败时退出码 `EXIT_USER_ERROR`；失败 victim 自身与此前 victim 均可能已部分变更——内部
+/// `RemoveMarketplaceFailure::mutated_plugins` 非空时返回 `changed=true`（REPL/调用方据此标脏），零变更
+/// Err 返回 `changed=false`。prune 失败按部分删除 / 已卸载数区分文案并保留账本可重试。
 pub async fn marketplace_remove(
     registry: &mut SkillRegistry,
     home: &Path,
@@ -590,8 +595,9 @@ pub async fn marketplace_remove(
 
 /// [`marketplace_remove`] 的内部细化入口（REPL 标脏用）：返回 `(退出码, 是否已发生本地状态变更)`。
 ///
-/// 级联卸载部分成功 + Err（`RemoveMarketplaceFailure.uninstalled_plugins` 非空）也视为已变更——
-/// 调用方须标脏/广播；全部错误输出共用 `err_flat`（`{"error": message}` 形状不漂移）。
+/// 级联卸载失败但已有变更 + Err（`RemoveMarketplaceFailure.mutated_plugins` 非空——含失败 victim 自身
+/// 部分变更）也视为已变更——调用方须标脏/广播；零变更 Err（Precondition / 首个 victim 无副作用）为
+/// false。全部错误输出共用 `err_flat`（`{"error": message}` 形状不漂移）。
 pub(crate) async fn marketplace_remove_with_changes(
     registry: &mut SkillRegistry,
     home: &Path,
@@ -634,12 +640,12 @@ pub(crate) async fn marketplace_remove_with_changes(
     {
         Ok(o) => o,
         Err(failure) => {
-            let changed = !failure.uninstalled_plugins.is_empty();
+            let changed = !failure.mutated_plugins.is_empty();
             let base = failure.error.to_string();
             let message = if changed {
                 format!(
-                    "{base} ({} plugin(s) already uninstalled)",
-                    failure.uninstalled_plugins.len()
+                    "{base} ({} plugin(s) already changed)",
+                    failure.mutated_plugins.len()
                 )
             } else {
                 base
@@ -2457,5 +2463,95 @@ mod tests {
         assert_eq!(v[1]["name"], json!("b"));
         assert_eq!(v[1]["status"], json!("missing"));
         assert!(v[1].get("skills").is_none(), "missing 行省 skills");
+    }
+
+    /// #325 五次复审 🔴1：CLI 细化入口 `marketplace_remove_with_changes` 在失败但已部分变更
+    /// （独占 clone 已删后账本写失败 → mutated_plugins 非空）返回 changed=true；未知/零变更返回 false。
+    #[tokio::test]
+    async fn remove_with_changes_reports_mutated_failure_and_zero_change_325() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        let mut registry = SkillRegistry::new();
+        let url = build_marketplace_repo(&dir.path().join("repo"), "team-tools");
+        marketplace_add(
+            &mut registry,
+            home,
+            Some(&env),
+            &url,
+            MarketplaceAddOptions {
+                trust: true,
+                json_output: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let ext = home.join("marketplace/.plugins/team-tools/audit");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("keep"), b"x").unwrap();
+        crate::settings::store::update_installed_plugins(
+            |file| {
+                file.account.plugins.insert(
+                    "audit@team-tools".to_string(),
+                    vec![crate::settings::InstalledPluginRecord {
+                        install_path: Some(ext.to_string_lossy().into_owned()),
+                        mcp_servers: Vec::new(),
+                        extra: serde_json::Map::new(),
+                    }],
+                );
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins_intent(
+            |file| {
+                file.account
+                    .installed_plugins
+                    .insert("audit@team-tools".to_string());
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        // 账本锁替换为目录 → clone 已删后账本写失败（mutated=true）。
+        let lock = home.join("installed_plugins.json.lock");
+        let _ = std::fs::remove_file(&lock);
+        std::fs::create_dir_all(&lock).unwrap();
+        let (code, changed) = marketplace_remove_with_changes(
+            &mut registry,
+            home,
+            Some(&env),
+            "team-tools",
+            MarketplaceRemoveOptions {
+                keep_plugins: false,
+                json_output: true,
+                ..Default::default()
+            },
+            &std::collections::HashSet::new(),
+        )
+        .await;
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert!(
+            changed,
+            "Err 且 mutated_plugins 非空必须回报 changed=true（REPL 标脏）"
+        );
+        assert!(!ext.exists(), "部分变更真实发生（clone 已删）");
+
+        // 未知 marketplace（零变更拒绝）→ changed=false。
+        let (code, changed) = marketplace_remove_with_changes(
+            &mut registry,
+            home,
+            Some(&env),
+            "ghost",
+            MarketplaceRemoveOptions {
+                json_output: true,
+                ..Default::default()
+            },
+            &std::collections::HashSet::new(),
+        )
+        .await;
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert!(!changed, "零变更拒绝不得回报 changed");
     }
 }

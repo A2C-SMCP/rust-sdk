@@ -18,7 +18,7 @@
 //! 本模块是 [`crate::settings::reconciler`] 的**兄弟**——reconciler 做 additive-only 对账 + 孤儿
 //! gc/prune（[`crate::settings::reconciler::gc_plugins`]），本模块做**显式单 plugin** 增删启停，写
 //! `installed_plugins.json`（正是 `gc_plugins` 读取的账本）。复用
-//! [`stage_marketplace_skills`]（skill 注册）+ [`locate_plugin_root`](crate::skills::staging)（plugin 根
+//! [`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills)（skill 注册）+ [`locate_plugin_root`](crate::skills::staging)（plugin 根
 //! 定位/clone）+ [`crate::skills::manifest`]（marketplace.json / plugin.json / mcp-servers 解析）。
 //!
 //! ## 与 Python 的设计对齐 / Design alignment（忠实对标 + 习惯化适配）
@@ -32,7 +32,7 @@
 //! `Computer::mount_server_with_scope`、停摘经运行期 `Computer::unmount_server`（**非** durable 的
 //! `Computer::remove_server`；见 [`McpInstallHooks::remove_server`] 契约）。
 //!
-//! 另一差异：Rust [`stage_marketplace_skills`] **失败降级**（返回 `Vec`、不抛），故 skill 注册阶段不触发
+//! 另一差异：Rust [`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills) **失败降级**（返回 `Vec`、不抛），故 skill 注册阶段不触发
 //! 补偿回滚；回滚由 `inject_inputs` / `register_server` 注入回调的失败驱动（与 Python 的回滚路径同语义）。
 //!
 //! ## 边界（文档化，非缺陷）/ Documented boundaries
@@ -76,8 +76,8 @@ use crate::skills::manifest::{
 };
 use crate::skills::registry::{SkillRegistry, SkillSourceConflict};
 use crate::skills::staging::{
-    has_projectable_skill, locate_plugin_root, plugin_skill_container_dirs,
-    refresh_marketplace_working_copy, stage_marketplace_skills, MarketplaceStageOptions,
+    dir_resolves_within, has_projectable_skill, locate_plugin_root, plugin_skill_container_dirs,
+    refresh_marketplace_working_copy, stage_marketplace_skills_checked, MarketplaceStageOptions,
     MarketplaceWorkingCopy, SkillStagingError, DEFAULT_GIT_TIMEOUT,
 };
 
@@ -695,8 +695,18 @@ fn preflight_enable_content(
     existing: &HashMap<BundleId, ServerName>,
 ) -> Result<EnablePreflight, PluginInstallError> {
     // catalog entry 供 skills 覆写目录发现；catalog/manifest 不可读 → 回退 plugin.json。
+    // #325 五次复审 🔴4：catalog / install root 读取前过路径边界守卫（symlink/逃逸 → 不读盘外）。
     let catalog_dir = marketplace_skill_dir(home, marketplace, &[]);
-    let manifest = read_marketplace_manifest(&catalog_dir).ok();
+    let manifest = if dir_resolves_within(&catalog_dir, home) {
+        read_marketplace_manifest(&catalog_dir).ok()
+    } else {
+        tracing::error!(
+            marketplace = %marketplace,
+            plugin = plugin_id,
+            "enable preflight: catalog path escapes SKILL Home or is symlink; ignoring catalog manifest"
+        );
+        None
+    };
     let entry = manifest
         .as_ref()
         .and_then(|m| find_plugin_entry(m, plugin))
@@ -715,6 +725,17 @@ fn preflight_enable_content(
             reasons.push("install_path_missing: record has no installPath".to_string());
             continue;
         };
+        if !dir_resolves_within(root, home) {
+            tracing::error!(
+                plugin = plugin_id,
+                "enable preflight: installPath escapes SKILL Home or is symlink; refusing"
+            );
+            reasons.push(
+                "install_path_outside_home: recorded install root escapes SKILL Home or is symlink"
+                    .to_string(),
+            );
+            continue;
+        }
         if !root.is_dir() {
             reasons.push(format!(
                 "install_path_missing: recorded install root does not exist: {}",
@@ -1147,6 +1168,17 @@ async fn materialize_plugin(
     let (source, commit_sha) = (resolved.source, resolved.commit_sha);
 
     let catalog_dir = marketplace_skill_dir(home, &marketplace, &[]);
+    // #325 五次复审 🔴4：物化入口先守卫 catalog 路径（catalog 自身/中间段 symlink/逃逸 → fail-closed；
+    // 不读盘外清单、不写账本/意图、不注册 SKILL）。
+    if !dir_resolves_within(&catalog_dir, home) {
+        tracing::error!(
+            marketplace = %marketplace,
+            "install: catalog path escapes SKILL Home or is symlink; refusing materialize"
+        );
+        return Err(PluginInstallError::Precondition(format!(
+            "marketplace {marketplace:?} catalog escapes SKILL Home or is symlink"
+        )));
+    }
     if !catalog_dir.is_dir() {
         return Err(PluginInstallError::Precondition(format!(
             "marketplace {marketplace:?} catalog not cloned at {} (run 'marketplace add/refresh' first)",
@@ -1448,8 +1480,8 @@ pub async fn install_plugin(
     clear_uninstalled_marketplace_skill_names(registry, home, env, &want_source, &skill_prefix);
     let _ = take_own_source_conflicts(registry, &want_source, &skill_prefix);
     // skills 注册：catalog（预校验路径）与外部 plugin clone（materialize_plugin）均已刷新 → 此处只登记，
-    // 不再重复 pull；失败降级（返回 Vec、不抛，见 #49）。计数供成功日志。
-    let staged_skills = stage_marketplace_skills(
+    // 不再重复 pull；plugin 级失败降级，但守卫/预检失败（🟡7）fail-closed。
+    let staged_result = stage_marketplace_skills_checked(
         &m.marketplace,
         &m.source,
         registry,
@@ -1463,6 +1495,20 @@ pub async fn install_plugin(
         },
     )
     .await;
+    if let Some(failure) = &staged_result.failure {
+        // 零净写入：registry 恢复 staging 前快照；未写 intent/账本、未挂 server。
+        *registry = snapshot;
+        tracing::error!(
+            marketplace = %m.marketplace,
+            plugin = plugin_id,
+            error = %failure,
+            "install: marketplace staging guard/precondition failed; aborting before intent/ledger writes"
+        );
+        return Err(PluginInstallError::Staging(SkillStagingError(
+            failure.to_string(),
+        )));
+    }
+    let staged_skills = staged_result.registered;
     let source_conflicts = take_own_source_conflicts(registry, &want_source, &skill_prefix);
     if !source_conflicts.is_empty() {
         *registry = snapshot;
@@ -1550,6 +1596,24 @@ pub async fn install_plugin(
 /// scope 卸载，记录即全部移除，照常注销）。server 回收把 retained 记录计入「仍有依赖者」，只有最后一份声明
 /// 该依赖的记录被移除时才回收。
 ///
+/// [`uninstall_plugin_detailed`] 成功结果（#325 五次复审）/ detailed uninstall outcome.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UninstallOutcome {
+    /// 旧 `Ok(true)`（实际移除；`false` = no-op）。
+    pub removed: bool,
+    /// 是否已发生任何本地副作用（clone 删除 / hook 停摘尝试 / 账本或 intent 写入 / SKILL 注销）。
+    pub mutated: bool,
+}
+
+/// [`uninstall_plugin_detailed`] 失败明细：保留公开错误 + 失败前是否已发生部分变更 / detailed failure.
+#[derive(Debug)]
+pub(crate) struct UninstallFailure {
+    /// 公开结构化错误（Display 与 `uninstall_plugin` 完全一致）。
+    pub error: PluginInstallError,
+    /// 失败前是否已发生副作用（调用方据此标脏/广播/`changed=true`）。
+    pub mutated: bool,
+}
+
 /// # Errors
 /// id 非法 / `remove_server` 失败 / 账本写失败 → [`PluginInstallError`]。
 pub async fn uninstall_plugin(
@@ -1560,7 +1624,35 @@ pub async fn uninstall_plugin(
     non_plugin_bundle_ids: &HashSet<BundleId>,
     hooks: Option<&dyn McpInstallHooks>,
 ) -> Result<bool, PluginInstallError> {
-    let (plugin, marketplace) = split_plugin_id(plugin_id)?;
+    match uninstall_plugin_detailed(
+        plugin_id,
+        registry,
+        home,
+        options,
+        non_plugin_bundle_ids,
+        hooks,
+    )
+    .await
+    {
+        Ok(outcome) => Ok(outcome.removed),
+        Err(failure) => Err(failure.error),
+    }
+}
+
+/// [`uninstall_plugin`] 的 crate 内部细化入口：返回 [`UninstallOutcome`] 或携带 `mutated` 的
+/// [`UninstallFailure`]，供 Computer/CLI/REPL/remove_marketplace 在「失败但已部分变更」时标脏/广播。
+pub(crate) async fn uninstall_plugin_detailed(
+    plugin_id: &str,
+    registry: &mut SkillRegistry,
+    home: &Path,
+    options: UninstallOptions<'_>,
+    non_plugin_bundle_ids: &HashSet<BundleId>,
+    hooks: Option<&dyn McpInstallHooks>,
+) -> Result<UninstallOutcome, UninstallFailure> {
+    let (plugin, marketplace) = split_plugin_id(plugin_id).map_err(|error| UninstallFailure {
+        error,
+        mutated: false,
+    })?;
     let marketplace_source = format!("{SOURCE_MARKETPLACE}:{marketplace}");
     let env = options.env;
     let installed = load_installed_plugins(Some(home), env);
@@ -1576,13 +1668,18 @@ pub async fn uninstall_plugin(
                 .contains(plugin_id);
             if dangling {
                 let pid_intent = plugin_id.to_string();
-                update_installed_plugins_intent(
+                if let Err(e) = update_installed_plugins_intent(
                     move |file| {
                         file.account.installed_plugins.shift_remove(&pid_intent);
                     },
                     Some(home),
                     env,
-                )?;
+                ) {
+                    return Err(UninstallFailure {
+                        error: e.into(),
+                        mutated: false,
+                    });
+                }
                 // best-effort 清 user scope 残留旗（存在性守卫：无旗则不触碰文件）。
                 if let Err(e) = clear_enabled_plugin(plugin_id, "user", None, env) {
                     tracing::warn!(plugin = plugin_id, error = %e, "uninstall: clear dangling enabledPlugins failed");
@@ -1604,10 +1701,13 @@ pub async fn uninstall_plugin(
                     plugin = plugin_id,
                     "uninstall: converged dangling install-intent (no ledger record)"
                 );
-                return Ok(true);
+                return Ok(UninstallOutcome {
+                    removed: true,
+                    mutated: true,
+                });
             }
             tracing::info!(plugin = plugin_id, "uninstall: not installed (no-op)");
-            return Ok(false);
+            return Ok(UninstallOutcome::default());
         }
     };
 
@@ -1617,7 +1717,7 @@ pub async fn uninstall_plugin(
     let targeted: Vec<&InstalledPluginRecord> = records.iter().filter(|r| in_scope(r)).collect();
     if targeted.is_empty() {
         tracing::info!(plugin = plugin_id, scope = ?options.scope, "uninstall: no record in scope (no-op)");
-        return Ok(false);
+        return Ok(UninstallOutcome::default());
     }
     let retained: Vec<&InstalledPluginRecord> = records.iter().filter(|r| !in_scope(r)).collect();
 
@@ -1634,6 +1734,7 @@ pub async fn uninstall_plugin(
     });
 
     // 停摘自足：依赖名单在账本记录移除**之前**取得，且仅依赖账本自身字段（与 installPath 树是否删除无关）。
+    let mut mutated = false;
     let mut deps: Vec<BundleId> = Vec::new();
     for rec in &targeted {
         if let Some(ip) = rec.install_path.as_deref().filter(|s| !s.is_empty()) {
@@ -1641,18 +1742,23 @@ pub async fn uninstall_plugin(
                 // #271：只删 plugin 独占外部 clone；共享 catalog 树保留（归 marketplace 级清理）。
                 // #325：删除失败必须在任何 registry 注销 / MCP 停摘 / 账本与 intent 写入之前 fail-closed
                 //（对齐 python `InstallPathRemovalError`；保持账本+intent+skills 不变，可重试）。
-                if remove_plugin_install_path(Path::new(ip), home, &marketplace, &plugin)
-                    == crate::settings::reconciler::InstallPathRemoval::Failed
-                {
-                    tracing::error!(
-                        plugin = %plugin_id,
-                        path = %crate::settings::redaction::sanitize_source_path(ip),
-                        "uninstall: failed to remove exclusive plugin clone; keeping ledger, intent and skills"
-                    );
-                    return Err(PluginInstallError::InstallPathRemovalFailed {
-                        plugin_id: plugin_id.to_string(),
-                        path: crate::settings::redaction::sanitize_source_path(ip),
-                    });
+                match remove_plugin_install_path(Path::new(ip), home, &marketplace, &plugin) {
+                    crate::settings::reconciler::InstallPathRemoval::Removed => mutated = true,
+                    crate::settings::reconciler::InstallPathRemoval::NotExclusive => {}
+                    crate::settings::reconciler::InstallPathRemoval::Failed => {
+                        tracing::error!(
+                            plugin = %plugin_id,
+                            path = %crate::settings::redaction::sanitize_source_path(ip),
+                            "uninstall: failed to remove exclusive plugin clone; keeping ledger, intent and skills"
+                        );
+                        return Err(UninstallFailure {
+                            error: PluginInstallError::InstallPathRemovalFailed {
+                                plugin_id: plugin_id.to_string(),
+                                path: crate::settings::redaction::sanitize_source_path(ip),
+                            },
+                            mutated,
+                        });
+                    }
                 }
             }
         }
@@ -1663,22 +1769,9 @@ pub async fn uninstall_plugin(
         }
     }
 
-    // #275：注销 active **与 orphan**（installed_disabled）条目——按 uninstall 指引换源后，名字须在本进程
-    // 内立即释放，否则后续 install/enable 仍被 registry 守卫拒绝。
-    //
-    // #284（mirror python#262 裁决 A）：拆除按「该 pid 账本记录是否全部移除」门控——指定 scope 卸载且其余
-    // scope 记录仍在（`retained` 非空）时 registry **完全不动**（active + orphan 原样、冲突诊断保留）。判据是
-    // 「有无 retained 记录」而**非**「是否指定了 scope」；否则同进程内技能消失、重启 boot 又按 retained 记录
-    // 重 stage——同一操作前后矛盾。全部记录移除时才连孤儿一并注销（#257 闭环）：disable → uninstall 的残留
-    // 孤儿会被跨 source 守卫当作「先到者」，令后续换源 install/enable 永久失败。
-    if retained.is_empty() {
-        for name in plugin_skill_names_all(registry, &marketplace, &plugin) {
-            registry.unregister(&name);
-        }
-        // 冲突诊断同理：plugin 仍在其他 scope 安装时，本 plugin × 本 source 的冲突仍成立。
-        clear_source_conflicts_for_plugin(registry, &plugin, &marketplace_source);
-    }
-
+    // hooks 停摘移到 ledger/intent 与 registry 注销之前/之后的顺序权衡：hook 可能失败，先处理它并在每次
+    // 调用前置位 mutated（五次复审：失败 victim 也可能已部分变更）；registry 注销移到可失败写入之后以缩小
+    // 部分态窗口。
     if !options.keep_servers {
         if let Some(h) = hooks {
             // #139/§4.9.1-2 回收判据：无其他 plugin 依赖 ∧ 非用户声明。用户/宿主自有 server 永不连坐。
@@ -1698,7 +1791,13 @@ pub async fn uninstall_plugin(
             );
             reclaim.sort();
             for id in &reclaim {
-                h.remove_server(id).await?;
+                mutated = true;
+                if let Err(e) = h.remove_server(id).await {
+                    return Err(UninstallFailure {
+                        error: e.into(),
+                        mutated,
+                    });
+                }
             }
         }
     }
@@ -1721,9 +1820,11 @@ pub async fn uninstall_plugin(
         })
         .collect();
 
+    // 账本写入本身就是副作用（成功即变更；写失败也可能已部分落盘/需要调用方标脏）。
+    mutated = true;
     let pid = plugin_id.to_string();
     let scope_owned = options.scope.map(String::from);
-    let ledger_after = update_installed_plugins(
+    let ledger_after = match update_installed_plugins(
         move |data: &mut InstalledPluginsFile| {
             let plugins = &mut data.account.plugins;
             match &scope_owned {
@@ -1753,18 +1854,47 @@ pub async fn uninstall_plugin(
         },
         Some(home),
         env,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(UninstallFailure {
+                error: e.into(),
+                mutated,
+            })
+        }
+    };
 
     // 该 pid 已无任何 scope 账本记录 → 从全局安装意图 `installedPlugins` 移除（config-first 权威随之收敛）。
     if !ledger_after.account.plugins.contains_key(plugin_id) {
         let pid_intent = plugin_id.to_string();
-        update_installed_plugins_intent(
+        if let Err(e) = update_installed_plugins_intent(
             move |file| {
                 file.account.installed_plugins.shift_remove(&pid_intent);
             },
             Some(home),
             env,
-        )?;
+        ) {
+            return Err(UninstallFailure {
+                error: e.into(),
+                mutated,
+            });
+        }
+    }
+
+    // #275：注销 active **与 orphan**（installed_disabled）条目——按 uninstall 指引换源后，名字须在本进程
+    // 内立即释放，否则后续 install/enable 仍被 registry 守卫拒绝。
+    //
+    // #284（mirror python#262 裁决 A）：拆除按「该 pid 账本记录是否全部移除」门控——指定 scope 卸载且其余
+    // scope 记录仍在（`retained` 非空）时 registry **完全不动**（active + orphan 原样、冲突诊断保留）。判据是
+    // 「有无 retained 记录」而**非**「是否指定了 scope」；否则同进程内技能消失、重启 boot 又按 retained 记录
+    // 重 stage——同一操作前后矛盾。全部记录移除时才连孤儿一并注销（#257 闭环）：disable → uninstall 的残留
+    // 孤儿会被跨 source 守卫当作「先到者」，令后续换源 install/enable 永久失败。
+    if retained.is_empty() {
+        for name in plugin_skill_names_all(registry, &marketplace, &plugin) {
+            registry.unregister(&name);
+        }
+        // 冲突诊断同理：plugin 仍在其他 scope 安装时，本 plugin × 本 source 的冲突仍成立。
+        clear_source_conflicts_for_plugin(registry, &plugin, &marketplace_source);
     }
 
     // 清 targeted scope 的 `enabledPlugins[id]` 残留旗（best-effort：清理性，失败不回退已完成的卸载）。
@@ -1780,7 +1910,10 @@ pub async fn uninstall_plugin(
     }
 
     tracing::info!(plugin = plugin_id, "uninstalled plugin");
-    Ok(true)
+    Ok(UninstallOutcome {
+        removed: true,
+        mutated: true,
+    })
 }
 
 /// 禁用单个 plugin = 整 plugin 下线（§4.3 决策 #6）/ Disable = take the whole plugin offline。
@@ -2008,7 +2141,7 @@ pub(crate) async fn enable_plugin_with_reclaim(
     let snapshot = registry.clone();
     clear_uninstalled_marketplace_skill_names(registry, home, env, &want_source, &skill_prefix);
     let _ = take_own_source_conflicts(registry, &want_source, &skill_prefix);
-    let staged = stage_marketplace_skills(
+    let staged_result = stage_marketplace_skills_checked(
         &marketplace,
         &source,
         registry,
@@ -2022,6 +2155,14 @@ pub(crate) async fn enable_plugin_with_reclaim(
         },
     )
     .await;
+    if let Some(failure) = &staged_result.failure {
+        *registry = snapshot;
+        restore_enabled_plugin(plugin_id, scope, options.project_path, env, prior_enabled);
+        let retained = retained_after_write_failure();
+        let err = PluginInstallError::Staging(SkillStagingError(failure.to_string()));
+        return Err(wrap_enable_failure(err, plugin_id, scope, retained));
+    }
+    let staged = staged_result.registered;
     let source_conflicts = take_own_source_conflicts(registry, &want_source, &skill_prefix);
     if !source_conflicts.is_empty() {
         // registry 回填 staging 前快照；raw 无条件恢复调用前原值（absent → 删键 / false / true 精确回写）。
@@ -2245,7 +2386,7 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::settings::store::{installed_plugins_path, update_known_marketplaces};
-    use crate::skills::staging::stage_marketplace_skills_unguarded;
+    use crate::skills::staging::{stage_marketplace_skills, stage_marketplace_skills_unguarded};
     use tracing::instrument::WithSubscriber;
 
     /// tracing 捕获器（断言失败日志不泄露凭据形态 installPath）。
@@ -3820,6 +3961,10 @@ mod tests {
         .expect_err("删除失败必须返回 Err");
         let logs_text = logs.contents();
         assert!(
+            logs_text.contains("failed to remove exclusive plugin clone"),
+            "日志必须实际命中目标消息: {logs_text}"
+        );
+        assert!(
             !logs_text.contains("SECRET") && !logs_text.contains("pw@host"),
             "失败日志不得回显凭据形态 installPath: {logs_text}"
         );
@@ -4681,7 +4826,7 @@ mod tests {
         .unwrap();
         let good_root = PathBuf::from(rec.install_path.unwrap());
         let good_s = good_root.to_string_lossy().into_owned();
-        let missing_s = tmp.path().join("gone").to_string_lossy().into_owned();
+        let missing_s = home.join("gone").to_string_lossy().into_owned();
         // 追加一条 install_path 缺失的 project 记录：账本多记录、部分缺失。
         {
             let missing_s = missing_s.clone();
@@ -5153,7 +5298,7 @@ mod tests {
         .await
         .unwrap();
         let root = PathBuf::from(rec.install_path.unwrap());
-        let alt = tmp.path().join("alt-root");
+        let alt = home.join("alt-root");
         fs::create_dir_all(alt.join("skills/code-review")).unwrap();
         fs::copy(
             root.join("skills/code-review/SKILL.md"),
@@ -8636,5 +8781,307 @@ mod tests {
             catalog_head,
             "改名拒绝不得推进 catalog"
         );
+    }
+
+    /// #325 五次复审 🔴4：catalog 叶子 symlink 与整个 marketplace 目录 symlink 逃逸 → install_plugin
+    /// 入口 fail-closed（Precondition），零账本/意图/SKILL/.plugins 写入，盘外 catalog 不变。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_plugin_rejects_symlinked_catalog_and_marketplace_home_fail_closed_325() {
+        use std::os::unix::fs::symlink;
+        for whole_marketplace_home in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let repo = tmp.path().join("repo");
+            let source = build_source_repo_with_servers(&repo, &[]);
+            let url = source["url"].as_str().unwrap().to_string();
+            let home = tmp.path().join("home");
+            fs::create_dir_all(home.join("marketplace")).unwrap();
+            let cfg_home = tmp.path().join("cfg");
+            fs::create_dir_all(&cfg_home).unwrap();
+            let env: EnvMap = std::iter::once((
+                "XDG_CONFIG_HOME".to_string(),
+                cfg_home.to_string_lossy().into_owned(),
+            ))
+            .collect();
+            let outside_root = tmp.path().join("outside");
+            let outside_clone = if whole_marketplace_home {
+                outside_root.join("marketplace/acme")
+            } else {
+                outside_root.join("acme")
+            };
+            fs::create_dir_all(outside_clone.parent().unwrap()).unwrap();
+            git(
+                &["clone", "-q", &url, outside_clone.to_str().unwrap()],
+                tmp.path(),
+            );
+            let manifest_before =
+                fs::read_to_string(outside_clone.join(".tfrobot-plugin/marketplace.json")).unwrap();
+            if whole_marketplace_home {
+                fs::remove_dir_all(home.join("marketplace")).unwrap();
+                symlink(outside_root.join("marketplace"), home.join("marketplace")).unwrap();
+            } else {
+                symlink(&outside_clone, home.join("marketplace/acme")).unwrap();
+            }
+            let source_for_ledger = source.clone();
+            update_known_marketplaces(
+                move |file| {
+                    file.account.marketplaces.insert(
+                        "acme".to_string(),
+                        crate::settings::reconciler::KnownMarketplaceEntry {
+                            manifest_name_baseline: None,
+                            source: source_for_ledger.clone(),
+                            extra: Map::new(),
+                        },
+                    );
+                },
+                Some(&home),
+                Some(&env),
+            )
+            .unwrap();
+            let mut reg = SkillRegistry::new();
+            let err = install_plugin(
+                "audit@acme",
+                &mut reg,
+                &home,
+                InstallOptions {
+                    env: Some(&env),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect_err("catalog 路径 symlink 逃逸必须 fail-closed");
+            let case = if whole_marketplace_home {
+                "marketplace-home"
+            } else {
+                "catalog-leaf"
+            };
+            assert!(
+                matches!(
+                    &err,
+                    PluginInstallError::Precondition(msg)
+                        if msg.contains("escapes SKILL Home or is symlink")
+                ),
+                "{case}: {err:?}"
+            );
+            assert!(reg.is_empty(), "{case}: 不得注册 SKILL");
+            assert!(
+                ledger_records(&home, &env, "audit@acme").is_empty(),
+                "{case}: 不得写账本"
+            );
+            assert!(
+                !load_installed_plugins_intent(Some(&home), Some(&env))
+                    .account
+                    .installed_plugins
+                    .contains("audit@acme"),
+                "{case}: 不得写 install intent"
+            );
+            assert_eq!(
+                fs::read_to_string(outside_clone.join(".tfrobot-plugin/marketplace.json")).unwrap(),
+                manifest_before,
+                "{case}: 盘外 catalog 不得改动"
+            );
+            if whole_marketplace_home {
+                assert!(!outside_root.join("marketplace/.plugins").exists());
+            } else {
+                assert!(!home.join("marketplace/.plugins").exists());
+            }
+        }
+    }
+
+    /// #325 五次复审 🔴1：uninstall 细化入口在 hook 失败 / 账本写失败 / intent 写失败时均报告
+    /// `mutated=true`（失败前已发生副作用），且状态与失败阶段一致。
+    #[tokio::test]
+    async fn uninstall_detailed_hook_and_write_failures_report_mutated_325() {
+        let make_env = |tmp: &TempDir| -> EnvMap {
+            let cfg = tmp.path().join("cfg");
+            fs::create_dir_all(&cfg).unwrap();
+            std::iter::once((
+                "XDG_CONFIG_HOME".to_string(),
+                cfg.to_string_lossy().into_owned(),
+            ))
+            .collect()
+        };
+        let seed = |home: &Path, env: &EnvMap, install_path: Option<&Path>, bundled: &[&str]| {
+            let install_path = install_path.map(|p| p.to_string_lossy().into_owned());
+            let mcp_servers: Vec<BundleId> = bundled
+                .iter()
+                .map(|s| BundleId::try_from((*s).to_string()).unwrap())
+                .collect();
+            update_installed_plugins(
+                move |file| {
+                    file.account.plugins.insert(
+                        "audit@acme".to_string(),
+                        vec![InstalledPluginRecord {
+                            install_path: install_path.clone(),
+                            mcp_servers: mcp_servers.clone(),
+                            extra: Map::new(),
+                        }],
+                    );
+                },
+                Some(home),
+                Some(env),
+            )
+            .unwrap();
+            update_installed_plugins_intent(
+                |file| {
+                    file.account
+                        .installed_plugins
+                        .insert("audit@acme".to_string());
+                },
+                Some(home),
+                Some(env),
+            )
+            .unwrap();
+        };
+        let register_skill = |reg: &mut SkillRegistry, home: &Path| {
+            reg.register(smcp::A2CSkillRef {
+                name: "audit:code-review".to_string(),
+                source: "marketplace:acme".to_string(),
+                uri: None,
+                path: home.to_string_lossy().into_owned(),
+                description: "d".to_string(),
+                license: None,
+                compatibility: None,
+                allowed_tools: None,
+                tags: None,
+                version: None,
+                skill_metadata: None,
+            });
+        };
+
+        // A. McpHookError：独占 clone 已删 + hook 停摘失败 → mutated=true；账本/intent/skills 保留。
+        {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            fs::create_dir_all(&home).unwrap();
+            let env = make_env(&tmp);
+            let ext = home.join("marketplace/.plugins/acme/audit");
+            fs::create_dir_all(&ext).unwrap();
+            fs::write(ext.join("keep"), b"x").unwrap();
+            seed(&home, &env, Some(&ext), &["audit-mcp"]);
+            let mut reg = SkillRegistry::new();
+            register_skill(&mut reg, &home);
+            let hooks = RecordingHooks::new().failing_remove("audit-mcp");
+            let failure = uninstall_plugin_detailed(
+                "audit@acme",
+                &mut reg,
+                &home,
+                UninstallOptions {
+                    env: Some(&env),
+                    ..Default::default()
+                },
+                &HashSet::new(),
+                Some(&hooks),
+            )
+            .await
+            .expect_err("hook 失败必须 Err");
+            assert!(
+                matches!(failure.error, PluginInstallError::Hook(_)),
+                "{:?}",
+                failure.error
+            );
+            assert!(failure.mutated, "clone 删除/停摘尝试后失败必须标记 mutated");
+            assert!(!ext.exists(), "部分变更真实发生（clone 已删）");
+            assert_eq!(
+                *hooks.removed.lock().unwrap(),
+                vec!["audit-mcp".to_string()],
+                "停摘已尝试"
+            );
+            assert_eq!(ledger_records(&home, &env, "audit@acme").len(), 1);
+            assert!(load_installed_plugins_intent(Some(&home), Some(&env))
+                .account
+                .installed_plugins
+                .contains("audit@acme"));
+            assert!(
+                reg.contains("audit:code-review"),
+                "账本/意图失败前不注销 SKILL"
+            );
+        }
+
+        // B. 账本写失败：clone 已删、账本锁不可用 → Err(Store) + mutated=true；账本/intent/skills 保留。
+        {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            fs::create_dir_all(&home).unwrap();
+            let env = make_env(&tmp);
+            let ext = home.join("marketplace/.plugins/acme/audit");
+            fs::create_dir_all(&ext).unwrap();
+            fs::write(ext.join("keep"), b"x").unwrap();
+            seed(&home, &env, Some(&ext), &[]);
+            let mut reg = SkillRegistry::new();
+            register_skill(&mut reg, &home);
+            let lock = home.join("installed_plugins.json.lock");
+            let _ = fs::remove_file(&lock);
+            fs::create_dir_all(&lock).unwrap();
+            let failure = uninstall_plugin_detailed(
+                "audit@acme",
+                &mut reg,
+                &home,
+                UninstallOptions {
+                    env: Some(&env),
+                    ..Default::default()
+                },
+                &HashSet::new(),
+                None,
+            )
+            .await
+            .expect_err("账本写失败必须 Err");
+            assert!(
+                matches!(failure.error, PluginInstallError::Store(_)),
+                "{:?}",
+                failure.error
+            );
+            assert!(failure.mutated, "clone 已删后账本写失败必须 mutated");
+            assert!(!ext.exists());
+            assert_eq!(ledger_records(&home, &env, "audit@acme").len(), 1);
+            assert!(load_installed_plugins_intent(Some(&home), Some(&env))
+                .account
+                .installed_plugins
+                .contains("audit@acme"));
+            assert!(reg.contains("audit:code-review"));
+        }
+
+        // C. intent 写失败：账本已移除、intent 锁不可用 → Err(Store) + mutated=true；SKILL 尚未注销。
+        {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            fs::create_dir_all(&home).unwrap();
+            let env = make_env(&tmp);
+            seed(&home, &env, None, &[]);
+            let mut reg = SkillRegistry::new();
+            register_skill(&mut reg, &home);
+            let lock = home.join("installed_plugins_intent.json.lock");
+            let _ = fs::remove_file(&lock);
+            fs::create_dir_all(&lock).unwrap();
+            let failure = uninstall_plugin_detailed(
+                "audit@acme",
+                &mut reg,
+                &home,
+                UninstallOptions {
+                    env: Some(&env),
+                    ..Default::default()
+                },
+                &HashSet::new(),
+                None,
+            )
+            .await
+            .expect_err("intent 写失败必须 Err");
+            assert!(
+                matches!(failure.error, PluginInstallError::Store(_)),
+                "{:?}",
+                failure.error
+            );
+            assert!(failure.mutated);
+            assert!(ledger_records(&home, &env, "audit@acme").is_empty());
+            assert!(load_installed_plugins_intent(Some(&home), Some(&env))
+                .account
+                .installed_plugins
+                .contains("audit@acme"));
+            assert!(
+                reg.contains("audit:code-review"),
+                "intent 失败必须在注销 SKILL 之前（窗口收窄）"
+            );
+        }
     }
 }

@@ -21,6 +21,16 @@ use smcp_computer::settings::InstalledPluginRecord;
 mod cli_binary;
 use cli_binary::{build_relative_source_repo, json_stdout, run_binary};
 
+/// 当前进程是否为 root（root 会绕过 0555 目录权限，使 chmod 注入的 IO 失败失效）。
+fn running_as_root() -> bool {
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .is_some_and(|s| s.trim() == "0")
+}
+
 fn seed_installed(skill_home: &Path, pid: &str, install_path: &Path) {
     let pid = pid.to_string();
     let install_path = install_path.to_string_lossy().into_owned();
@@ -52,6 +62,13 @@ fn seed_installed(skill_home: &Path, pid: &str, install_path: &Path) {
 
 #[test]
 fn marketplace_remove_partial_prune_keep_plugins_json_reports_partial_325() {
+    if running_as_root() {
+        eprintln!(
+            "skipping marketplace_remove_partial_prune_keep_plugins_json_reports_partial_325: \
+             root bypasses chmod 0555 IO-failure injection"
+        );
+        return;
+    }
     let dir = tempdir().unwrap();
     let home = dir.path();
     let skill_home = home.join("skill-home");

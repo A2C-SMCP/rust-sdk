@@ -1286,6 +1286,19 @@ impl SkillGovernanceStore for FileSkillGovernanceStore {
         }
     }
 
+    fn try_remove_installed_plugin(
+        &self,
+        pid: &str,
+    ) -> Result<(), crate::settings::store::SettingsStoreError> {
+        let drop_pid = pid.to_string();
+        update_installed_plugins_checked_strict(Some(&self.home), self.env(), |file| {
+            let removed = file.account.plugins.shift_remove(&drop_pid).is_some();
+            // 仅当确有条目被移除时写盘；pid 本就不存在时严格读已确认账本可解析且不含该 pid。
+            (removed, removed)
+        })?;
+        Ok(())
+    }
+
     fn load_installed_plugins_intent(&self) -> InstalledPluginsIntent {
         load_installed_plugins_intent(Some(&self.home), self.env()).account
     }

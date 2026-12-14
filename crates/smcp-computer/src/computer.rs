@@ -1525,10 +1525,11 @@ impl<S: Session> Computer<S> {
     /// **调用契约（无虚假 bump）**：仅在 mutator **成功且确有内容变更**的路径调用——`add_marketplace` 对
     /// 同名异源 / 未知等目标返 `Err`、**同源重复 add 幂等返回 `changed=false`**（调用方据此跳过本函数）、
     /// `remove_marketplace` 对未知目标返 `Err`、`install_plugin` 成功即真实（重）物化账本、
-    /// `uninstall_plugin` 仅在 `Ok(true)`（确有移除）调用，故成功即真变，无需再门控。
-    /// 这与 `enable/disable_plugin` **刻意**用 `changed` 门控（#115 R1：re-enable 已启用者是返 `Ok` 的**真 no-op**、
-    /// 须避免虚假 bump）的差异**是有意的**——install/uninstall/add/remove 的成功语义本身已排除 no-op。§12 R2：
-    /// config ⊥ capability——bundled server 重挂的能力变化由 MCP start/stop 各自 bump capability，与此正交。
+    /// `uninstall_plugin` 仅在 `Ok(true)` 或 `Err(mutated)`（失败前已发生部分变更）调用；零变更 `Err`
+    /// （Precondition / 首个根删除失败）不 bump。这与 `enable/disable_plugin` **刻意**用 `changed` 门控
+    /// （#115 R1：re-enable 已启用者是返 `Ok` 的**真 no-op**、须避免虚假 bump）的差异**是有意的**——
+    /// install/uninstall/add/remove 的成功语义本身已排除 no-op。§12 R2：config ⊥ capability——bundled
+    /// server 重挂的能力变化由 MCP start/stop 各自 bump capability，与此正交。
     async fn emit_governance_config_change(&self) {
         self.bump_config_revision();
         let _ = self.emit_update_config().await;
@@ -1617,7 +1618,10 @@ impl<S: Session> Computer<S> {
     /// trust 撤销（user-scope）由产品 client 自理。`hooks` 提供 `remove_server` 供级联卸载摘除 bundled server。
     ///
     /// # Errors
-    /// 未知 marketplace → [`GovernanceError::UnknownMarketplace`]。
+    /// 未知 marketplace → [`GovernanceError::UnknownMarketplace`]。级联卸载或 prune 失败时返回
+    /// `Err`，但**失败 victim 自身与此前 victim 均可能已部分变更**（独占 clone 已删 / hook 停摘已尝试 /
+    /// 账本/intent 已写；内部 `RemoveMarketplaceFailure::mutated_plugins` 非空时本方法已标脏并广播
+    /// `update_config`；零变更 Err 不广播）。已发生的变更不回滚，重试 remove 可收敛。
     pub async fn remove_marketplace(
         &self,
         name: &str,
@@ -1655,11 +1659,18 @@ impl<S: Session> Computer<S> {
                     self.emit_governance_config_change().await;
                 }
             }
-            Err(failure) if !failure.uninstalled_plugins.is_empty() => {
+            Err(failure) if !failure.mutated_plugins.is_empty() => {
                 self.mark_skills_dirty();
                 self.emit_governance_config_change().await;
             }
-            Err(_) => {}
+            Err(failure) => {
+                if !failure.uninstalled_plugins.is_empty() {
+                    tracing::info!(
+                        uninstalled = failure.uninstalled_plugins.len(),
+                        "remove_marketplace failed without local mutations"
+                    );
+                }
+            }
         }
         match res {
             Ok((outcome, _)) => Ok(outcome),
@@ -1989,7 +2000,7 @@ impl<S: Session> Computer<S> {
             self.non_plugin_declared_bundle_ids(&home, options.env.or_else(|| self.config_env()));
         let res = {
             let mut reg = self.skill_registry.write().await;
-            crate::settings::installer::uninstall_plugin(
+            crate::settings::installer::uninstall_plugin_detailed(
                 plugin_id,
                 &mut reg,
                 &home,
@@ -1999,11 +2010,21 @@ impl<S: Session> Computer<S> {
             )
             .await
         };
-        if matches!(res, Ok(true)) {
+        // 五次复审：Ok(true) 或 Err 但已发生部分变更（mutated：独占 clone 已删 / hook 停摘尝试 / 账本或
+        // intent 写入 / SKILL 注销）都须标脏 + 广播；零变更 Err（Precondition / 首个 InstallPathRemovalFailed）
+        // 不广播。
+        let mutated = match &res {
+            Ok(outcome) => outcome.mutated,
+            Err(failure) => failure.mutated,
+        };
+        if mutated {
             self.mark_skills_dirty();
             self.emit_governance_config_change().await;
         }
-        res
+        match res {
+            Ok(outcome) => Ok(outcome.removed),
+            Err(failure) => Err(failure.error),
+        }
     }
 
     /// #275：把「同裸名 plugin 多 marketplace 已装」与「SKILL 源冲突」写入 Governance 诊断。
@@ -14919,5 +14940,169 @@ mod tests {
             "排队 4 项应全部以 gate 关闭失败"
         );
         assert_eq!(computer.mcp_start_gate.in_flight(), 0);
+    }
+
+    struct FailUninstallHooks {
+        attempted: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl McpInstallHooks for FailUninstallHooks {
+        fn existing_servers(
+            &self,
+        ) -> std::collections::HashMap<
+            crate::mcp_clients::model::BundleId,
+            crate::mcp_clients::model::ServerName,
+        > {
+            std::collections::HashMap::new()
+        }
+
+        async fn register_server(
+            &self,
+            _cfg: crate::mcp_clients::model::MCPServerConfig,
+        ) -> Result<(), crate::settings::installer::McpHookError> {
+            Ok(())
+        }
+
+        async fn remove_server(
+            &self,
+            id: &crate::mcp_clients::model::BundleId,
+        ) -> Result<(), crate::settings::installer::McpHookError> {
+            self.attempted.lock().unwrap().push(id.as_str().to_string());
+            Err(crate::settings::installer::McpHookError(format!(
+                "remove boom {}",
+                id.as_str()
+            )))
+        }
+    }
+
+    /// #325 五次复审 🔴1：Computer::uninstall_plugin 失败但已有部分变更（clone 已删/hook 停摘尝试）→
+    /// 返回 Err 仍须标脏 + bump config revision；零变更 Precondition Err 不标脏/不广播。
+    #[tokio::test]
+    async fn computer_uninstall_plugin_mutated_error_marks_dirty_and_precondition_does_not_325() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let xdg: EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            tmp.path().join("xdg").to_string_lossy().into_owned(),
+        ))
+        .collect();
+        let computer = Computer::new("c325u", SilentSession::new("s"), None, None, false, false)
+            .with_skill_home(home.clone())
+            .with_blob_cache_root(tmp.path().join("blob"))
+            .with_config_env(xdg);
+        let ext = home.join("marketplace/.plugins/acme/audit");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("keep"), b"x").unwrap();
+        crate::settings::store::update_installed_plugins(
+            |file| {
+                file.account.plugins.insert(
+                    "audit@acme".to_string(),
+                    vec![crate::settings::InstalledPluginRecord {
+                        install_path: Some(ext.to_string_lossy().into_owned()),
+                        mcp_servers: vec![crate::mcp_clients::model::BundleId::try_from(
+                            "audit-mcp".to_string(),
+                        )
+                        .unwrap()],
+                        extra: serde_json::Map::new(),
+                    }],
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins_intent(
+            |file| {
+                file.account
+                    .installed_plugins
+                    .insert("audit@acme".to_string());
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        computer
+            .skill_registry_arc()
+            .write()
+            .await
+            .register(A2CSkillRef {
+                name: "audit:code-review".to_string(),
+                source: "marketplace:acme".to_string(),
+                uri: None,
+                path: ext.to_string_lossy().into_owned(),
+                description: "d".to_string(),
+                license: None,
+                compatibility: None,
+                allowed_tools: None,
+                tags: None,
+                version: None,
+                skill_metadata: None,
+            });
+        assert!(!computer.skill_settlement_pending());
+        let rev_before = computer.config_revision();
+        let hooks = FailUninstallHooks {
+            attempted: std::sync::Mutex::new(Vec::new()),
+        };
+        let err = computer
+            .uninstall_plugin("audit@acme", UninstallOptions::default(), Some(&hooks))
+            .await
+            .expect_err("hook 失败必须 Err");
+        assert!(matches!(err, PluginInstallError::Hook(_)), "{err:?}");
+        assert!(
+            computer.skill_settlement_pending(),
+            "Err 但已发生部分变更必须标脏"
+        );
+        assert!(
+            computer.config_revision() > rev_before,
+            "Err 但已发生部分变更必须 bump config revision（广播）"
+        );
+        assert!(!ext.exists(), "clone 已删（真实部分变更）");
+        assert_eq!(
+            *hooks.attempted.lock().unwrap(),
+            vec!["audit-mcp".to_string()]
+        );
+        assert!(
+            crate::settings::load_installed_plugins(Some(&home), None)
+                .account
+                .plugins
+                .contains_key("audit@acme"),
+            "失败阶段账本保留"
+        );
+        assert!(
+            computer
+                .skill_registry_arc()
+                .read()
+                .await
+                .contains("audit:code-review"),
+            "失败阶段 SKILL 保留"
+        );
+
+        // 零变更 Precondition Err：不标脏、不 bump config revision。
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        let home2 = tmp2.path().join("home");
+        std::fs::create_dir_all(&home2).unwrap();
+        let xdg2: EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            tmp2.path().join("xdg").to_string_lossy().into_owned(),
+        ))
+        .collect();
+        let computer2 = Computer::new("c325u2", SilentSession::new("s"), None, None, false, false)
+            .with_skill_home(home2)
+            .with_blob_cache_root(tmp2.path().join("blob"))
+            .with_config_env(xdg2);
+        assert!(!computer2.skill_settlement_pending());
+        let rev2 = computer2.config_revision();
+        let err = computer2
+            .uninstall_plugin("bad-id", UninstallOptions::default(), None)
+            .await
+            .expect_err("非法 id 必须 Precondition Err");
+        assert!(
+            matches!(err, PluginInstallError::Precondition(_)),
+            "{err:?}"
+        );
+        assert!(!computer2.skill_settlement_pending(), "零变更 Err 不得标脏");
+        assert_eq!(computer2.config_revision(), rev2, "零变更 Err 不得广播");
     }
 }

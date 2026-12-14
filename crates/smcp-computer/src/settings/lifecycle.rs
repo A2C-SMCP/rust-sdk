@@ -32,7 +32,7 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::settings::installer::{
-    uninstall_plugin, McpInstallHooks, PluginInstallError, UninstallOptions,
+    uninstall_plugin_detailed, McpInstallHooks, PluginInstallError, UninstallOptions,
 };
 use crate::settings::policy::resolve_policy_settings;
 use crate::settings::reconciler::{
@@ -722,7 +722,8 @@ pub async fn add_marketplace(
                     plugin_filter: None,
                 },
             )
-            .await;
+            .await
+            .registered;
             committed.discard_trash();
             Ok(MarketplaceAddOutcome {
                 name,
@@ -758,7 +759,8 @@ pub async fn add_marketplace(
                     plugin_filter: None,
                 },
             )
-            .await;
+            .await
+            .registered;
             committed.discard_trash();
             Ok(MarketplaceAddOutcome {
                 name,
@@ -932,8 +934,9 @@ pub async fn refresh_marketplaces(
 /// victim 不回滚（磁盘与账本保持一致），后续 victim 不再尝试。
 ///
 /// 除 `InstallPathRemovalFailed` 外的 Err（如 `McpHookError` / 账本写错）同样可能在失败前已有前序
-/// victim 级联卸载成功——已发生的 plugin 级变更不回滚，错误返回后重试 remove 可收敛（内部入口
-/// `remove_marketplace_detailed` 的 `RemoveMarketplaceFailure::uninstalled_plugins` 携带该信息供
+/// victim 级联卸载成功，**且失败 victim 自身也可能已部分变更**（独占 clone 已删 / hook 停摘尝试 /
+/// 账本或 intent 写入等）——已发生的 plugin 级变更不回滚，错误返回后重试 remove 可收敛（内部入口
+/// `remove_marketplace_detailed` 的 `RemoveMarketplaceFailure::mutated_plugins` 携带该信息供
 /// Computer/REPL/CLI 标脏与文案）。
 pub async fn remove_marketplace(
     registry: &mut SkillRegistry,
@@ -951,19 +954,23 @@ pub async fn remove_marketplace(
     }
 }
 
-/// `remove_marketplace_detailed` 的失败明细（四次复审）：保留公开错误 + 失败前已成功卸载的 victim，
-/// 供 Computer/REPL/CLI 在级联部分成功 + Err 时标脏/广播与文案计数（公开签名不变）。
+/// `remove_marketplace_detailed` 的失败明细（四次复审 + 五次复审 mutated）：保留公开错误 + 失败前已成功
+/// 卸载的 victim + 已发生任何部分变更的 victim（含失败 victim 自身 mutated），供 Computer/REPL/CLI 标脏/
+/// 广播与文案计数（公开签名不变）。
 #[derive(Debug)]
 pub(crate) struct RemoveMarketplaceFailure {
     /// 公开结构化错误。
     pub error: GovernanceError,
-    /// 失败前已成功卸载的 plugin id（非空 = 级联部分成功，需要标脏/广播；重试可收敛）。
+    /// 失败前已成功卸载的 plugin id。
     pub uninstalled_plugins: Vec<String>,
+    /// 失败前已发生任意本地变更的 plugin id（成功卸载的 + 失败但 mutated 的 victim）。
+    pub mutated_plugins: Vec<String>,
 }
 
 /// [`remove_marketplace`] 的 crate 内部细化入口：成功返回公开 outcome + 部分 prune 的 marketplace 名列表
 /// （clone 已删、外部树失败；SKILL 已注销、账本保留）；失败返回 [`RemoveMarketplaceFailure`]（含已卸载
 /// 的 victim 明细）。
+#[allow(clippy::result_large_err)]
 pub(crate) async fn remove_marketplace_detailed(
     registry: &mut SkillRegistry,
     home: &Path,
@@ -976,11 +983,13 @@ pub(crate) async fn remove_marketplace_detailed(
         return Err(RemoveMarketplaceFailure {
             error: GovernanceError::UnknownMarketplace(untrusted_name_for_display(name)),
             uninstalled_plugins: Vec::new(),
+            mutated_plugins: Vec::new(),
         });
     }
 
     let valid_name = is_valid_marketplace_name(name);
     let mut uninstalled: Vec<String> = Vec::new();
+    let mut mutated_plugins: Vec<String> = Vec::new();
     if !params.keep_plugins && valid_name {
         let suffix = format!("@{name}");
         let installed = load_installed_plugins(Some(home), env).account;
@@ -996,9 +1005,9 @@ pub(crate) async fn remove_marketplace_detailed(
         // 宿主自有 server，#139「永不连坐」）。
         for pid in &victims {
             // 二次复审：级联卸载遇任何 Err 立即 fail-closed 返回（不进入 prune；marketplace 账本/SKILL
-            // 保留）。已成功卸载的前序 victim 不回滚；后序 victim 不再尝试。四次复审：错误携带已成功
-            // 卸载明细，供调用方标脏/广播与文案。
-            match uninstall_plugin(
+            // 保留）。已成功卸载的前序 victim 不回滚；后序 victim 不再尝试。四次/五次复审：错误携带已
+            // 成功卸载 + 已部分变更（含失败 victim 自身 mutated）明细，供调用方标脏/广播与文案。
+            match uninstall_plugin_detailed(
                 pid,
                 registry,
                 home,
@@ -1012,12 +1021,22 @@ pub(crate) async fn remove_marketplace_detailed(
             )
             .await
             {
-                Ok(true) => uninstalled.push(pid.clone()),
-                Ok(false) => {}
-                Err(e) => {
+                Ok(outcome) => {
+                    if outcome.mutated {
+                        mutated_plugins.push(pid.clone());
+                    }
+                    if outcome.removed {
+                        uninstalled.push(pid.clone());
+                    }
+                }
+                Err(failure) => {
+                    if failure.mutated {
+                        mutated_plugins.push(pid.clone());
+                    }
                     return Err(RemoveMarketplaceFailure {
-                        error: GovernanceError::Plugin(e),
+                        error: GovernanceError::Plugin(failure.error),
                         uninstalled_plugins: uninstalled,
+                        mutated_plugins,
                     });
                 }
             }
@@ -2531,5 +2550,264 @@ mod tests {
             .installed_plugins;
         assert!(intent.contains("alpha@mp-a"));
         assert!(!intent.contains("alpha@mp-b"));
+    }
+
+    struct FailingRemoveHooks {
+        attempted: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl McpInstallHooks for FailingRemoveHooks {
+        fn existing_servers(
+            &self,
+        ) -> std::collections::HashMap<
+            crate::mcp_clients::model::BundleId,
+            crate::mcp_clients::model::ServerName,
+        > {
+            std::collections::HashMap::new()
+        }
+
+        async fn register_server(
+            &self,
+            _cfg: crate::mcp_clients::model::MCPServerConfig,
+        ) -> Result<(), crate::settings::installer::McpHookError> {
+            Ok(())
+        }
+
+        async fn remove_server(
+            &self,
+            id: &crate::mcp_clients::model::BundleId,
+        ) -> Result<(), crate::settings::installer::McpHookError> {
+            self.attempted.lock().unwrap().push(id.as_str().to_string());
+            Err(crate::settings::installer::McpHookError(format!(
+                "boom {}",
+                id.as_str()
+            )))
+        }
+    }
+
+    /// #325 五次复审 🔴1：级联首个 victim（无前序成功）hook 失败但自身已删 clone → 失败明细
+    /// `mutated_plugins` 必须包含该 pid，`uninstalled_plugins` 为空；账本/intent/SKILL 保留。
+    #[tokio::test]
+    async fn remove_marketplace_first_victim_hook_error_lists_mutated_pid_325() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        update_known_marketplaces(
+            |data| {
+                data.account.marketplaces.insert(
+                    "acme".to_string(),
+                    KnownMarketplaceEntry {
+                        manifest_name_baseline: None,
+                        source: json!({"type": "git", "url": "https://example.com/acme.git"}),
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(home),
+            None,
+        )
+        .unwrap();
+        let clone_dir = marketplace_skill_dir(home, "acme", &[]);
+        std::fs::create_dir_all(&clone_dir).unwrap();
+        std::fs::write(clone_dir.join("SENTINEL"), b"keep").unwrap();
+        let ext = home.join("marketplace/.plugins/acme/audit");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("keep"), b"y").unwrap();
+        crate::settings::store::update_installed_plugins(
+            |file| {
+                file.account.plugins.insert(
+                    "audit@acme".to_string(),
+                    vec![crate::settings::reconciler::InstalledPluginRecord {
+                        install_path: Some(ext.to_string_lossy().into_owned()),
+                        mcp_servers: vec![crate::mcp_clients::model::BundleId::try_from(
+                            "audit-mcp".to_string(),
+                        )
+                        .unwrap()],
+                        extra: Map::new(),
+                    }],
+                );
+            },
+            Some(home),
+            None,
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins_intent(
+            |file| {
+                file.account
+                    .installed_plugins
+                    .insert("audit@acme".to_string());
+            },
+            Some(home),
+            None,
+        )
+        .unwrap();
+        let mut registry = SkillRegistry::new();
+        registry.register(smcp::A2CSkillRef {
+            name: "audit:code-review".to_string(),
+            source: "marketplace:acme".to_string(),
+            uri: None,
+            path: ext.to_string_lossy().into_owned(),
+            description: "d".to_string(),
+            license: None,
+            compatibility: None,
+            allowed_tools: None,
+            tags: None,
+            version: None,
+            skill_metadata: None,
+        });
+        let hooks = FailingRemoveHooks {
+            attempted: Mutex::new(Vec::new()),
+        };
+        let failure = remove_marketplace_detailed(
+            &mut registry,
+            home,
+            None,
+            "acme",
+            RemoveMarketplaceParams {
+                keep_plugins: false,
+                hooks: Some(&hooks),
+            },
+            &std::collections::HashSet::new(),
+        )
+        .await
+        .expect_err("hook 失败必须 Err");
+        assert!(
+            matches!(
+                failure.error,
+                GovernanceError::Plugin(PluginInstallError::Hook(_))
+            ),
+            "{:?}",
+            failure.error
+        );
+        assert!(
+            failure.uninstalled_plugins.is_empty(),
+            "首个 victim 未成功卸载: {:?}",
+            failure.uninstalled_plugins
+        );
+        assert_eq!(
+            failure.mutated_plugins,
+            vec!["audit@acme".to_string()],
+            "失败 victim 自身已发生变更必须进入 mutated_plugins"
+        );
+        assert!(!ext.exists(), "clone 已删 → 真实部分变更");
+        assert_eq!(
+            *hooks.attempted.lock().unwrap(),
+            vec!["audit-mcp".to_string()]
+        );
+        assert!(is_installed(home, "audit@acme"));
+        assert!(load_installed_plugins_intent(Some(home), None)
+            .account
+            .installed_plugins
+            .contains("audit@acme"));
+        assert!(
+            registry.contains("audit:code-review"),
+            "账本失败前不注销 SKILL"
+        );
+        assert!(marketplace_name_taken(home, None, "acme"));
+        assert!(clone_dir.join("SENTINEL").exists());
+    }
+
+    /// #325 五次复审 🔴1：首个 victim 在独占 clone 已删后账本写失败 → 失败明细 `mutated_plugins`
+    /// 包含该 pid；账本/intent/SKILL/marketplace 保留、不进入 prune。
+    #[tokio::test]
+    async fn remove_marketplace_first_victim_ledger_write_error_lists_mutated_pid_325() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        update_known_marketplaces(
+            |data| {
+                data.account.marketplaces.insert(
+                    "acme".to_string(),
+                    KnownMarketplaceEntry {
+                        manifest_name_baseline: None,
+                        source: json!({"type": "git", "url": "https://example.com/acme.git"}),
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(home),
+            None,
+        )
+        .unwrap();
+        let clone_dir = marketplace_skill_dir(home, "acme", &[]);
+        std::fs::create_dir_all(&clone_dir).unwrap();
+        std::fs::write(clone_dir.join("SENTINEL"), b"keep").unwrap();
+        let ext = home.join("marketplace/.plugins/acme/audit");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("keep"), b"y").unwrap();
+        crate::settings::store::update_installed_plugins(
+            |file| {
+                file.account.plugins.insert(
+                    "audit@acme".to_string(),
+                    vec![crate::settings::reconciler::InstalledPluginRecord {
+                        install_path: Some(ext.to_string_lossy().into_owned()),
+                        mcp_servers: Vec::new(),
+                        extra: Map::new(),
+                    }],
+                );
+            },
+            Some(home),
+            None,
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins_intent(
+            |file| {
+                file.account
+                    .installed_plugins
+                    .insert("audit@acme".to_string());
+            },
+            Some(home),
+            None,
+        )
+        .unwrap();
+        let mut registry = SkillRegistry::new();
+        registry.register(smcp::A2CSkillRef {
+            name: "audit:code-review".to_string(),
+            source: "marketplace:acme".to_string(),
+            uri: None,
+            path: ext.to_string_lossy().into_owned(),
+            description: "d".to_string(),
+            license: None,
+            compatibility: None,
+            allowed_tools: None,
+            tags: None,
+            version: None,
+            skill_metadata: None,
+        });
+        // 账本锁换成目录 → clone 已删后账本写失败。
+        let lock = home.join("installed_plugins.json.lock");
+        let _ = std::fs::remove_file(&lock);
+        std::fs::create_dir_all(&lock).unwrap();
+        let failure = remove_marketplace_detailed(
+            &mut registry,
+            home,
+            None,
+            "acme",
+            RemoveMarketplaceParams {
+                keep_plugins: false,
+                hooks: None,
+            },
+            &std::collections::HashSet::new(),
+        )
+        .await
+        .expect_err("账本写失败必须 Err");
+        assert!(
+            matches!(
+                failure.error,
+                GovernanceError::Plugin(PluginInstallError::Store(_))
+            ),
+            "{:?}",
+            failure.error
+        );
+        assert!(failure.uninstalled_plugins.is_empty());
+        assert_eq!(failure.mutated_plugins, vec!["audit@acme".to_string()]);
+        assert!(!ext.exists(), "clone 已删 → 真实部分变更");
+        assert!(is_installed(home, "audit@acme"), "账本保留");
+        assert!(load_installed_plugins_intent(Some(home), None)
+            .account
+            .installed_plugins
+            .contains("audit@acme"));
+        assert!(registry.contains("audit:code-review"));
+        assert!(marketplace_name_taken(home, None, "acme"));
+        assert!(clone_dir.join("SENTINEL").exists());
     }
 }
