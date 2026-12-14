@@ -715,6 +715,7 @@ pub async fn marketplace_refresh(
             RefreshStatus::Unchanged => "·",
             RefreshStatus::Missing => "✗",
             RefreshStatus::Rejected => "!",
+            RefreshStatus::Failed => "✗",
         };
         println!(
             "  {mark} {}  ({})",
@@ -731,7 +732,7 @@ pub async fn marketplace_refresh(
         .count();
     let failed = rows
         .iter()
-        .filter(|r| r.status == RefreshStatus::Missing)
+        .filter(|r| matches!(r.status, RefreshStatus::Missing | RefreshStatus::Failed))
         .count();
     let rejected = rows
         .iter()

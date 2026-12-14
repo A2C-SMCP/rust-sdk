@@ -152,6 +152,8 @@ pub enum RefreshStatus {
     Missing,
     /// 来料清单名与基线不一致 / 缺失 / 非法 → 拒绝，旧注册与内容保留（#272）。
     Rejected,
+    /// stage/守卫/IO 失败（已回滚旧 clone/registry；不得静默按 Unchanged 汇报）。
+    Failed,
 }
 
 impl RefreshStatus {
@@ -163,6 +165,7 @@ impl RefreshStatus {
             RefreshStatus::Unchanged => "unchanged",
             RefreshStatus::Missing => "missing",
             RefreshStatus::Rejected => "rejected",
+            RefreshStatus::Failed => "failed",
         }
     }
 }
@@ -594,6 +597,15 @@ pub async fn add_marketplace(
             return Err(MarketplaceStageError::ManifestNameMissing.into());
         };
         let final_dir = marketplace_skill_dir(home, &expected, &[]);
+        // #325 六次复审 🟡11：no_clone 读取清单/读 origin 前先守卫 final_dir（不再先读后守卫；
+        // symlink/普通文件/逃逸 → fail-closed，不读盘外）。
+        if !dir_resolves_within(&final_dir, home) {
+            tracing::error!(
+                marketplace = %untrusted_name_for_display(&expected),
+                "no_clone: catalog path escapes SKILL Home or is symlink; refusing"
+            );
+            return Err(GovernanceError::SourceEquivalenceUnknown(expected));
+        }
         let manifest = read_marketplace_manifest(&final_dir)
             .map_err(|_| GovernanceError::Validation(MarketplaceStageError::ManifestUnreadable))?;
         let name = crate::skills::manifest::marketplace_manifest_name(&manifest).map_err(|e| {
@@ -612,15 +624,6 @@ pub async fn add_marketplace(
                 actual: name,
             }
             .into());
-        }
-        // 二次复审：no_clone 读取 origin 前须校验 catalog 解析后仍在 SKILL Home 边界内且不是叶子 symlink
-        //（防 leaf symlink 指盘外仓库根 / 中间段 symlink 逃逸）。
-        if !dir_resolves_within(&final_dir, home)
-            || std::fs::symlink_metadata(&final_dir)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(true)
-        {
-            return Err(GovernanceError::SourceEquivalenceUnknown(name));
         }
         let Some(origin) = git_remote_origin(&final_dir, DEFAULT_GIT_TIMEOUT, env).await else {
             return Err(GovernanceError::SourceEquivalenceUnknown(name));
@@ -670,6 +673,17 @@ pub async fn add_marketplace(
             })?;
     let name = prepared.manifest_name.clone();
     let final_dir = marketplace_skill_dir(home, &name, &[]);
+    // #325 六次复审 🟡11：入口先守卫 final_dir（在 claim / exists() 幂等早返回之前）——
+    // symlink/普通文件/逃逸 fail-closed，不把 symlink 当既有 clone 幂等成功。
+    if !dir_resolves_within(&final_dir, home) {
+        tracing::error!(
+            marketplace = %name,
+            "add: final marketplace path escapes SKILL Home or is symlink; refusing"
+        );
+        return Err(GovernanceError::Validation(
+            MarketplaceStageError::WorkDirIo { marketplace: name },
+        ));
+    }
     // #267 锁纪律：五层 settings 引用在账本锁**之外**解析；锁内只判空。
     let references = marketplace_intent_references(
         home,
@@ -705,8 +719,9 @@ pub async fn add_marketplace(
                     flags_updated,
                 });
             }
+            let snapshot = registry.clone();
             let committed = commit_prepared_marketplace(prepared, home)?;
-            let skills = materialize_marketplace_clone(
+            let staged = materialize_marketplace_clone(
                 &name,
                 &source,
                 &committed.dir,
@@ -722,8 +737,19 @@ pub async fn add_marketplace(
                     plugin_filter: None,
                 },
             )
-            .await
-            .registered;
+            .await;
+            if let Some(failure) = staged.failure {
+                *registry = snapshot;
+                if let Err(rb) = committed.rollback() {
+                    tracing::error!(
+                        marketplace = %name,
+                        error = %rb,
+                        "add self-heal rollback failed after materialize failure"
+                    );
+                }
+                return Err(GovernanceError::Validation(failure));
+            }
+            let skills = staged.registered;
             committed.discard_trash();
             Ok(MarketplaceAddOutcome {
                 name,
@@ -736,6 +762,7 @@ pub async fn add_marketplace(
             })
         }
         RegistrationClaim::Inserted => {
+            let snapshot = registry.clone();
             let committed = match commit_prepared_marketplace(prepared, home) {
                 Ok(c) => c,
                 Err(e) => {
@@ -743,7 +770,7 @@ pub async fn add_marketplace(
                     return Err(e.into());
                 }
             };
-            let skills = materialize_marketplace_clone(
+            let staged = materialize_marketplace_clone(
                 &name,
                 &source,
                 &committed.dir,
@@ -759,8 +786,21 @@ pub async fn add_marketplace(
                     plugin_filter: None,
                 },
             )
-            .await
-            .registered;
+            .await;
+            if let Some(failure) = staged.failure {
+                *registry = snapshot;
+                let rb = committed.rollback();
+                rollback_marketplace_registration(home, env, &name, &source);
+                if let Err(rb) = rb {
+                    tracing::error!(
+                        marketplace = %name,
+                        error = %rb,
+                        "add rollback failed after materialize failure"
+                    );
+                }
+                return Err(GovernanceError::Validation(failure));
+            }
+            let skills = staged.registered;
             committed.discard_trash();
             Ok(MarketplaceAddOutcome {
                 name,
@@ -778,8 +818,9 @@ pub async fn add_marketplace(
 /// 刷新 marketplace（先 fetch 校验来料清单，再 ff / 重 clone 提交；逐 marketplace 对账分类）/ refresh。
 ///
 /// #272：提交前用 `git show FETCH_HEAD:<manifest>` 校验清单名（shallow clone 会先 `--unshallow` 以支持
-/// ff）；改名/缺失/非法 → [`RefreshStatus::Rejected`] + 诊断，旧注册/内容/能力保留。网络/I/O 失败保持
-/// 既有 `unchanged` 语义。
+/// ff）；改名/缺失/非法 → [`RefreshStatus::Rejected`] + 诊断，旧注册/内容/能力保留。守卫/物化/IO 失败 →
+/// [`RefreshStatus::Failed`]（已回滚旧 clone/registry，不再静默归 unchanged）；清单存在但损坏仍保留旧内容
+/// 并给 `ManifestUnreadable` 诊断（unchanged）。
 ///
 /// `target == "all"` → 全部已知 marketplace；否则单个目标。未知目标 → [`RefreshStatus::Missing`] 行
 /// （**不**整体报错，对齐既有 CLI 语义：refresh 永远成功，失败逐行汇报）。
@@ -898,13 +939,14 @@ pub async fn refresh_marketplaces(
                     }),
                 ),
                 Some(failure) => {
-                    // 网络 / I/O 失败保持既有 `unchanged` 语义（逐行汇报、不整体报错）。
+                    // #325 六次复审 🔴5：守卫/IO 失败必须给出失败状态（已回滚旧 clone/registry），
+                    // 不得静默归 Unchanged。
                     tracing::error!(
                         marketplace = %untrusted_name_for_display(nm),
                         error = %failure,
                         "marketplace refresh failed"
                     );
-                    (RefreshStatus::Unchanged, None)
+                    (RefreshStatus::Failed, None)
                 }
             };
         rows.push(MarketplaceRefreshRow {
@@ -1076,6 +1118,7 @@ mod tests {
     // marketplace 账本（known_marketplaces.json）落在 `home`（skill_home）内，故 `env = None` 即完全 hermetic。
     use super::*;
     use crate::settings::store::update_known_marketplaces;
+    use std::fs;
     use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
     use tracing::instrument::WithSubscriber;
@@ -2809,5 +2852,556 @@ mod tests {
         assert!(registry.contains("audit:code-review"));
         assert!(marketplace_name_taken(home, None, "acme"));
         assert!(clone_dir.join("SENTINEL").exists());
+    }
+
+    fn build_git_plugin_repo(repo: &Path) -> String {
+        let skill = repo.join("skills/code-review");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: code-review\ndescription: review code\n---\nbody",
+        )
+        .unwrap();
+        git(&["init", "-q"], repo);
+        git(&["add", "-A"], repo);
+        git(&["commit", "-qm", "init"], repo);
+        format!("file://{}", repo.display())
+    }
+
+    fn build_git_plugin_marketplace_repo(repo: &Path, plugin_url: &str) -> String {
+        std::fs::create_dir_all(repo.join(".tfrobot-plugin")).unwrap();
+        std::fs::write(
+            repo.join(".tfrobot-plugin/marketplace.json"),
+            json!({
+                "name": "acme",
+                "plugins": [{"name": "audit", "source": {"source": "url", "url": plugin_url}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(repo.join("catalog-version.txt"), b"v1").unwrap();
+        git(&["init", "-q"], repo);
+        git(&["add", "-A"], repo);
+        git(&["commit", "-qm", "init"], repo);
+        format!("file://{}", repo.display())
+    }
+
+    fn commit_catalog_version(repo: &Path, version: &str) {
+        std::fs::write(repo.join("catalog-version.txt"), version).unwrap();
+        git(&["add", "-A"], repo);
+        git(&["commit", "-qm", version], repo);
+    }
+
+    fn rev_parse(dir: &Path, reference: &str) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-C", dir.to_str().unwrap(), "rev-parse", reference])
+            .output()
+            .expect("git available");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// #325 六次复审 🔴2：new add 遇 `.plugins` symlink 守卫失败 → 回滚 clone/claim/registry，
+    /// 账本/意图/盘外树零残留。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn add_marketplace_new_rolls_back_on_plugins_symlink_guard_325() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join("marketplace")).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(outside.join("acme/audit")).unwrap();
+        std::fs::write(outside.join("acme/audit/KEEP"), b"KEEP").unwrap();
+        symlink(&outside, home.join("marketplace/.plugins")).unwrap();
+        let plugin_url = build_git_plugin_repo(&tmp.path().join("plugin-repo"));
+        let url = build_git_plugin_marketplace_repo(&tmp.path().join("repo"), &plugin_url);
+        let env = test_env(&home);
+        let mut registry = SkillRegistry::new();
+        let err = add_marketplace(
+            &mut registry,
+            &home,
+            Some(&env),
+            &url,
+            AddMarketplaceParams {
+                name: Some("acme"),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("`.plugins` symlink 必须使 add fail-closed");
+        assert!(
+            matches!(
+                err,
+                GovernanceError::Validation(MarketplaceStageError::WorkDirIo { .. })
+            ),
+            "{err:?}"
+        );
+        assert!(registry.all_refs().is_empty(), "registry 不得残留 SKILL");
+        assert!(
+            !marketplace_name_taken(&home, Some(&env), "acme"),
+            "claim 必须回滚"
+        );
+        assert!(load_installed_plugins_intent(Some(&home), Some(&env))
+            .account
+            .installed_plugins
+            .is_empty());
+        assert!(!home.join("marketplace/acme").exists(), "新 clone 必须移除");
+        assert_eq!(fs::read(outside.join("acme/audit/KEEP")).unwrap(), b"KEEP");
+        assert!(std::fs::symlink_metadata(home.join("marketplace/.plugins"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let trash = home.join("marketplace/.trash");
+        assert!(
+            !trash.exists() || std::fs::read_dir(&trash).unwrap().next().is_none(),
+            "失败回滚不得遗留 trash/marker"
+        );
+    }
+
+    /// #325 六次复审 🔴2：幂等自愈（clone 缺失）遇 `.plugins` symlink → 回滚新 clone/registry，
+    /// 既有账本条目与盘外树不变。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn add_marketplace_idempotent_self_heal_rolls_back_on_plugins_symlink_guard_325() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join("marketplace")).unwrap();
+        let plugin_url = build_git_plugin_repo(&tmp.path().join("plugin-repo"));
+        let url = build_git_plugin_marketplace_repo(&tmp.path().join("repo"), &plugin_url);
+        let env = test_env(&home);
+        let mut registry = SkillRegistry::new();
+        add_marketplace(
+            &mut registry,
+            &home,
+            Some(&env),
+            &url,
+            AddMarketplaceParams {
+                name: Some("acme"),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("首次 add 应成功");
+        let known_before = load_known_marketplaces(Some(&home), Some(&env))
+            .account
+            .marketplaces
+            .get("acme")
+            .cloned()
+            .expect("账本条目");
+        // 使 clone 缺失（自愈分支）+ `.plugins` 指向盘外树。
+        std::fs::remove_dir_all(home.join("marketplace/acme")).unwrap();
+        std::fs::remove_dir_all(home.join("marketplace/.plugins")).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(outside.join("acme/audit")).unwrap();
+        std::fs::write(outside.join("acme/audit/KEEP"), b"KEEP").unwrap();
+        symlink(&outside, home.join("marketplace/.plugins")).unwrap();
+
+        let mut reg2 = SkillRegistry::new();
+        let err = add_marketplace(
+            &mut reg2,
+            &home,
+            Some(&env),
+            &url,
+            AddMarketplaceParams {
+                name: Some("acme"),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("自愈 staging 守卫失败必须 Err");
+        assert!(
+            matches!(
+                err,
+                GovernanceError::Validation(MarketplaceStageError::WorkDirIo { .. })
+            ),
+            "{err:?}"
+        );
+        assert!(reg2.all_refs().is_empty(), "自愈失败必须回滚 registry");
+        assert!(
+            !home.join("marketplace/acme").exists(),
+            "自愈新 clone 必须移除"
+        );
+        let known_after = load_known_marketplaces(Some(&home), Some(&env))
+            .account
+            .marketplaces
+            .get("acme")
+            .cloned()
+            .expect("既有账本条目保留");
+        assert_eq!(known_after, known_before, "账本条目不得被改写");
+        assert!(load_installed_plugins_intent(Some(&home), Some(&env))
+            .account
+            .installed_plugins
+            .is_empty());
+        assert_eq!(fs::read(outside.join("acme/audit/KEEP")).unwrap(), b"KEEP");
+        let trash = home.join("marketplace/.trash");
+        assert!(!trash.exists() || std::fs::read_dir(&trash).unwrap().next().is_none());
+    }
+
+    /// #325 六次复审 🟡11：同源幂等 add 早返回前守卫 final_dir——symlink / 普通文件 final_dir 必须
+    /// 拒绝（不得 Ok changed=false，也不得读盘外 manifest）；no_clone 普通文件同理。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn add_marketplace_guards_final_dir_before_idempotent_early_return_and_no_clone_325() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join("marketplace")).unwrap();
+        let repo = tmp.path().join("repo");
+        let source = build_repo(&repo, "acme");
+        let url = source["url"].as_str().unwrap().to_string();
+        let env = test_env(&home);
+        let mut registry = SkillRegistry::new();
+        add_marketplace(
+            &mut registry,
+            &home,
+            Some(&env),
+            &url,
+            AddMarketplaceParams {
+                name: Some("acme"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let known_before = load_known_marketplaces(Some(&home), Some(&env))
+            .account
+            .marketplaces
+            .get("acme")
+            .cloned()
+            .unwrap();
+        let clone = home.join("marketplace/acme");
+        let outside = tmp.path().join("outside-clone");
+        std::fs::rename(&clone, &outside).unwrap();
+        symlink(&outside, &clone).unwrap();
+
+        let mut reg_symlink = SkillRegistry::new();
+        let err = add_marketplace(
+            &mut reg_symlink,
+            &home,
+            Some(&env),
+            &url,
+            AddMarketplaceParams {
+                name: Some("acme"),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("symlink final_dir 必须拒绝");
+        assert!(
+            matches!(
+                err,
+                GovernanceError::Validation(MarketplaceStageError::WorkDirIo { .. })
+            ),
+            "{err:?}"
+        );
+        assert!(reg_symlink.all_refs().is_empty());
+        assert!(std::fs::symlink_metadata(&clone)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(outside.join(".tfrobot-plugin/marketplace.json").exists());
+        assert_eq!(
+            load_known_marketplaces(Some(&home), Some(&env))
+                .account
+                .marketplaces
+                .get("acme")
+                .cloned()
+                .unwrap(),
+            known_before
+        );
+
+        std::fs::remove_file(&clone).unwrap();
+        std::fs::write(&clone, b"plain-file").unwrap();
+        let mut reg_file = SkillRegistry::new();
+        let err = add_marketplace(
+            &mut reg_file,
+            &home,
+            Some(&env),
+            &url,
+            AddMarketplaceParams {
+                name: Some("acme"),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("普通文件 final_dir 必须拒绝");
+        assert!(
+            matches!(
+                err,
+                GovernanceError::Validation(MarketplaceStageError::WorkDirIo { .. })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&clone).unwrap(), b"plain-file");
+        assert_eq!(
+            load_known_marketplaces(Some(&home), Some(&env))
+                .account
+                .marketplaces
+                .get("acme")
+                .cloned()
+                .unwrap(),
+            known_before
+        );
+
+        // no_clone：final_dir 为普通文件 → 守卫先于 manifest 读取拒绝，文件不变。
+        let no_clone_dir = home.join("marketplace/skills");
+        std::fs::write(&no_clone_dir, b"plain-no-clone").unwrap();
+        let mut reg_nc = SkillRegistry::new();
+        let err = add_marketplace(
+            &mut reg_nc,
+            &home,
+            Some(&env),
+            "https://github.com/acme/skills.git",
+            AddMarketplaceParams {
+                name: Some("skills"),
+                no_clone: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("no_clone 普通文件 final_dir 必须拒绝");
+        assert!(
+            matches!(err, GovernanceError::SourceEquivalenceUnknown(ref name) if name == "skills"),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&no_clone_dir).unwrap(), b"plain-no-clone");
+        assert!(!marketplace_name_taken(&home, Some(&env), "skills"));
+    }
+
+    /// #325 六次复审 🔴5：已有 clone + `.plugins` symlink + refresh（ff）→ 旧 clone HEAD/内容、
+    /// SKILL、账本、registry 全部还原；状态 Failed（非 Unchanged）；盘外不变。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_marketplaces_plugins_guard_failure_rolls_back_ff_and_reports_failed_325() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join("marketplace")).unwrap();
+        let plugin_url = build_git_plugin_repo(&tmp.path().join("plugin-repo"));
+        let repo = tmp.path().join("repo");
+        let url = build_git_plugin_marketplace_repo(&repo, &plugin_url);
+        let env = test_env(&home);
+        let mut registry = SkillRegistry::new();
+        add_marketplace(
+            &mut registry,
+            &home,
+            Some(&env),
+            &url,
+            AddMarketplaceParams {
+                name: Some("acme"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let clone = home.join("marketplace/acme");
+        let old_head = rev_parse(&clone, "HEAD");
+        assert_eq!(
+            std::fs::read_to_string(clone.join("catalog-version.txt")).unwrap(),
+            "v1"
+        );
+        let known_before = load_known_marketplaces(Some(&home), Some(&env))
+            .account
+            .marketplaces
+            .get("acme")
+            .cloned()
+            .unwrap();
+        commit_catalog_version(&repo, "v2");
+
+        // 用 `.plugins` 逃逸 symlink 触发 stage 守卫失败。
+        std::fs::remove_dir_all(home.join("marketplace/.plugins")).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(outside.join("acme/audit")).unwrap();
+        std::fs::write(outside.join("acme/audit/KEEP"), b"KEEP").unwrap();
+        symlink(&outside, home.join("marketplace/.plugins")).unwrap();
+
+        let rows = refresh_marketplaces(&mut registry, &home, Some(&env), "all").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].status,
+            RefreshStatus::Failed,
+            "guard/IO 失败必须非成功状态: {rows:?}"
+        );
+        assert_eq!(rows[0].skills, 0);
+        assert_eq!(rev_parse(&clone, "HEAD"), old_head, "ff 失败必须还原 HEAD");
+        assert_eq!(
+            std::fs::read_to_string(clone.join("catalog-version.txt")).unwrap(),
+            "v1",
+            "工作树必须还原为 refresh 前内容"
+        );
+        assert!(
+            registry.contains("audit:code-review"),
+            "registry 必须恢复 staging 前快照"
+        );
+        assert_eq!(
+            load_known_marketplaces(Some(&home), Some(&env))
+                .account
+                .marketplaces
+                .get("acme")
+                .cloned()
+                .unwrap(),
+            known_before,
+            "账本不得改写"
+        );
+        assert_eq!(fs::read(outside.join("acme/audit/KEEP")).unwrap(), b"KEEP");
+        assert!(std::fs::symlink_metadata(home.join("marketplace/.plugins"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let trash = home.join("marketplace/.trash");
+        assert!(!trash.exists() || std::fs::read_dir(&trash).unwrap().next().is_none());
+    }
+
+    /// #325 六次复审 🔴5：非 git 旧 clone（staged swap 路径）+ `.plugins` symlink + refresh →
+    /// 旧 clone 从 trash 还原、新 clone 移除、marker 清理、状态 Failed。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_marketplaces_plugins_guard_failure_rolls_back_swap_and_reports_failed_325() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let old_clone = home.join("marketplace/acme");
+        std::fs::create_dir_all(&old_clone).unwrap();
+        let plugin_url = build_git_plugin_repo(&tmp.path().join("plugin-repo"));
+        let repo = tmp.path().join("repo");
+        let url = build_git_plugin_marketplace_repo(&repo, &plugin_url);
+        std::fs::create_dir_all(old_clone.join(".tfrobot-plugin")).unwrap();
+        std::fs::write(
+            old_clone.join(".tfrobot-plugin/marketplace.json"),
+            std::fs::read_to_string(repo.join(".tfrobot-plugin/marketplace.json")).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(old_clone.join("OLD-SENTINEL"), b"old").unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(outside.join("acme/audit")).unwrap();
+        std::fs::write(outside.join("acme/audit/KEEP"), b"KEEP").unwrap();
+        symlink(&outside, home.join("marketplace/.plugins")).unwrap();
+        update_known_marketplaces(
+            |f| {
+                f.account.marketplaces.insert(
+                    "acme".to_string(),
+                    KnownMarketplaceEntry {
+                        manifest_name_baseline: Some("acme".to_string()),
+                        source: json!({"type": "git", "url": url}),
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        let known_before = load_known_marketplaces(Some(&home), None)
+            .account
+            .marketplaces
+            .get("acme")
+            .cloned()
+            .unwrap();
+        let mut registry = SkillRegistry::new();
+        let sentinel = smcp::A2CSkillRef {
+            name: "sentinel:skill".to_string(),
+            source: "marketplace:other".to_string(),
+            uri: None,
+            path: home.to_string_lossy().into_owned(),
+            description: "d".to_string(),
+            license: None,
+            compatibility: None,
+            allowed_tools: None,
+            tags: None,
+            version: None,
+            skill_metadata: None,
+        };
+        registry.register(sentinel);
+        let before_refs = registry.all_refs();
+
+        let rows = refresh_marketplaces(&mut registry, &home, None, "all").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, RefreshStatus::Failed, "{rows:?}");
+        assert!(
+            old_clone.join("OLD-SENTINEL").exists(),
+            "旧 clone 必须从 trash 还原"
+        );
+        assert!(old_clone.join(".tfrobot-plugin/marketplace.json").exists());
+        assert!(
+            !old_clone.join("catalog-version.txt").exists(),
+            "新 clone 必须移除"
+        );
+        assert_eq!(
+            registry.all_refs(),
+            before_refs,
+            "registry 必须恢复 staging 前快照"
+        );
+        assert_eq!(
+            load_known_marketplaces(Some(&home), None)
+                .account
+                .marketplaces
+                .get("acme")
+                .cloned()
+                .unwrap(),
+            known_before
+        );
+        let trash = home.join("marketplace/.trash");
+        assert!(
+            !trash.exists() || std::fs::read_dir(&trash).unwrap().next().is_none(),
+            "回滚成功必须清理 trash 与 sidecar marker"
+        );
+        assert_eq!(fs::read(outside.join("acme/audit/KEEP")).unwrap(), b"KEEP");
+    }
+
+    /// #325 六次复审 🟡7：add 对损坏 JSON / 缺 `plugins` 数组的清单 fail-closed：
+    /// 无账本/registry/意图/clone 残留。
+    #[tokio::test]
+    async fn add_marketplace_rejects_corrupt_or_missing_plugins_manifest_325() {
+        for (case, content) in [
+            ("corrupt-json", "{ not valid json"),
+            ("missing-plugins-array", r#"{"name":"acme"}"#),
+        ] {
+            let tmp = tempdir().unwrap();
+            let home = tmp.path().join("home");
+            std::fs::create_dir_all(home.join("marketplace")).unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir_all(repo.join(".tfrobot-plugin")).unwrap();
+            std::fs::write(repo.join(".tfrobot-plugin/marketplace.json"), content).unwrap();
+            git(&["init", "-q"], &repo);
+            git(&["add", "-A"], &repo);
+            git(&["commit", "-qm", "init"], &repo);
+            let url = format!("file://{}", repo.display());
+            let env = test_env(&home);
+            let mut registry = SkillRegistry::new();
+            let err = add_marketplace(
+                &mut registry,
+                &home,
+                Some(&env),
+                &url,
+                AddMarketplaceParams {
+                    name: Some("acme"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("清单不可读/非数组必须 Err");
+            assert!(
+                matches!(
+                    err,
+                    GovernanceError::Validation(MarketplaceStageError::ManifestUnreadable)
+                ),
+                "{case}: {err:?}"
+            );
+            assert!(registry.all_refs().is_empty(), "{case}");
+            assert!(
+                !marketplace_name_taken(&home, Some(&env), "acme"),
+                "{case}: 不得写账本"
+            );
+            assert!(
+                !home.join("marketplace/acme").exists(),
+                "{case}: 不得残留 clone"
+            );
+            assert!(load_installed_plugins_intent(Some(&home), Some(&env))
+                .account
+                .installed_plugins
+                .is_empty());
+        }
     }
 }

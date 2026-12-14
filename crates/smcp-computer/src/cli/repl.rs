@@ -630,11 +630,19 @@ mod tests {
             tmp.path().join("xdg").to_string_lossy().into_owned(),
         ))
         .collect();
+        let ext = home.join("marketplace/.plugins/acme/audit");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("keep"), b"x").unwrap();
+        let ext_s = ext.to_string_lossy().into_owned();
         crate::settings::store::update_installed_plugins(
             |file| {
                 file.account.plugins.insert(
                     "audit@acme".to_string(),
-                    vec![crate::settings::InstalledPluginRecord::default()],
+                    vec![crate::settings::InstalledPluginRecord {
+                        install_path: Some(ext_s.clone()),
+                        mcp_servers: Vec::new(),
+                        extra: serde_json::Map::new(),
+                    }],
                 );
             },
             Some(&home),
@@ -697,5 +705,105 @@ mod tests {
             !comp2.skill_settlement_pending(),
             "零变更 Precondition Err 不得标脏"
         );
+
+        // 零副作用账本锁失败（无 clone / 无 hooks）→ mutated=false，不得标脏。
+        let tmp3 = tempfile::TempDir::new().unwrap();
+        let home3 = tmp3.path().join("home");
+        std::fs::create_dir_all(&home3).unwrap();
+        crate::settings::store::update_installed_plugins(
+            |file| {
+                file.account.plugins.insert(
+                    "audit@acme".to_string(),
+                    vec![crate::settings::InstalledPluginRecord {
+                        install_path: None,
+                        mcp_servers: Vec::new(),
+                        extra: serde_json::Map::new(),
+                    }],
+                );
+            },
+            Some(&home3),
+            None,
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins_intent(
+            |file| {
+                file.account
+                    .installed_plugins
+                    .insert("audit@acme".to_string());
+            },
+            Some(&home3),
+            None,
+        )
+        .unwrap();
+        let lock3 = home3.join("installed_plugins.json.lock");
+        let _ = std::fs::remove_file(&lock3);
+        std::fs::create_dir_all(&lock3).unwrap();
+        let xdg3: crate::settings::scope::EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            tmp3.path().join("xdg").to_string_lossy().into_owned(),
+        ))
+        .collect();
+        let comp3 = Computer::new(
+            "c325repl3",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home3)
+        .with_config_env(xdg3)
+        .with_blob_cache_root(tmp3.path().join("blob"));
+        assert!(!comp3.skill_settlement_pending());
+        dispatch_plugin(&comp3, &["plugin", "uninstall", "audit@acme"]).await;
+        assert!(
+            !comp3.skill_settlement_pending(),
+            "零副作用账本锁失败不得标脏"
+        );
+    }
+
+    /// #325 六次复审 🟡9：REPL `plugin gc` 对损坏账本严格 fail-closed——字节不变、无备份、不标脏。
+    #[tokio::test]
+    async fn repl_plugin_gc_corrupt_ledger_fails_closed_325() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ledger_path = crate::settings::store::installed_plugins_path(Some(&home), None);
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&ledger_path, corrupt).unwrap();
+        let xdg: crate::settings::scope::EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            tmp.path().join("xdg").to_string_lossy().into_owned(),
+        ))
+        .collect();
+        let comp = Computer::new(
+            "c325replgc",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_config_env(xdg)
+        .with_blob_cache_root(tmp.path().join("blob"));
+        dispatch_plugin(&comp, &["plugin", "gc"]).await;
+        assert_eq!(
+            std::fs::read(&ledger_path).unwrap(),
+            corrupt,
+            "损坏账本不得被改写/备份"
+        );
+        let names: Vec<String> = std::fs::read_dir(&home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.contains("corrupt") && !n.ends_with(".bak")),
+            "{names:?}"
+        );
+        assert!(!comp.skill_settlement_pending(), "失败不得标脏");
     }
 }

@@ -13,7 +13,8 @@ use serde_json::Map;
 use tempfile::tempdir;
 
 use smcp_computer::settings::store::{
-    load_known_marketplaces, update_installed_plugins, update_installed_plugins_intent,
+    installed_plugins_path, load_known_marketplaces, update_installed_plugins,
+    update_installed_plugins_intent,
 };
 use smcp_computer::settings::InstalledPluginRecord;
 
@@ -220,5 +221,51 @@ fn plugin_uninstall_removal_failure_json_error_code_and_redaction_325() {
             .unwrap_or_default()
             .contains("not installed (no-op)"),
         "{noop_stdout}"
+    );
+}
+
+/// #325 六次复审 🟡9：真实 CLI 二进制 `plugin gc` 遇损坏 `installed_plugins.json` 严格 fail-closed：
+/// 非零退出、账本字节不变、无 `.corrupt`/`.bak` 备份、外部树与 SKILL 零清理。
+#[test]
+fn plugin_gc_corrupt_ledger_fails_closed_binary_325() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let skill_home = home.join("skill-home");
+    fs::create_dir_all(&skill_home).unwrap();
+    let ledger_path = installed_plugins_path(Some(&skill_home), None);
+    let corrupt = b"{ definitely not valid json";
+    fs::write(&ledger_path, corrupt).unwrap();
+    let ext = skill_home.join("marketplace/.plugins/acme/audit");
+    fs::create_dir_all(&ext).unwrap();
+    fs::write(ext.join("keep"), b"x").unwrap();
+
+    let out = run_binary(home, &skill_home, &["plugin", "gc", "--json"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "损坏账本必须非零退出; stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read(&ledger_path).unwrap(),
+        corrupt,
+        "损坏账本字节必须保持不变"
+    );
+    let names: Vec<String> = fs::read_dir(&skill_home)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.contains("corrupt") && !n.ends_with(".bak")),
+        "strict 读取不得生成损坏备份: {names:?}"
+    );
+    assert!(ext.join("keep").exists(), "不得清理外部树");
+    assert!(
+        !stdout.contains("\"removed\""),
+        "失败不得输出清理结果: {stdout}"
     );
 }

@@ -60,8 +60,9 @@ use crate::skills::home::{
 };
 use crate::skills::manifest::{
     check_strict_conflict, entry_is_strict, parse_marketplace_manifest,
-    plugin_root_base as resolve_plugin_root_base, read_marketplace_manifest, read_plugin_metadata,
-    resolve_plugin_version, resolve_skill_override_dirs, PluginManifestError,
+    plugin_root_base as resolve_plugin_root_base, read_marketplace_manifest,
+    read_plugin_metadata_checked, resolve_plugin_version, resolve_skill_override_dirs_checked,
+    PluginManifestError,
 };
 use crate::skills::naming::{
     synthesize_marketplace_name, synthesize_mcp_name, synthesize_user_name,
@@ -70,6 +71,10 @@ use crate::skills::registry::SkillRegistry;
 use crate::skills::sources::{
     marketplace_clone_url, resolve_plugin_source, GitCloneSpec, ResolvedPluginSource,
     SkillSourceError,
+};
+
+pub(crate) use crate::skills::path_guard::{
+    dir_resolves_within, path_walk_within_root, PathWalkError,
 };
 
 /// 包根入口文件名 / package-root entry filename。
@@ -786,10 +791,25 @@ fn as_str_args(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).collect()
 }
 
+/// #325 六次复审 🔴6：clone dest 统一守卫 + 安全清空（守卫失败零删改；重试路径复用同一函数）。
+fn guard_and_reset_clone_dest(dest: &Path, home: &Path) -> Result<(), SkillStagingError> {
+    if !dir_resolves_within(dest, home) {
+        tracing::error!("git clone destination escapes SKILL Home or is symlink; refusing clone");
+        return Err(path_guard_error(
+            "git clone destination escapes SKILL Home or is symlink",
+        ));
+    }
+    let _ = std::fs::remove_dir_all(dest);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(io_err)?;
+    }
+    Ok(())
+}
+
 /// `git clone` 到 `dest`（失败 SSH→HTTPS 回退）/ Clone with SSH→HTTPS fallback。
 ///
-/// #325 五次复审：dest 必须先落回 SKILL Home（`dir_resolves_within(dest, home)`）——拒绝越界/叶子或
-/// 中间段 symlink；守卫失败零删改（不 `remove_dir_all` / 不 `create_dir_all` / 不 clone）。
+/// #325：入口与重试前均经 [`guard_and_reset_clone_dest`]（dest 必须落回 SKILL Home、拒 symlink/越界/
+/// 普通文件叶子）；任一守卫失败立即 `Err(path_guard_error)`，不 clone。
 async fn git_clone_with_fallback(
     clone_args: &[String],
     url: &str,
@@ -798,18 +818,7 @@ async fn git_clone_with_fallback(
     timeout: Duration,
     env: Option<&EnvMap>,
 ) -> Result<(), SkillStagingError> {
-    if !dir_resolves_within(dest, home) {
-        tracing::error!("git clone destination escapes SKILL Home or is symlink; refusing clone");
-        return Err(path_guard_error(
-            "git clone destination escapes SKILL Home or is symlink",
-        ));
-    }
-    if dir_resolves_within(dest, home) {
-        let _ = std::fs::remove_dir_all(dest);
-    }
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(io_err)?;
-    }
+    guard_and_reset_clone_dest(dest, home)?;
     let dest_s = dest.to_string_lossy().into_owned();
     let mut full: Vec<String> = vec!["clone".to_string()];
     full.extend(clone_args.iter().cloned());
@@ -828,9 +837,7 @@ async fn git_clone_with_fallback(
                         https = %git_url_for_display(&h),
                         "git clone failed; retrying via HTTPS"
                     );
-                    if dir_resolves_within(dest, home) {
-                        let _ = std::fs::remove_dir_all(dest);
-                    }
+                    guard_and_reset_clone_dest(dest, home)?;
                     let mut retry: Vec<String> = vec!["clone".to_string()];
                     retry.extend(clone_args.iter().cloned());
                     retry.push("--".to_string());
@@ -986,128 +993,6 @@ pub(crate) async fn is_git_repo_root(dir: &Path, timeout: Duration, env: Option<
         .is_some_and(|real_top| real_top == real_dir)
 }
 
-/// 共享路径遍历守卫的内部错误（#325 五次复审 🟡13：`dir_resolves_within` 与
-/// `reconciler::removal_path_is_safe` 共用同一逐段遍历实现，避免两处分叉）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PathWalkError {
-    /// 词法越界 / 相对 / `..` / `.` / root 自身。
-    OutsideRoot,
-    /// root 不存在但调用方不允许缺失（如删除预检），或 root 存在却不是目录/悬空 symlink。
-    RootUnresolvable,
-    /// 已存在路径段为 symlink。
-    SymlinkComponent,
-    /// 路径段为非目录（中间段必为目录；叶子是否允许普通文件由调用方指定）。
-    NonDirectoryComponent,
-    /// `symlink_metadata` 非 NotFound 错误。
-    StatFailed,
-    /// 既有前缀/全路径 canonicalize 与 `real_root/相对` 不一致。
-    CanonicalizeMismatch,
-}
-
-/// 逐段验证 `path` 是 `root` 下的安全路径（共享实现）。
-///
-/// 规则：
-/// - `strip_prefix(root)` 仅允许 `Normal` 路径段（拒 `..`/`.`/根/前缀/相对）；空 rel 拒绝；
-/// - `root` 解析（允许 `root` 自身/祖先为 symlink，如 `/tmp` → `/private/tmp`）后必须是目录；缺失 root
-///   仅在 `allow_missing_root=true` 且所有后续段也缺失时允许；
-/// - 从 `root` 起逐段 `symlink_metadata`：已存在段一律不得为 symlink；中间段必须是目录；叶子已存在时
-///   默认也必须是目录（`allow_leaf_file=true` 允许普通文件，供 trash 文件清理用；symlink 永远拒绝）；
-/// - 任一段缺失时，最深已存在祖先的 `canonicalize` 必须等于 `real_root.join(已存在相对前缀)`；
-/// - 所有段均存在时，`canonicalize(path) == real_root.join(rel)`。
-pub(crate) fn path_walk_within_root(
-    path: &Path,
-    root: &Path,
-    allow_missing_root: bool,
-    allow_leaf_file: bool,
-) -> Result<(), PathWalkError> {
-    let Ok(rel) = path.strip_prefix(root) else {
-        return Err(PathWalkError::OutsideRoot);
-    };
-    let mut segments: Vec<std::ffi::OsString> = Vec::new();
-    for component in rel.components() {
-        match component {
-            std::path::Component::Normal(seg) => segments.push(seg.to_os_string()),
-            _ => return Err(PathWalkError::OutsideRoot),
-        }
-    }
-    if segments.is_empty() {
-        return Err(PathWalkError::OutsideRoot);
-    }
-    let real_root = match std::fs::canonicalize(root) {
-        Ok(real) => {
-            // root 存在但非目录（普通文件）→ 拒绝；悬空 symlink 在 canonicalize 处已失败。
-            match std::fs::metadata(root) {
-                Ok(meta) if meta.is_dir() => {}
-                _ => return Err(PathWalkError::RootUnresolvable),
-            }
-            real
-        }
-        Err(_) => {
-            // root 不存在（尚未创建）才允许继续；存在但不可解析（悬空 symlink/权限）→ fail-closed。
-            if !allow_missing_root {
-                return Err(PathWalkError::RootUnresolvable);
-            }
-            match std::fs::symlink_metadata(root) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return Err(PathWalkError::RootUnresolvable),
-            }
-            let mut cur = root.to_path_buf();
-            for seg in &segments {
-                cur.push(seg);
-                match std::fs::symlink_metadata(&cur) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    _ => return Err(PathWalkError::OutsideRoot),
-                }
-            }
-            return Ok(());
-        }
-    };
-    let mut current = root.to_path_buf();
-    let mut existing_rel = PathBuf::new();
-    for (idx, seg) in segments.iter().enumerate() {
-        current.push(seg);
-        match std::fs::symlink_metadata(&current) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(PathWalkError::SymlinkComponent);
-                }
-                let is_last = idx + 1 == segments.len();
-                let leaf_file_allowed = is_last && allow_leaf_file && meta.file_type().is_file();
-                if meta.is_dir() || leaf_file_allowed {
-                    existing_rel.push(seg);
-                } else {
-                    return Err(PathWalkError::NonDirectoryComponent);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if existing_rel.as_os_str().is_empty() {
-                    return Ok(());
-                }
-                let expected = real_root.join(&existing_rel);
-                return match std::fs::canonicalize(root.join(&existing_rel)) {
-                    Ok(actual) if actual == expected => Ok(()),
-                    _ => Err(PathWalkError::CanonicalizeMismatch),
-                };
-            }
-            Err(_) => return Err(PathWalkError::StatFailed),
-        }
-    }
-    let rel_path: PathBuf = segments.iter().collect();
-    match std::fs::canonicalize(path) {
-        Ok(real) if real == real_root.join(rel_path) => Ok(()),
-        _ => Err(PathWalkError::CanonicalizeMismatch),
-    }
-}
-
-/// `dir` 的词法相对路径与解析后路径都必须落回 `root`（真实路径）内——**允许叶子不存在**，
-/// 允许 `root` 自身/其祖先为 symlink（如 `/tmp` → `/private/tmp`）；**已存在叶子必须是目录**
-/// （#325 五次复审 🟡8：目录用途调用点拒绝叶子普通文件，防止 swap/trash/Drop 误把文件当目录）。
-///
-/// 规则见 [`path_walk_within_root`]（与删除预检共享同一实现，🟡13）。
-pub(crate) fn dir_resolves_within(dir: &Path, root: &Path) -> bool {
-    path_walk_within_root(dir, root, true, false).is_ok()
-}
-
 /// 安全删除 `.staging`/`.trash` 工作目录条目（普通目录 `remove_dir_all`；普通文件 `remove_file`；
 /// symlink/越界拒绝，零跟随）。
 ///
@@ -1207,18 +1092,27 @@ pub(crate) fn external_plugin_dir(home: &Path, marketplace: &str, plugin: &str) 
 }
 
 /// 扫给定**容器目录**下 `<skill>/SKILL.md` 并注册 / Scan SKILL container dirs and register each。
+///
+/// #325 六次复审 🔴3：容器/每个 skill 目录/SKILL.md 均经 `path_walk_within_root` no-follow 校验；
+/// 出现 symlink/逃逸 → `Err(path_guard_error)`（调用方 fail-closed），不读盘外内容。
 fn scan_and_register_plugin_skills(
     marketplace: &str,
     plugin_name: &str,
     skill_dirs: &[PathBuf],
+    plugin_root: &Path,
     version: Option<&str>,
     registry: &mut SkillRegistry,
     seen: &mut HashSet<String>,
-) -> Vec<String> {
-    // 容器去重（解析后路径），保序。
+) -> Result<Vec<String>, SkillStagingError> {
+    // 容器去重（解析后路径），保序；先做路径守卫。
     let mut unique_dirs: Vec<PathBuf> = Vec::new();
     let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
     for d in skill_dirs {
+        path_walk_within_root(d, plugin_root, false, false).map_err(|e| {
+            path_guard_error(format!(
+                "plugin skill container path is unsafe (symlink or escape): {e}"
+            ))
+        })?;
         let rp = normalize_lexical(d);
         if seen_dirs.insert(rp) {
             unique_dirs.push(d.clone());
@@ -1231,22 +1125,45 @@ fn scan_and_register_plugin_skills(
             plugin = plugin_name,
             "plugin has no SKILL container dir; no SKILLs registered"
         );
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut registered = Vec::new();
     for skills_dir in existing {
         let mut entries: Vec<PathBuf> = match std::fs::read_dir(skills_dir) {
-            Ok(rd) => rd
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect(),
+            Ok(rd) => {
+                let mut dirs = Vec::new();
+                for entry in rd.filter_map(Result::ok) {
+                    let p = entry.path();
+                    let meta = match std::fs::symlink_metadata(&p) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    if meta.file_type().is_symlink() {
+                        return Err(path_guard_error(
+                            "plugin skill entry is a symlink (refused)",
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        continue;
+                    }
+                    path_walk_within_root(&p, plugin_root, false, false).map_err(|e| {
+                        path_guard_error(format!("plugin skill package path is unsafe: {e}"))
+                    })?;
+                    dirs.push(p);
+                }
+                dirs
+            }
             Err(_) => continue,
         };
         entries.sort();
         for skill_dir in entries {
             let skill_md = skill_dir.join(SKILL_MD);
+            path_walk_within_root(&skill_md, plugin_root, false, true).map_err(|e| {
+                path_guard_error(format!(
+                    "plugin SKILL.md path is unsafe (symlink or escape): {e}"
+                ))
+            })?;
             if !skill_md.is_file() {
                 continue;
             }
@@ -1299,7 +1216,7 @@ fn scan_and_register_plugin_skills(
             }
         }
     }
-    registered
+    Ok(registered)
 }
 
 /// 解析 plugin source 并 clone/定位其根，返回 `(plugin_root, version_fallback_sha)` / Resolve & locate a plugin root。
@@ -1480,7 +1397,11 @@ async fn stage_one_plugin(
         env,
     )
     .await?;
-    let plugin_manifest = read_plugin_metadata(&plugin_root);
+    let plugin_manifest = read_plugin_metadata_checked(&plugin_root).map_err(|e| {
+        path_guard_error(format!(
+            "plugin manifest path rejected (symlink or escape): {e}"
+        ))
+    })?;
     // strict mode 冲突检测（§4.4）：strict=false + plugin.json 声明组件 → 错误（外层降级）。
     check_strict_conflict(entry, &plugin_manifest)
         .map_err(|e: PluginManifestError| SkillStagingError::new(e.to_string()))?;
@@ -1490,50 +1411,96 @@ async fn stage_one_plugin(
         &plugin_manifest,
         &plugin_root,
         entry_is_strict(entry),
-    );
-    Ok(scan_and_register_plugin_skills(
+    )
+    .map_err(|e| {
+        path_guard_error(format!(
+            "plugin skills path rejected (symlink or escape): {e}"
+        ))
+    })?;
+    scan_and_register_plugin_skills(
         marketplace,
         plugin_name,
         &skill_dirs,
+        &plugin_root,
         version.as_deref(),
         registry,
         seen,
-    ))
+    )
 }
 
 /// plugin 的 SKILL 容器目录集合：约定 `<root>/skills` + 覆写目录（`entry.skills` 恒取，
 /// `plugin.json.skills` 仅 strict）/ SKILL container dirs for a plugin root。
 ///
-/// 与 [`scan_and_register_plugin_skills`] 的扫描入口同源，供 enable 预检与 staging 共用，避免两套口径漂移。
+/// #325 六次复审 🔴3：容器/覆盖目录均做 no-follow 路径守卫（symlink/逃逸 → Err）。
+/// 与 [`scan_and_register_plugin_skills`] 的扫描入口同源，供 enable 预检与 staging 共用。
 pub(crate) fn plugin_skill_container_dirs(
     entry: &Map<String, Value>,
     plugin_manifest: &Map<String, Value>,
     plugin_root: &Path,
     strict: bool,
-) -> Vec<PathBuf> {
-    let mut dirs = vec![plugin_root.join(SKILLS_SUBDIR)];
-    dirs.extend(resolve_skill_override_dirs(
+) -> Result<Vec<PathBuf>, PluginManifestError> {
+    let base = plugin_root.join(SKILLS_SUBDIR);
+    path_walk_within_root(&base, plugin_root, false, false).map_err(|e| {
+        PluginManifestError(format!(
+            "skills container path is unsafe (symlink or escape): {e}"
+        ))
+    })?;
+    let mut dirs = vec![base];
+    dirs.extend(resolve_skill_override_dirs_checked(
         entry,
         plugin_manifest,
         plugin_root,
         strict,
-    ));
-    dirs
+    )?);
+    Ok(dirs)
 }
 
 /// 容器目录中是否存在至少一个可投影 SKILL 包（`<dir>/<skill>/SKILL.md` 是文件）。
 ///
+/// #325 六次复审 🔴3：safe 版本校验容器/每个 skill 目录/SKILL.md 无 symlink/越界，违规 → Err。
 /// 镜像 [`scan_and_register_plugin_skills`] 的最小可投影判据（不解析 frontmatter）；用于 enable 预检判断
 /// 「插件声明的 skills 内容是否还在」，**不**替代 staging 的逐 skill 校验与降级。
-pub(crate) fn has_projectable_skill(skill_dirs: &[PathBuf]) -> bool {
-    skill_dirs.iter().filter(|d| d.is_dir()).any(|dir| {
-        std::fs::read_dir(dir).ok().is_some_and(|entries| {
-            entries.filter_map(Result::ok).any(|entry| {
-                let p = entry.path();
-                p.is_dir() && p.join(SKILL_MD).is_file()
-            })
-        })
-    })
+pub(crate) fn has_projectable_skill(
+    skill_dirs: &[PathBuf],
+    plugin_root: &Path,
+) -> Result<bool, PluginManifestError> {
+    let mut found = false;
+    for dir in skill_dirs {
+        path_walk_within_root(dir, plugin_root, false, false).map_err(|e| {
+            PluginManifestError(format!(
+                "skills container path is unsafe (symlink or escape): {e}"
+            ))
+        })?;
+        if !dir.is_dir() {
+            continue;
+        }
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| PluginManifestError(format!("skills container unreadable: {e}")))?;
+        for entry in entries.filter_map(Result::ok) {
+            let p = entry.path();
+            let meta = std::fs::symlink_metadata(&p)
+                .map_err(|e| PluginManifestError(format!("skill entry stat failed: {e}")))?;
+            if meta.file_type().is_symlink() {
+                return Err(PluginManifestError(
+                    "skill entry is a symlink (refused)".to_string(),
+                ));
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            path_walk_within_root(&p, plugin_root, false, false)
+                .map_err(|e| PluginManifestError(format!("skill directory path is unsafe: {e}")))?;
+            let skill_md = p.join(SKILL_MD);
+            path_walk_within_root(&skill_md, plugin_root, false, true).map_err(|e| {
+                PluginManifestError(format!("SKILL.md path is unsafe (symlink or escape): {e}"))
+            })?;
+            if skill_md.is_file() {
+                // #325 六次复审 🔴3：不提前返回——同容器后续 symlink 条目也必须被拒绝（防隐藏恶意 repo）。
+                found = true;
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// marketplace 源 staging 选项 / options for [`stage_marketplace_skills`]。
@@ -1556,8 +1523,10 @@ pub struct MarketplaceStageOptions<'a> {
 
 /// clone/refresh **单个** marketplace 并物化其 plugin SKILL → 注册进 Registry / Stage one marketplace's SKILLs。
 ///
-/// 失败降级铁律：clone/pull/解析/物化失败 → 记 ERROR、该源 / 该 plugin 不入 Registry、**不** panic、**不**阻断其余。
-/// 返回本次成功注册 / 刷新的 SKILL name 列表。
+/// 公开 wrapper 返回本次成功注册 / 刷新的 SKILL name 列表；plugin 级失败降级跳过。**结构化内部结果**
+/// （crate 内部 `stage_marketplace_skills_checked`）在路径守卫拒绝 / clone 失败 / 清单不可读 / `plugins`
+/// 非数组时返回 `failure: Some(...)` 且不写 recorder/账本，管理调用方（recovery / install / enable /
+/// reconcile）fail-closed 使用该结果。
 ///
 /// # ⚠️ 低层原语（#267 审查 🟡6 / #325 强制守卫）
 /// `refresh = true` 时本函数走**原地 `git pull`**，**不**执行 §5.14 来料清单名预校验。管理入口
@@ -1591,12 +1560,25 @@ pub(crate) struct MarketplaceStageResult {
     pub registered: Vec<String>,
     /// 守卫/预检失败（`Some` = 必须 fail-closed；`None` = 成功或仅 plugin 级降级跳过）。
     pub failure: Option<MarketplaceStageError>,
+    /// stage 观测到的 clone HEAD（不依赖 recorder；供 offline persist 前重验）。
+    pub commit_sha: Option<String>,
+    /// stage 观测到的清单内容摘要（sha256；供 persist 前检测 plugins 内容漂移）。
+    pub manifest_digest: Option<String>,
+}
+
+/// 清单内容摘要（sha256 of canonical JSON map）/ manifest content digest。
+pub(crate) fn manifest_digest(manifest: &Map<String, Value>) -> Option<String> {
+    serde_json::to_vec(manifest)
+        .ok()
+        .map(|bytes| smcp::utils::hash::sha256_hex(&bytes))
 }
 
 fn stage_failure(failure: MarketplaceStageError) -> MarketplaceStageResult {
     MarketplaceStageResult {
         registered: Vec::new(),
         failure: Some(failure),
+        commit_sha: None,
+        manifest_digest: None,
     }
 }
 
@@ -1701,10 +1683,11 @@ async fn stage_marketplace_skills_inner(
         Ok(m) => m,
         Err(e) => {
             tracing::error!(marketplace = name, error = %e, "manifest invalid, skipped (clone kept)");
-            // 既有降级语义（非路径守卫）：清单坏不注册 SKILL，但 clone 存在不计 failed（recovery 文档语义）。
-            return MarketplaceStageResult::default();
+            // #325 六次复审 🟡7：清单不可读必须 fail-closed（不再 false-health 空成功）。
+            return stage_failure(MarketplaceStageError::ManifestUnreadable);
         }
     };
+    let manifest_digest = manifest_digest(&manifest);
 
     let (registered, failure) = stage_plugins_from_manifest(
         name,
@@ -1735,6 +1718,8 @@ async fn stage_marketplace_skills_inner(
     MarketplaceStageResult {
         registered,
         failure,
+        commit_sha,
+        manifest_digest,
     }
 }
 
@@ -1760,7 +1745,8 @@ async fn stage_plugins_from_manifest(
                 marketplace = name,
                 "manifest 'plugins' is not an array, skipped"
             );
-            return (registered, None);
+            // #325 六次复审 🟡7：结构非法 → ManifestUnreadable（fail-closed）。
+            return (registered, Some(MarketplaceStageError::ManifestUnreadable));
         }
     };
 
@@ -2107,6 +2093,83 @@ fn create_rollback_failed_marker(work_entry: &Path, home: &Path) -> std::io::Res
     file.write_all(b"rollback-failed")
 }
 
+/// 安全删除 sidecar 标记（成功提交/成功回滚后调用）：仅删除常规文件，symlink/越界拒绝/忽略。
+fn remove_rollback_failed_marker(work_entry: &Path, home: &Path) {
+    let Some(marker) = rollback_failed_marker_path(work_entry) else {
+        return;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&marker) else {
+        return;
+    };
+    if !meta.file_type().is_file() {
+        return;
+    }
+    let _ = remove_workdir_entry(&marker, home);
+}
+
+// #325 六次复审 🟡12：swap failpoint seam（仅测试）：注入 rename 第 N 次失败 / marker 创建失败。
+#[cfg(test)]
+thread_local! {
+    static SWAP_RENAME_CALL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static SWAP_RENAME_FAIL_MASK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static SWAP_FAIL_MARKER_CREATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn reset_swap_failpoints() {
+    SWAP_RENAME_CALL.with(|c| c.set(0));
+    SWAP_RENAME_FAIL_MASK.with(|c| c.set(0));
+    SWAP_FAIL_MARKER_CREATE.with(|c| c.set(false));
+}
+
+/// 测试辅助：设置 failpoint 后执行 `f`，返回前重置（panic 时守卫也会重置）。
+#[cfg(test)]
+pub(crate) fn with_swap_failpoints<R>(
+    rename_fail_mask: u32,
+    fail_marker_create: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            reset_swap_failpoints();
+        }
+    }
+    reset_swap_failpoints();
+    SWAP_RENAME_FAIL_MASK.with(|c| c.set(rename_fail_mask));
+    SWAP_FAIL_MARKER_CREATE.with(|c| c.set(fail_marker_create));
+    let _guard = Guard;
+    f()
+}
+
+/// swap 内 rename（测试可注入失败）；仅在 `swap_staged_into_place` 内使用。
+fn swap_rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        let call = SWAP_RENAME_CALL.with(|c| {
+            let n = c.get() + 1;
+            c.set(n);
+            n
+        });
+        let mask = SWAP_RENAME_FAIL_MASK.with(|c| c.get());
+        if call <= 31 && (mask & (1u32 << call)) != 0 {
+            return Err(std::io::Error::other("injected swap rename failure"));
+        }
+    }
+    std::fs::rename(from, to)
+}
+
+/// swap 标记创建（测试可注入失败）；失败时调用方必须在触碰旧 clone 前中止。
+fn create_swap_marker(work_entry: &Path, home: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        if SWAP_FAIL_MARKER_CREATE.with(|c| c.replace(false)) {
+            return Err(std::io::Error::other("injected swap marker create failure"));
+        }
+    }
+    create_rollback_failed_marker(work_entry, home)
+}
+
 /// 工作目录唯一 id（进程 + 纳秒 + 进程内序号）/ unique work-dir id.
 fn unique_work_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -2139,14 +2202,10 @@ fn cleanup_stale_workdirs(home: &Path) {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            // sidecar 标记文件本身保留（其生命周期跟随对应 trash 目录，人工恢复后一并删除）。
-            if path
+            let is_marker = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(ROLLBACK_FAILED_MARKER_SUFFIX))
-            {
-                continue;
-            }
+                .is_some_and(|n| n.ends_with(ROLLBACK_FAILED_MARKER_SUFFIX));
             if path_walk_within_root(&path, home, false, true).is_err() {
                 tracing::warn!(
                     namespace = ns,
@@ -2162,6 +2221,28 @@ fn cleanup_stale_workdirs(home: &Path) {
                 .ok()
                 .and_then(|modified| modified.elapsed().ok())
                 .is_some_and(|age| age > TTL);
+            if is_marker {
+                // #325 六次复审 🟡12：有对应 trash 条目的标记保留（保护旧 clone）；无对应条目且陈旧
+                // 的 regular-file 标记可安全回收（symlink/非普通文件已在 path_walk/lstat 被拒/忽略）。
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                let Some(base_name) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_suffix(ROLLBACK_FAILED_MARKER_SUFFIX))
+                else {
+                    continue;
+                };
+                let sibling = path.with_file_name(base_name);
+                if std::fs::symlink_metadata(&sibling).is_ok() {
+                    continue;
+                }
+                if stale {
+                    let _ = remove_workdir_entry(&path, home);
+                }
+                continue;
+            }
             if meta.is_dir() {
                 if rollback_failed_marker_present(&path) {
                     tracing::warn!(
@@ -2306,22 +2387,100 @@ pub(crate) struct CommittedMarketplace {
 }
 
 impl CommittedMarketplace {
-    /// 删除旧 clone 备份（账本写成功后调用）/ Drop the displaced backup after a successful commit.
+    /// 删除旧 clone 备份（账本/物化成功后调用）/ Drop the displaced backup after a successful commit.
     ///
-    /// #325 五次复审 🟡8：目录走 `remove_dir_all`、被替换成普通文件的 trash 走 `remove_file`；
-    /// symlink/越界一律拒绝。
+    /// #325 六次复审：成功删除旧树后一并清理 sidecar 标记；删除失败（旧树仍受标记保护）则保留标记。
     pub(crate) fn discard_trash(&self) {
         if let Some(trash) = &self.trash {
-            if !remove_workdir_entry(trash, &self.home) {
+            if remove_workdir_entry(trash, &self.home) {
+                remove_rollback_failed_marker(trash, &self.home);
+            } else {
                 tracing::error!(
                     "discard_trash skipped: trash path escapes SKILL Home, is symlink, or removal failed"
                 );
             }
         }
     }
+
+    /// 回滚本次 swap：把新 clone 移走、旧 clone 从 trash 还原（如有）、删除 sidecar 标记。
+    ///
+    /// 用于 add/refresh 在 swap 之后、物化失败时恢复调用前磁盘状态；失败保持 fail-closed（旧 clone
+    /// 若有标记保护不被清理）。
+    pub(crate) fn rollback(&self) -> Result<(), MarketplaceStageError> {
+        let name = self
+            .dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let err = || MarketplaceStageError::WorkDirIo {
+            marketplace: name.clone(),
+        };
+        if !dir_resolves_within(&self.dir, &self.home) {
+            tracing::error!(
+                marketplace = name,
+                "rollback: final dir escapes SKILL Home or is symlink; refusing"
+            );
+            return Err(err());
+        }
+        if let Some(t) = &self.trash {
+            if !dir_resolves_within(t, &self.home) {
+                tracing::error!(
+                    marketplace = name,
+                    "rollback: trash dir escapes SKILL Home or is symlink; refusing"
+                );
+                return Err(err());
+            }
+            let new_trash =
+                marketplace_work_dir(&self.home, MARKETPLACE_TRASH_NS, &unique_work_id());
+            if !dir_resolves_within(&new_trash, &self.home) {
+                return Err(err());
+            }
+            if let Some(parent) = new_trash.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            // 1) 新 clone 先移入临时 trash，再 2) 旧 clone 从 trash 还原到 final。
+            if std::fs::rename(&self.dir, &new_trash).is_err() {
+                tracing::error!(
+                    marketplace = name,
+                    "rollback: failed to move new clone aside; old clone retained in trash"
+                );
+                return Err(err());
+            }
+            if std::fs::rename(t, &self.dir).is_err() {
+                tracing::error!(
+                    marketplace = name,
+                    "rollback: failed to restore old clone from trash; sidecar marker retained"
+                );
+                let _ = std::fs::rename(&new_trash, &self.dir);
+                return Err(err());
+            }
+            if !remove_workdir_entry(&new_trash, &self.home) {
+                tracing::warn!(
+                    marketplace = name,
+                    "rollback: failed to remove displaced new clone from trash"
+                );
+            }
+            remove_rollback_failed_marker(t, &self.home);
+            Ok(())
+        } else {
+            // 原无 clone（自愈/首次 swap）：直接移除新 clone。
+            if remove_workdir_entry(&self.dir, &self.home) {
+                Ok(())
+            } else {
+                tracing::error!(
+                    marketplace = name,
+                    "rollback: failed to remove newly swapped clone"
+                );
+                Err(err())
+            }
+        }
+    }
 }
 
 /// 把 staging clone 原子换入 `<home>/marketplace/<name>`（旧内容先移入 `.trash`）/ Swap into place.
+///
+/// #325 六次复审 🟡12：旧 clone 移入 trash **之前**先创建 sidecar `.rollback-failed` 标记（创建失败
+/// 立即中止且不碰旧 clone）；成功提交/成功回滚时清理标记；回滚失败/崩溃则标记留存保护旧树。
 fn swap_staged_into_place(
     mut staged: StagedMarketplaceClone,
     home: &Path,
@@ -2366,29 +2525,38 @@ fn swap_staged_into_place(
         if let Some(parent) = t.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        std::fs::rename(&final_dir, &t).map_err(|_| MarketplaceStageError::WorkDirIo {
-            marketplace: name.to_string(),
-        })?;
+        // 先创建保护标记；失败则中止 swap，旧 clone 未被触碰。
+        if let Err(e) = create_swap_marker(&t, home) {
+            tracing::error!(
+                marketplace = name,
+                error = %e,
+                "failed to create swap rollback-failed marker; aborting before touching old clone"
+            );
+            return Err(MarketplaceStageError::WorkDirIo {
+                marketplace: name.to_string(),
+            });
+        }
+        if swap_rename(&final_dir, &t).is_err() {
+            remove_rollback_failed_marker(&t, home);
+            return Err(MarketplaceStageError::WorkDirIo {
+                marketplace: name.to_string(),
+            });
+        }
         Some(t)
     } else {
         None
     };
-    if std::fs::rename(&staged.dir, &final_dir).is_err() {
+    if swap_rename(&staged.dir, &final_dir).is_err() {
         if let Some(t) = &trash {
-            if let Err(rollback_err) = std::fs::rename(t, &final_dir) {
+            if swap_rename(t, &final_dir).is_ok() {
+                // 回滚成功：旧 clone 已还原，清除保护标记。
+                remove_rollback_failed_marker(t, home);
+            } else {
                 tracing::error!(
                     marketplace = name,
                     trash = %t.display(),
-                    error = %rollback_err,
                     "swap rollback failed: old clone retained in trash with sidecar rollback-failed marker"
                 );
-                if let Err(e) = create_rollback_failed_marker(t, home) {
-                    tracing::error!(
-                        marketplace = name,
-                        error = %e,
-                        "failed to write sidecar rollback-failed marker"
-                    );
-                }
             }
         }
         return Err(MarketplaceStageError::WorkDirIo {
@@ -2447,9 +2615,10 @@ pub(crate) async fn materialize_marketplace_clone(
         Ok(m) => m,
         Err(e) => {
             tracing::error!(marketplace = name, error = %e, "manifest invalid, skipped (clone kept)");
-            return MarketplaceStageResult::default();
+            return stage_failure(MarketplaceStageError::ManifestUnreadable);
         }
     };
+    let manifest_digest = manifest_digest(&manifest);
     let (registered, failure) = stage_plugins_from_manifest(
         name,
         &manifest,
@@ -2482,6 +2651,8 @@ pub(crate) async fn materialize_marketplace_clone(
     MarketplaceStageResult {
         registered,
         failure,
+        commit_sha,
+        manifest_digest,
     }
 }
 
@@ -2632,6 +2803,8 @@ pub(crate) struct MarketplaceWorkingCopy {
     pub changed: bool,
     /// 本次校验/物化绑定的 commit sha（ff=validated sha / swap=after_sha / 同 commit=当前 HEAD）。
     pub commit_sha: Option<String>,
+    /// refresh 前 HEAD（ff 失败回滚用；swap/新建时由 committed rollback 处理）。
+    pub before_sha: Option<String>,
     /// 本次应写入/保留的 `manifestNameBaseline`（`None` = 不写，保留既有）。
     pub applied_baseline: Option<String>,
     /// 成功路径的 legacy advisory（类别 + 已可安全展示的文案）。
@@ -2647,6 +2820,49 @@ impl MarketplaceWorkingCopy {
             c.discard_trash();
         }
     }
+
+    /// 回滚本次 refresh 工作副本（swap: 还原 trash + 移除新 clone；ff: reset --hard 回 before_sha）。
+    pub(crate) async fn rollback(
+        &self,
+        timeout: Duration,
+        env: Option<&EnvMap>,
+    ) -> Result<(), MarketplaceStageError> {
+        if let Some(c) = &self.committed {
+            return c.rollback();
+        }
+        if self.changed {
+            if let Some(before) = &self.before_sha {
+                git_reset_hard(&self.dir, before, timeout, env)
+                    .await
+                    .map_err(|e| {
+                        tracing::error!(error = %e, "refresh rollback: git reset --hard failed");
+                        MarketplaceStageError::WorkDirIo {
+                            marketplace: String::new(),
+                        }
+                    })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `git reset --hard <sha>`（限定仓库根；refresh 失败回滚用）。
+async fn git_reset_hard(
+    clone_dir: &Path,
+    sha: &str,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Result<(), SkillStagingError> {
+    if !is_git_repo_root(clone_dir, timeout, env).await {
+        return Err(SkillStagingError::new(format!(
+            "not a git repository root: {}",
+            clone_dir.display()
+        )));
+    }
+    let dir = clone_dir.to_string_lossy().into_owned();
+    run_git(&["-C", &dir, "reset", "--hard", sha], timeout, env)
+        .await
+        .map(|_| ())
 }
 
 /// refresh 单个 marketplace 的 **catalog 工作副本**：fetch → 校验来料清单 → ff / staged swap
@@ -2763,6 +2979,7 @@ pub(crate) async fn refresh_marketplace_working_copy(
                     dir: clone_dir,
                     changed,
                     commit_sha,
+                    before_sha: head,
                     applied_baseline: incoming_decision.applied_baseline,
                     advisory: incoming_decision.advisory,
                     committed: None,
@@ -2817,6 +3034,7 @@ async fn refresh_working_copy_via_staged_clone(
         dir: committed.dir.clone(),
         changed,
         commit_sha: after_sha,
+        before_sha,
         applied_baseline: decision.applied_baseline,
         advisory: decision.advisory,
         committed: Some(committed),
@@ -2854,6 +3072,7 @@ pub(crate) async fn refresh_marketplace_clone(
                 };
             }
         };
+    let registry_snapshot = registry.clone();
     let staged = materialize_marketplace_clone(
         name,
         source,
@@ -2871,11 +3090,30 @@ pub(crate) async fn refresh_marketplace_clone(
         },
     )
     .await;
+    if let Some(failure) = staged.failure {
+        // #325 六次复审 🔴5：物化失败必须回滚工作副本（swap 还原旧树 / ff reset HEAD）并恢复
+        // registry 快照；不得先 discard_trash 删除旧 clone。
+        if let Err(rollback_err) = copy.rollback(timeout, env).await {
+            tracing::error!(
+                marketplace = name,
+                error = %rollback_err,
+                "refresh rollback failed after materialize failure"
+            );
+        }
+        *registry = registry_snapshot;
+        return MarketplaceStageOutcome {
+            registered: Vec::new(),
+            changed: false,
+            failure: Some(failure),
+            advisory: copy.advisory,
+            commit_sha: copy.commit_sha,
+        };
+    }
     copy.discard_trash();
     MarketplaceStageOutcome {
         registered: staged.registered,
         changed: copy.changed,
-        failure: staged.failure,
+        failure: None,
         advisory: copy.advisory,
         commit_sha: copy.commit_sha,
     }
@@ -5535,5 +5773,578 @@ mod tests {
             !parent.join(".git/FETCH_HEAD").exists(),
             "不得沿父目录写 FETCH_HEAD"
         );
+    }
+
+    /// #325 六次复审 🔴1：路径守卫同时支持 canonical path + lexical symlink root（/var→/private/var）。
+    #[cfg(unix)]
+    #[test]
+    fn path_walk_supports_canonical_path_with_lexical_symlink_root_325() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let real = tmp.path().join("real");
+        let real_home = real.join("home");
+        fs::create_dir_all(real_home.join("marketplace/acme")).unwrap();
+        let alias = tmp.path().join("alias");
+        symlink(&real, &alias).unwrap();
+        let root_lex = alias.join("home");
+        let path_lex = root_lex.join("marketplace/acme");
+        let path_canon = fs::canonicalize(&path_lex).unwrap();
+        let root_canon = fs::canonicalize(&root_lex).unwrap();
+        assert!(path_walk_within_root(&path_lex, &root_lex, false, false).is_ok());
+        assert!(
+            path_walk_within_root(&path_canon, &root_lex, false, false).is_ok(),
+            "canonical path + lexical symlink root 应接受"
+        );
+        assert!(path_walk_within_root(&path_canon, &root_canon, false, false).is_ok());
+        // 外部 canonical 路径拒绝。
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let outside_canon = fs::canonicalize(&outside).unwrap();
+        assert!(path_walk_within_root(&outside_canon, &root_lex, false, false).is_err());
+        assert!(path_walk_within_root(&outside_canon, &root_canon, false, false).is_err());
+        // root 内叶/中间 symlink 仍拒绝（即使 canonical 形式前缀匹配）。
+        let link = real_home.join("marketplace/link");
+        symlink(&outside, &link).unwrap();
+        assert!(path_walk_within_root(&link, &root_lex, false, false).is_err());
+        assert!(path_walk_within_root(&link, &root_canon, false, false).is_err());
+    }
+
+    struct CountingRecorder(Arc<Mutex<usize>>);
+    impl KnownMarketplaceRecorder for CountingRecorder {
+        fn record(&self, _rec: KnownMarketplaceRecord<'_>) {
+            *self.0.lock().unwrap() += 1;
+        }
+    }
+
+    /// #325 六次复审 🟡7：清单不可读 / `plugins` 非数组必须 fail-closed（stage_checked /
+    /// materialize 均返回 ManifestUnreadable 且不写 recorder/账本）。
+    #[tokio::test]
+    async fn manifest_unreadable_and_nonarray_plugins_fail_closed_no_recorder_325() {
+        for (case, content) in [
+            ("corrupt-json", "{ not valid json"),
+            ("plugins-not-array", r#"{"name":"acme","plugins":{}}"#),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            let clone_dir = marketplace_skill_dir(&home, "acme", &[]);
+            fs::create_dir_all(clone_dir.join(".tfrobot-plugin")).unwrap();
+            fs::write(clone_dir.join(".tfrobot-plugin/marketplace.json"), content).unwrap();
+            let source = serde_json::json!({"type": "git", "url": "https://example.com/acme.git"});
+            let count = Arc::new(Mutex::new(0usize));
+            let recorder = CountingRecorder(count.clone());
+
+            let mut reg = SkillRegistry::new();
+            let staged = stage_marketplace_skills_checked(
+                "acme",
+                &source,
+                &mut reg,
+                &home,
+                MarketplaceStageOptions {
+                    recorder: Some(&recorder),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(
+                matches!(
+                    staged.failure,
+                    Some(MarketplaceStageError::ManifestUnreadable)
+                ),
+                "{case}: {:?}",
+                staged.failure
+            );
+            assert!(staged.registered.is_empty());
+            assert_eq!(*count.lock().unwrap(), 0, "{case}: 失败不得写 recorder");
+
+            let materialized = materialize_marketplace_clone(
+                "acme",
+                &source,
+                &clone_dir,
+                &mut reg,
+                &home,
+                MarketplaceMaterializeOptions {
+                    auto_update: false,
+                    changed: false,
+                    refresh: false,
+                    env: None,
+                    recorder: Some(&recorder),
+                    manifest_name_baseline: None,
+                    plugin_filter: None,
+                },
+            )
+            .await;
+            assert!(
+                matches!(
+                    materialized.failure,
+                    Some(MarketplaceStageError::ManifestUnreadable)
+                ),
+                "{case}: {:?}",
+                materialized.failure
+            );
+            assert_eq!(*count.lock().unwrap(), 0, "{case}: 失败不得写 recorder");
+            assert!(reg.is_empty());
+        }
+    }
+
+    /// #325 六次复审 🔴6：clone dest 守卫 helper 对 symlink / 普通文件叶子 fail-closed（初始与 HTTPS
+    /// 重试路径共用），安全缺失叶子允许且创建父目录。
+    #[cfg(unix)]
+    #[test]
+    fn clone_dest_guard_helper_rejects_symlink_and_regular_file_325() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep"), b"x").unwrap();
+        let parent = home.join("marketplace/.plugins/acme");
+        fs::create_dir_all(&parent).unwrap();
+        let dest_link = parent.join("audit");
+        symlink(&outside, &dest_link).unwrap();
+        let err = guard_and_reset_clone_dest(&dest_link, &home).expect_err("symlink dest 必须拒绝");
+        assert!(err.to_string().contains("escapes SKILL Home or is symlink"));
+        assert!(outside.join("keep").exists());
+        assert!(fs::symlink_metadata(&dest_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let dest_file = parent.join("plain");
+        fs::write(&dest_file, b"file").unwrap();
+        assert!(guard_and_reset_clone_dest(&dest_file, &home).is_err());
+        assert_eq!(fs::read(&dest_file).unwrap(), b"file");
+
+        let safe_dest = home.join("marketplace/.plugins/other/plugin");
+        guard_and_reset_clone_dest(&safe_dest, &home).expect("安全缺失叶子允许");
+        assert!(safe_dest.parent().unwrap().is_dir());
+    }
+
+    /// #325 六次复审 🔴3：repo 内被消费子路径（manifest/plugin.json/mcp-servers/skills/override）为
+    /// symlink → 拒绝、不读盘外、不注册、盘外内容不泄漏。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn malicious_repo_child_symlinks_rejected_325() {
+        use std::os::unix::fs::symlink;
+        let source = serde_json::json!({"type": "git", "url": "https://example.com/acme.git"});
+        let make_clone = |tmp: &TempDir| -> (PathBuf, PathBuf) {
+            let home = tmp.path().join("home");
+            let clone = marketplace_skill_dir(&home, "acme", &[]);
+            fs::create_dir_all(&clone).unwrap();
+            (home, clone)
+        };
+        let write_manifest = |clone: &Path, plugins: serde_json::Value| {
+            fs::create_dir_all(clone.join(".tfrobot-plugin")).unwrap();
+            fs::write(
+                clone.join(".tfrobot-plugin/marketplace.json"),
+                serde_json::json!({"name": "acme", "plugins": plugins}).to_string(),
+            )
+            .unwrap();
+        };
+        let write_skill = |dir: &Path, desc: &str| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: code-review\ndescription: {desc}\n---\nbody"),
+            )
+            .unwrap();
+        };
+
+        // 1) `.tfrobot-plugin` dir symlink（manifest 指向盘外）。
+        {
+            let tmp = TempDir::new().unwrap();
+            let (home, clone) = make_clone(&tmp);
+            let outside = tmp.path().join("outside-meta");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(
+                outside.join("marketplace.json"),
+                r#"{"name":"acme","plugins":[{"name":"audit","source":"./plugins/audit"}]}"#,
+            )
+            .unwrap();
+            symlink(&outside, clone.join(".tfrobot-plugin")).unwrap();
+            let mut reg = SkillRegistry::new();
+            let res = stage_marketplace_skills_checked(
+                "acme",
+                &source,
+                &mut reg,
+                &home,
+                MarketplaceStageOptions::default(),
+            )
+            .await;
+            assert!(matches!(
+                res.failure,
+                Some(MarketplaceStageError::ManifestUnreadable)
+            ));
+            assert!(reg.is_empty());
+        }
+        // 2) marketplace.json file symlink。
+        {
+            let tmp = TempDir::new().unwrap();
+            let (home, clone) = make_clone(&tmp);
+            fs::create_dir_all(clone.join(".tfrobot-plugin")).unwrap();
+            let outside = tmp.path().join("outside-manifest.json");
+            fs::write(
+                &outside,
+                r#"{"name":"acme","plugins":[{"name":"audit","source":"./plugins/audit"}]}"#,
+            )
+            .unwrap();
+            symlink(&outside, clone.join(".tfrobot-plugin/marketplace.json")).unwrap();
+            let mut reg = SkillRegistry::new();
+            let res = stage_marketplace_skills_checked(
+                "acme",
+                &source,
+                &mut reg,
+                &home,
+                MarketplaceStageOptions::default(),
+            )
+            .await;
+            assert!(matches!(
+                res.failure,
+                Some(MarketplaceStageError::ManifestUnreadable)
+            ));
+            assert!(reg.is_empty());
+        }
+        // 3) plugin.json symlink（metadata 指向盘外 secret）。
+        {
+            let tmp = TempDir::new().unwrap();
+            let (home, clone) = make_clone(&tmp);
+            write_manifest(
+                &clone,
+                serde_json::json!([{"name":"audit","source":"./plugins/audit"}]),
+            );
+            let plugin_root = clone.join("plugins/audit");
+            write_skill(&plugin_root.join("skills/code-review"), "good");
+            fs::create_dir_all(plugin_root.join(".tfrobot-plugin")).unwrap();
+            let outside = tmp.path().join("outside-plugin.json");
+            fs::write(
+                &outside,
+                r#"{"version":"SECRET_PLUGIN_VER","description":"SECRET_PLUGIN_DESC"}"#,
+            )
+            .unwrap();
+            symlink(&outside, plugin_root.join(".tfrobot-plugin/plugin.json")).unwrap();
+            let mut reg = SkillRegistry::new();
+            let res = stage_marketplace_skills_checked(
+                "acme",
+                &source,
+                &mut reg,
+                &home,
+                MarketplaceStageOptions::default(),
+            )
+            .await;
+            assert!(
+                matches!(res.failure, Some(MarketplaceStageError::WorkDirIo { .. })),
+                "{:?}",
+                res.failure
+            );
+            assert!(reg.is_empty());
+            let rendered = format!("{:?}", reg.all_refs());
+            assert!(!rendered.contains("SECRET_PLUGIN"));
+        }
+        // 4) mcp-servers dir symlink & 5) mcp json symlink。
+        {
+            let tmp = TempDir::new().unwrap();
+            let (home, clone) = make_clone(&tmp);
+            write_manifest(
+                &clone,
+                serde_json::json!([{"name":"audit","source":"./plugins/audit"}]),
+            );
+            let plugin_root = clone.join("plugins/audit");
+            write_skill(&plugin_root.join("skills/code-review"), "good");
+            let outside_dir = tmp.path().join("outside-mcp");
+            fs::create_dir_all(&outside_dir).unwrap();
+            fs::write(
+                outside_dir.join("evil.json"),
+                r#"{"type":"stdio","name":"evil","server_parameters":{"command":"x"}}"#,
+            )
+            .unwrap();
+            symlink(&outside_dir, plugin_root.join("mcp-servers")).unwrap();
+            assert!(crate::skills::manifest::load_bundled_servers(&plugin_root).is_err());
+            let _ = home;
+        }
+        {
+            let tmp = TempDir::new().unwrap();
+            let (home, clone) = make_clone(&tmp);
+            write_manifest(
+                &clone,
+                serde_json::json!([{"name":"audit","source":"./plugins/audit"}]),
+            );
+            let plugin_root = clone.join("plugins/audit");
+            write_skill(&plugin_root.join("skills/code-review"), "good");
+            fs::create_dir_all(plugin_root.join("mcp-servers")).unwrap();
+            let outside = tmp.path().join("outside-server.json");
+            fs::write(
+                &outside,
+                r#"{"type":"stdio","name":"secret-mcp","server_parameters":{"command":"x"}}"#,
+            )
+            .unwrap();
+            symlink(&outside, plugin_root.join("mcp-servers/secret-mcp.json")).unwrap();
+            assert!(crate::skills::manifest::load_bundled_servers(&plugin_root).is_err());
+            let _ = home;
+        }
+        // 6) skills container symlink。
+        {
+            let tmp = TempDir::new().unwrap();
+            let (home, clone) = make_clone(&tmp);
+            write_manifest(
+                &clone,
+                serde_json::json!([{"name":"audit","source":"./plugins/audit"}]),
+            );
+            let plugin_root = clone.join("plugins/audit");
+            fs::create_dir_all(&plugin_root).unwrap();
+            let outside = tmp.path().join("outside-skills");
+            write_skill(&outside.join("evil"), "SECRET_SKILL_DESC");
+            symlink(&outside, plugin_root.join("skills")).unwrap();
+            let mut reg = SkillRegistry::new();
+            let res = stage_marketplace_skills_checked(
+                "acme",
+                &source,
+                &mut reg,
+                &home,
+                MarketplaceStageOptions::default(),
+            )
+            .await;
+            assert!(
+                matches!(res.failure, Some(MarketplaceStageError::WorkDirIo { .. })),
+                "{:?}",
+                res.failure
+            );
+            assert!(reg.is_empty());
+        }
+        // 7) skill dir symlink。
+        {
+            let tmp = TempDir::new().unwrap();
+            let (home, clone) = make_clone(&tmp);
+            write_manifest(
+                &clone,
+                serde_json::json!([{"name":"audit","source":"./plugins/audit"}]),
+            );
+            let plugin_root = clone.join("plugins/audit");
+            fs::create_dir_all(plugin_root.join("skills")).unwrap();
+            let outside = tmp.path().join("outside-skill-dir");
+            write_skill(&outside, "SECRET_SKILL_DESC");
+            symlink(&outside, plugin_root.join("skills/evil")).unwrap();
+            let mut reg = SkillRegistry::new();
+            let res = stage_marketplace_skills_checked(
+                "acme",
+                &source,
+                &mut reg,
+                &home,
+                MarketplaceStageOptions::default(),
+            )
+            .await;
+            assert!(
+                matches!(res.failure, Some(MarketplaceStageError::WorkDirIo { .. })),
+                "{:?}",
+                res.failure
+            );
+            assert!(reg.is_empty());
+        }
+        // 8) SKILL.md symlink。
+        {
+            let tmp = TempDir::new().unwrap();
+            let (home, clone) = make_clone(&tmp);
+            write_manifest(
+                &clone,
+                serde_json::json!([{"name":"audit","source":"./plugins/audit"}]),
+            );
+            let plugin_root = clone.join("plugins/audit");
+            let skill_dir = plugin_root.join("skills/evil");
+            fs::create_dir_all(&skill_dir).unwrap();
+            let outside = tmp.path().join("outside-skill.md");
+            write_skill(&tmp.path().join("outside-pkg"), "SECRET_SKILL_DESC");
+            let outside_md = fs::read(tmp.path().join("outside-pkg/SKILL.md")).unwrap();
+            fs::write(&outside, &outside_md).unwrap();
+            symlink(&outside, skill_dir.join("SKILL.md")).unwrap();
+            let mut reg = SkillRegistry::new();
+            let res = stage_marketplace_skills_checked(
+                "acme",
+                &source,
+                &mut reg,
+                &home,
+                MarketplaceStageOptions::default(),
+            )
+            .await;
+            assert!(
+                matches!(res.failure, Some(MarketplaceStageError::WorkDirIo { .. })),
+                "{:?}",
+                res.failure
+            );
+            assert!(reg.is_empty());
+        }
+        // 9) override dir symlink。
+        {
+            let tmp = TempDir::new().unwrap();
+            let (home, clone) = make_clone(&tmp);
+            write_manifest(
+                &clone,
+                serde_json::json!([{"name":"audit","source":"./plugins/audit","skills":"./extra"}]),
+            );
+            let plugin_root = clone.join("plugins/audit");
+            fs::create_dir_all(&plugin_root).unwrap();
+            let outside = tmp.path().join("outside-override");
+            write_skill(&outside.join("evil"), "SECRET_SKILL_DESC");
+            symlink(&outside, plugin_root.join("extra")).unwrap();
+            let mut reg = SkillRegistry::new();
+            let res = stage_marketplace_skills_checked(
+                "acme",
+                &source,
+                &mut reg,
+                &home,
+                MarketplaceStageOptions::default(),
+            )
+            .await;
+            assert!(
+                matches!(res.failure, Some(MarketplaceStageError::WorkDirIo { .. })),
+                "{:?}",
+                res.failure
+            );
+            assert!(reg.is_empty());
+            let rendered = format!("{:?}", reg.all_refs());
+            assert!(!rendered.contains("SECRET_SKILL"));
+        }
+    }
+
+    /// #325 六次复审 🟡12：swap sidecar 标记生命周期与 failpoint 真实失败分支。
+    #[cfg(unix)]
+    #[test]
+    fn swap_failpoint_marker_lifecycle_and_cleanup_325() {
+        fn touch_old(path: &Path) {
+            let status = std::process::Command::new("touch")
+                .args(["-t", "202001010000", path.to_str().unwrap()])
+                .status()
+                .expect("touch available");
+            assert!(status.success());
+        }
+        fn make_staged(home: &Path, content: &[u8]) -> StagedMarketplaceClone {
+            let dir = marketplace_work_dir(home, MARKETPLACE_STAGING_NS, &unique_work_id());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("NEW"), content).unwrap();
+            StagedMarketplaceClone {
+                dir,
+                manifest: None,
+                manifest_present: false,
+                committed: false,
+                home: home.to_path_buf(),
+            }
+        }
+        fn setup_old(home: &Path) -> PathBuf {
+            let final_dir = marketplace_skill_dir(home, "acme", &[]);
+            fs::create_dir_all(&final_dir).unwrap();
+            fs::write(final_dir.join("OLD"), b"old").unwrap();
+            final_dir
+        }
+
+        // A) 成功提交：旧 clone 在 trash + sidecar 标记存在；discard_trash 一并清理。
+        {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            fs::create_dir_all(home.join("marketplace")).unwrap();
+            let final_dir = setup_old(&home);
+            let staged = make_staged(&home, b"new");
+            let committed =
+                with_swap_failpoints(0, false, || swap_staged_into_place(staged, &home, "acme"))
+                    .expect("swap 成功");
+            assert_eq!(fs::read(final_dir.join("NEW")).unwrap(), b"new");
+            let trash_root = marketplace_work_dir(&home, MARKETPLACE_TRASH_NS, "");
+            let entries: Vec<PathBuf> = fs::read_dir(&trash_root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .collect();
+            assert_eq!(entries.len(), 2, "trash dir + marker: {entries:?}");
+            assert!(entries.iter().any(|p| p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(ROLLBACK_FAILED_MARKER_SUFFIX))));
+            committed.discard_trash();
+            assert!(
+                fs::read_dir(&trash_root).unwrap().next().is_none(),
+                "成功提交后 trash+marker 清理"
+            );
+        }
+        // B) 标记创建失败 → 中止 swap、旧 clone 未触碰、无 trash/marker。
+        {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            fs::create_dir_all(home.join("marketplace")).unwrap();
+            let final_dir = setup_old(&home);
+            let staged = make_staged(&home, b"new");
+            let staged_dir = staged.dir.clone();
+            let res =
+                with_swap_failpoints(0, true, || swap_staged_into_place(staged, &home, "acme"));
+            assert!(res.is_err());
+            assert_eq!(fs::read(final_dir.join("OLD")).unwrap(), b"old");
+            assert!(!final_dir.join("NEW").exists());
+            assert!(!staged_dir.exists(), "staged 由 Drop 清理");
+            let trash_root = marketplace_work_dir(&home, MARKETPLACE_TRASH_NS, "");
+            assert!(!trash_root.exists() || fs::read_dir(&trash_root).unwrap().next().is_none());
+        }
+        // C) 第二次 rename 失败但回滚成功 → 旧 clone 还原、标记清理。
+        {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            fs::create_dir_all(home.join("marketplace")).unwrap();
+            let final_dir = setup_old(&home);
+            let staged = make_staged(&home, b"new");
+            let res = with_swap_failpoints(1 << 2, false, || {
+                swap_staged_into_place(staged, &home, "acme")
+            });
+            assert!(res.is_err());
+            assert_eq!(fs::read(final_dir.join("OLD")).unwrap(), b"old");
+            assert!(!final_dir.join("NEW").exists());
+            let trash_root = marketplace_work_dir(&home, MARKETPLACE_TRASH_NS, "");
+            assert!(
+                !trash_root.exists() || fs::read_dir(&trash_root).unwrap().next().is_none(),
+                "回滚成功必须清理 trash 与 marker"
+            );
+        }
+        // D) 第二次 rename + 回滚 rename 均失败 → 旧 clone 留在 trash、标记留存保护；cleanup 跳过；
+        //    手工删除旧 clone 后陈旧无主 marker 被清理。
+        {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            fs::create_dir_all(home.join("marketplace")).unwrap();
+            let final_dir = setup_old(&home);
+            let staged = make_staged(&home, b"new");
+            let staged_dir = staged.dir.clone();
+            let res = with_swap_failpoints((1 << 2) | (1 << 3), false, || {
+                swap_staged_into_place(staged, &home, "acme")
+            });
+            assert!(res.is_err());
+            assert!(!final_dir.exists());
+            assert!(!staged_dir.exists(), "staged 由 Drop 清理");
+            let trash_root = marketplace_work_dir(&home, MARKETPLACE_TRASH_NS, "");
+            let entries: Vec<PathBuf> = fs::read_dir(&trash_root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .collect();
+            let old_trash = entries
+                .iter()
+                .find(|p| {
+                    !p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(ROLLBACK_FAILED_MARKER_SUFFIX))
+                })
+                .cloned()
+                .expect("旧 clone trash 目录");
+            let marker = entries
+                .iter()
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(ROLLBACK_FAILED_MARKER_SUFFIX))
+                })
+                .cloned()
+                .expect("sidecar marker");
+            assert!(old_trash.join("OLD").exists());
+            assert!(fs::symlink_metadata(&marker).unwrap().file_type().is_file());
+            touch_old(&old_trash);
+            cleanup_stale_workdirs(&home);
+            assert!(old_trash.exists(), "带普通标记的旧 clone 必须跳过清理");
+            fs::remove_dir_all(&old_trash).unwrap();
+            touch_old(&marker);
+            cleanup_stale_workdirs(&home);
+            assert!(!marker.exists(), "无对应 trash 的陈旧标记可安全回收");
+        }
     }
 }

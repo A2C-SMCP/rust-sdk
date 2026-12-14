@@ -4639,6 +4639,50 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::{sleep, Duration};
+    use tracing::instrument::WithSubscriber;
+
+    /// 共享 tracing callsite 的测试统一挂此 capture subscriber（#325 六次复审：callsite interest 为全局
+    /// 缓存，若仅部分用例挂 capture，未挂用例先命中会把 callsite 缓存为 never 令捕获偶发为空）。
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        fn contents(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
+        }
+    }
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture_subscriber() -> (
+        CapturedLogs,
+        impl tracing::Subscriber + Send + Sync + 'static,
+    ) {
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(logs.clone())
+            .finish();
+        (logs, subscriber)
+    }
 
     /// 最小假 client：`call_tool` 返回注入的 transport 错误，用于覆盖 `call_tool` 授权分流（AUTH-01 #23）。
     /// 余方法 trivial。Minimal fake whose `call_tool` returns an injected transport error.
@@ -7879,80 +7923,86 @@ mod tests {
     async fn toolmeta_malformed_declaration_discarded_no_config() {
         // V7a：畸形声明（tags 非 list[str] / 声明非对象 / tags 含非 str 元素）→ 丢弃 + 诊断；
         // tools/list 正常、工具可用——畸形不令工具消失；无配置终值 → `a2c_tool_meta` 键**删除**。
-        let manager = MCPServerManager::new();
-        setup_and_refresh(
-            &manager,
-            vec![(
-                "malformed",
-                vec![
-                    tool_with_meta(
-                        "bad_tags",
-                        serde_json::json!({"a2c_tool_meta": {"tags": "read"}}),
-                    ),
-                    tool_with_meta(
-                        "bad_shape",
-                        serde_json::json!({"a2c_tool_meta": "not-an-object"}),
-                    ),
-                    tool_with_meta(
-                        "bad_elem",
-                        serde_json::json!({"a2c_tool_meta": {"tags": ["read", 1]}}),
-                    ),
-                    tool_named("good_tool"),
-                ],
-                stdio_cfg("malformed", vec![], HashMap::new()),
-            )],
-        )
-        .await
-        .expect("refresh ok");
+        let (_logs, subscriber) = capture_subscriber();
+        let run = async {
+            let manager = MCPServerManager::new();
+            setup_and_refresh(
+                &manager,
+                vec![(
+                    "malformed",
+                    vec![
+                        tool_with_meta(
+                            "bad_tags",
+                            serde_json::json!({"a2c_tool_meta": {"tags": "read"}}),
+                        ),
+                        tool_with_meta(
+                            "bad_shape",
+                            serde_json::json!({"a2c_tool_meta": "not-an-object"}),
+                        ),
+                        tool_with_meta(
+                            "bad_elem",
+                            serde_json::json!({"a2c_tool_meta": {"tags": ["read", 1]}}),
+                        ),
+                        tool_named("good_tool"),
+                    ],
+                    stdio_cfg("malformed", vec![], HashMap::new()),
+                )],
+            )
+            .await
+            .expect("refresh ok");
 
-        let out = manager.list_available_tools_with_bundle_id().await;
-        let names: std::collections::HashSet<String> =
-            out.iter().map(|(_, t)| t.name.to_string()).collect();
-        assert_eq!(
-            names,
-            [
-                "malformed__bad_tags",
-                "malformed__bad_shape",
-                "malformed__bad_elem",
-                "malformed__good_tool"
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-            "畸形声明 MUST NOT 令工具消失"
-        );
-        for (_, tool) in &out {
-            assert!(
-                tool.meta
-                    .as_ref()
-                    .is_none_or(|m| !m.0.contains_key(A2C_TOOL_META)),
-                "无配置终值时畸形/无声明工具的 a2c_tool_meta 键 MUST 删除：{:?}",
-                tool.meta
+            let out = manager.list_available_tools_with_bundle_id().await;
+            let names: std::collections::HashSet<String> =
+                out.iter().map(|(_, t)| t.name.to_string()).collect();
+            assert_eq!(
+                names,
+                [
+                    "malformed__bad_tags",
+                    "malformed__bad_shape",
+                    "malformed__bad_elem",
+                    "malformed__good_tool"
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                "畸形声明 MUST NOT 令工具消失"
             );
-        }
+            for (_, tool) in &out {
+                assert!(
+                    tool.meta
+                        .as_ref()
+                        .is_none_or(|m| !m.0.contains_key(A2C_TOOL_META)),
+                    "无配置终值时畸形/无声明工具的 a2c_tool_meta 键 MUST 删除：{:?}",
+                    tool.meta
+                );
+            }
+        };
+        run.with_subscriber(subscriber).await;
     }
 
     #[tokio::test]
     async fn toolmeta_malformed_declaration_null_and_config_canonical_kept() {
         // V7b + 显式 null 声明：有配置终值 → 配置 canonical（维持现状），声明值（含 auto_apply）不进入；
         // 显式 `a2c_tool_meta: null` 属「声明非对象」畸形判据（canonical-final：Server null 不得原样出线）。
-        let mut tm = HashMap::new();
-        tm.insert(
-            "bad_tags".to_string(),
-            ToolMeta {
-                tags: Some(vec!["cfg".to_string()]),
-                ..Default::default()
-            },
-        );
-        tm.insert(
-            "null_with_config".to_string(),
-            ToolMeta {
-                tags: Some(vec!["cfg".to_string()]),
-                ..Default::default()
-            },
-        );
-        let manager = MCPServerManager::new();
-        setup_and_refresh(
+        let (_logs, subscriber) = capture_subscriber();
+        let run = async {
+            let mut tm = HashMap::new();
+            tm.insert(
+                "bad_tags".to_string(),
+                ToolMeta {
+                    tags: Some(vec!["cfg".to_string()]),
+                    ..Default::default()
+                },
+            );
+            tm.insert(
+                "null_with_config".to_string(),
+                ToolMeta {
+                    tags: Some(vec!["cfg".to_string()]),
+                    ..Default::default()
+                },
+            );
+            let manager = MCPServerManager::new();
+            setup_and_refresh(
             &manager,
             vec![(
                 "malformed",
@@ -7972,23 +8022,25 @@ mod tests {
         .await
         .expect("refresh ok");
 
-        let out = manager.list_available_tools_with_bundle_id().await;
-        for exposed_name in ["malformed__bad_tags", "malformed__null_with_config"] {
-            let tool = out
-                .iter()
-                .find(|(_, t)| t.name.as_ref() == exposed_name)
-                .expect("工具应暴露");
-            assert_eq!(
-                tool.1.meta.as_ref().unwrap().0[A2C_TOOL_META]["tags"],
-                serde_json::json!(["cfg"]),
-                "畸形声明 + 有配置 → 配置 canonical"
-            );
-            assert_eq!(
-                tool.1.meta.as_ref().unwrap().0[A2C_TOOL_META]["auto_apply"],
-                serde_json::Value::Null,
-                "声明 auto_apply 不进入终值"
-            );
-        }
+            let out = manager.list_available_tools_with_bundle_id().await;
+            for exposed_name in ["malformed__bad_tags", "malformed__null_with_config"] {
+                let tool = out
+                    .iter()
+                    .find(|(_, t)| t.name.as_ref() == exposed_name)
+                    .expect("工具应暴露");
+                assert_eq!(
+                    tool.1.meta.as_ref().unwrap().0[A2C_TOOL_META]["tags"],
+                    serde_json::json!(["cfg"]),
+                    "畸形声明 + 有配置 → 配置 canonical"
+                );
+                assert_eq!(
+                    tool.1.meta.as_ref().unwrap().0[A2C_TOOL_META]["auto_apply"],
+                    serde_json::Value::Null,
+                    "声明 auto_apply 不进入终值"
+                );
+            }
+        };
+        run.with_subscriber(subscriber).await;
     }
 
     #[tokio::test]
@@ -7997,37 +8049,7 @@ mod tests {
         // `test_available_tools_malformed_warns_per_refresh`）：每 server **每次** tools/list 刷新至多一条
         // 畸形声明诊断——同刷新批量畸形只打一条；跨刷新不累计抑制（`warned_servers` 是每次调用的局部量）。
         // 变异防护：若去重集被提为实例字段（跨刷新永久抑制）→ 计数 1 → 转红；若按工具有无去重 → 计数 4 → 转红。
-        use tracing::instrument::WithSubscriber;
-
-        #[derive(Clone, Default)]
-        struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl CapturedLogs {
-            fn contents(&self) -> String {
-                String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
-            }
-        }
-        impl std::io::Write for CapturedLogs {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-            type Writer = Self;
-            fn make_writer(&'a self) -> Self::Writer {
-                self.clone()
-            }
-        }
-
-        let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .without_time()
-            .with_writer(logs.clone())
-            .finish();
+        let (logs, subscriber) = capture_subscriber();
 
         let manager = MCPServerManager::new();
         let run = async {

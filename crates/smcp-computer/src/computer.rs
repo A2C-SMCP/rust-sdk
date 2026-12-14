@@ -1875,7 +1875,7 @@ impl<S: Session> Computer<S> {
     /// 经 [`resolve_snapshot`] 消费 [#147](Self::embed_servers) 投影的 `origin=embed`。
     pub(crate) fn non_plugin_declared_bundle_ids(
         &self,
-        home: &std::path::Path,
+        _home: &std::path::Path,
         env: Option<&EnvMap>,
     ) -> std::collections::HashSet<BundleId> {
         use crate::settings::config::snapshot::{resolve_snapshot, SnapshotArgs};
@@ -1883,11 +1883,16 @@ impl<S: Session> Computer<S> {
         // project/local 锚点 MUST 用**实例** `config_dir`（与 `governance_snapshot` 同源）——漏传则退回进程 cwd，
         // 嵌入宿主 `with_config_dir(/proj)` 下解析不到 `/proj/.tfrobot/mcp[.local].json` 声明的用户 server，
         // 其 durable(project/local) 声明会被误判「非用户声明」而连坐停摘（#139「永不连坐」覆盖 durable scope）。
+        //
+        // #325 六次复审 🟡9：**不传 home**——`origin=plugin` 投影在本函数被 `origin != Plugin` 过滤掉，从未贡献
+        // 结果；传 home 会触发 snapshot 的 loose `load_known_marketplaces` / `load_installed_plugins_intent` /
+        // plugin 投影，损坏 `installed_plugins.json` 会在严格命令（如 `plugin gc`）预读前被 recovery 备份改写。
+        // mcp servers 解析本身不依赖 home（user config dir 由 env 决定），故非-plugin 声明集完全等价。
         let config_dir = self.config_dir();
         let snap = resolve_snapshot(SnapshotArgs {
             cwd: Some(&config_dir),
             env,
-            home: Some(home),
+            home: None,
             // 当次 boot 的两条声明式输入 MUST 全传（§2.5-5）：漏 flag ⇒ 经 `--mcp-config` 声明的用户 server
             // 被误判「非用户声明」而连坐；漏 embed ⇒ 宿主构造 server 同理（#147）。
             flag_mcp_config_path: self.mcp_flag_config.as_deref(),
@@ -15104,5 +15109,59 @@ mod tests {
         );
         assert!(!computer2.skill_settlement_pending(), "零变更 Err 不得标脏");
         assert_eq!(computer2.config_revision(), rev2, "零变更 Err 不得广播");
+
+        // 零副作用账本锁失败（无 clone / 无 hooks）：mutated=false → 不标脏、不 bump config revision。
+        let tmp3 = tempfile::TempDir::new().unwrap();
+        let home3 = tmp3.path().join("home");
+        std::fs::create_dir_all(&home3).unwrap();
+        let xdg3: EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            tmp3.path().join("xdg").to_string_lossy().into_owned(),
+        ))
+        .collect();
+        let computer3 = Computer::new("c325u3", SilentSession::new("s"), None, None, false, false)
+            .with_skill_home(home3.clone())
+            .with_blob_cache_root(tmp3.path().join("blob"))
+            .with_config_env(xdg3);
+        crate::settings::store::update_installed_plugins(
+            |file| {
+                file.account.plugins.insert(
+                    "audit@acme".to_string(),
+                    vec![crate::settings::InstalledPluginRecord {
+                        install_path: None,
+                        mcp_servers: Vec::new(),
+                        extra: serde_json::Map::new(),
+                    }],
+                );
+            },
+            Some(&home3),
+            None,
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins_intent(
+            |file| {
+                file.account
+                    .installed_plugins
+                    .insert("audit@acme".to_string());
+            },
+            Some(&home3),
+            None,
+        )
+        .unwrap();
+        let lock3 = home3.join("installed_plugins.json.lock");
+        let _ = std::fs::remove_file(&lock3);
+        std::fs::create_dir_all(&lock3).unwrap();
+        assert!(!computer3.skill_settlement_pending());
+        let rev3 = computer3.config_revision();
+        let err = computer3
+            .uninstall_plugin("audit@acme", UninstallOptions::default(), None)
+            .await
+            .expect_err("账本锁失败必须 Store Err");
+        assert!(matches!(err, PluginInstallError::Store(_)), "{err:?}");
+        assert!(
+            !computer3.skill_settlement_pending(),
+            "零副作用锁失败不得标脏"
+        );
+        assert_eq!(computer3.config_revision(), rev3, "零副作用锁失败不得广播");
     }
 }

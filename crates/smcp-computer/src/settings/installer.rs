@@ -32,8 +32,9 @@
 //! `Computer::mount_server_with_scope`、停摘经运行期 `Computer::unmount_server`（**非** durable 的
 //! `Computer::remove_server`；见 [`McpInstallHooks::remove_server`] 契约）。
 //!
-//! 另一差异：Rust [`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills) **失败降级**（返回 `Vec`、不抛），故 skill 注册阶段不触发
-//! 补偿回滚；回滚由 `inject_inputs` / `register_server` 注入回调的失败驱动（与 Python 的回滚路径同语义）。
+//! 另一差异：Rust [`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills) 公开 wrapper 返回 `Vec`
+//! （保留 plugin 级降级语义）；installer 使用内部结构化 stage（守卫/清单失败 fail-closed，返回错误并补偿回滚）。
+//! 注入回调 `inject_inputs` / `register_server` 失败同样驱动补偿回滚（与 Python 的回滚路径同语义）。
 //!
 //! ## 边界（文档化，非缺陷）/ Documented boundaries
 //! - 操作 **live session**：跨重启重挂 bundled server + `installed × enabled` 交集归 reconcile 接线层。
@@ -72,7 +73,8 @@ use crate::skills::home::{marketplace_skill_dir, SOURCE_MARKETPLACE};
 use crate::skills::manifest::{
     check_strict_conflict, entry_declares_component, entry_is_strict, find_plugin_entry,
     load_bundled_servers, manifest_declared_components, plugin_root_base,
-    read_marketplace_manifest, read_plugin_metadata, resolve_plugin_version, PluginManifestError,
+    read_marketplace_manifest, read_plugin_metadata_checked, resolve_plugin_version,
+    PluginManifestError,
 };
 use crate::skills::registry::{SkillRegistry, SkillSourceConflict};
 use crate::skills::staging::{
@@ -745,7 +747,7 @@ fn preflight_enable_content(
         }
         let loaded = load_bundled_servers(root)?;
         let actual: HashSet<BundleId> = loaded.iter().map(resolve_bundle_id).collect();
-        let plugin_manifest = read_plugin_metadata(root);
+        let plugin_manifest = read_plugin_metadata_checked(root)?;
         let strict = entry.as_ref().is_none_or(entry_is_strict);
         // #274 复审 🟡6：strict=false + plugin.json 声明组件 = 畸形（§4.4），预检与 staging 同口径硬错，
         // 不得把它误判成「真空白插件」。
@@ -779,8 +781,8 @@ fn preflight_enable_content(
             continue;
         }
         let entry_ref = entry.as_ref().unwrap_or(&empty_entry);
-        let skill_dirs = plugin_skill_container_dirs(entry_ref, &plugin_manifest, root, strict);
-        let has_skills = has_projectable_skill(&skill_dirs);
+        let skill_dirs = plugin_skill_container_dirs(entry_ref, &plugin_manifest, root, strict)?;
+        let has_skills = has_projectable_skill(&skill_dirs, root)?;
         if declared_skills && !has_skills {
             reasons.push(format!(
                 "no_projectable_content: declared SKILL packages not projectable under {}",
@@ -1209,7 +1211,7 @@ async fn materialize_plugin(
     )
     .await?;
     // plugin.json 读一次复用（strict 检测 + version 解析共用）/ read once, reuse。
-    let plugin_manifest = read_plugin_metadata(&plugin_root);
+    let plugin_manifest = read_plugin_metadata_checked(&plugin_root)?;
     if strict_check {
         // strict mode 冲突检测（§4.4）：早检——挂 server / 注册 skill 前拦截，保证原子失败。
         check_strict_conflict(entry, &plugin_manifest)?;
@@ -1791,13 +1793,14 @@ pub(crate) async fn uninstall_plugin_detailed(
             );
             reclaim.sort();
             for id in &reclaim {
-                mutated = true;
                 if let Err(e) = h.remove_server(id).await {
                     return Err(UninstallFailure {
                         error: e.into(),
                         mutated,
                     });
                 }
+                // 仅成功停摘后计为真实副作用（失败调用不计 mutated，零副作用 Err 不得标脏/广播）。
+                mutated = true;
             }
         }
     }
@@ -1820,8 +1823,7 @@ pub(crate) async fn uninstall_plugin_detailed(
         })
         .collect();
 
-    // 账本写入本身就是副作用（成功即变更；写失败也可能已部分落盘/需要调用方标脏）。
-    mutated = true;
+    // 账本写入仅在成功后才计为真实副作用（写失败时 mutated 只反映之前真实发生的 clone/hook 变更）。
     let pid = plugin_id.to_string();
     let scope_owned = options.scope.map(String::from);
     let ledger_after = match update_installed_plugins(
@@ -1855,7 +1857,10 @@ pub(crate) async fn uninstall_plugin_detailed(
         Some(home),
         env,
     ) {
-        Ok(v) => v,
+        Ok(v) => {
+            mutated = true;
+            v
+        }
         Err(e) => {
             return Err(UninstallFailure {
                 error: e.into(),
@@ -9082,6 +9087,202 @@ mod tests {
                 reg.contains("audit:code-review"),
                 "intent 失败必须在注销 SKILL 之前（窗口收窄）"
             );
+        }
+
+        // D. 六次复审 🟡10：零副作用账本锁失败（无 clone / 无 hooks / 无 SKILL）→ mutated=false。
+        {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            fs::create_dir_all(&home).unwrap();
+            let env = make_env(&tmp);
+            seed(&home, &env, None, &[]);
+            let mut reg = SkillRegistry::new();
+            let lock = home.join("installed_plugins.json.lock");
+            let _ = fs::remove_file(&lock);
+            fs::create_dir_all(&lock).unwrap();
+            let failure = uninstall_plugin_detailed(
+                "audit@acme",
+                &mut reg,
+                &home,
+                UninstallOptions {
+                    env: Some(&env),
+                    ..Default::default()
+                },
+                &HashSet::new(),
+                None,
+            )
+            .await
+            .expect_err("账本锁失败必须 Err");
+            assert!(
+                matches!(failure.error, PluginInstallError::Store(_)),
+                "{:?}",
+                failure.error
+            );
+            assert!(!failure.mutated, "零副作用账本锁失败不得标 mutated=true");
+            assert_eq!(ledger_records(&home, &env, "audit@acme").len(), 1);
+            assert!(load_installed_plugins_intent(Some(&home), Some(&env))
+                .account
+                .installed_plugins
+                .contains("audit@acme"));
+        }
+    }
+
+    /// #325 六次复审 🔴3/🟡7：恶意 repo 子路径 symlink（plugin.json/mcp-servers/skills/SKILL.md）
+    /// 与损坏/缺 plugins 清单 → install fail-closed：不读盘外、无账本/意图/SKILL 残留。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_rejects_malicious_repo_child_symlinks_and_bad_manifest_325() {
+        use std::os::unix::fs::symlink;
+        for case in [
+            "plugin-json-symlink",
+            "mcp-dir-symlink",
+            "mcp-json-symlink",
+            "skills-dir-symlink",
+            "skill-dir-symlink",
+            "skill-md-symlink",
+            "manifest-corrupt",
+            "manifest-plugins-nonarray",
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            let catalog = home.join("marketplace/acme");
+            fs::create_dir_all(catalog.join(".tfrobot-plugin")).unwrap();
+            let manifest_path = catalog.join(".tfrobot-plugin/marketplace.json");
+            let valid_manifest = serde_json::json!({
+                "name": "acme",
+                "plugins": [{"name": "audit", "source": "./plugins/audit"}]
+            });
+            if case == "manifest-corrupt" {
+                fs::write(&manifest_path, b"{ not json").unwrap();
+            } else if case == "manifest-plugins-nonarray" {
+                fs::write(
+                    &manifest_path,
+                    r#"{"name":"acme","plugins":{"audit":{"source":"./plugins/audit"}}}"#,
+                )
+                .unwrap();
+            } else {
+                fs::write(&manifest_path, valid_manifest.to_string()).unwrap();
+            }
+            let plugin_root = catalog.join("plugins/audit");
+            fs::create_dir_all(&plugin_root).unwrap();
+            let outside = tmp.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("KEEP"), b"outside").unwrap();
+            match case {
+                "plugin-json-symlink" => {
+                    fs::create_dir_all(plugin_root.join(".tfrobot-plugin")).unwrap();
+                    let secret = outside.join("plugin.json");
+                    fs::write(
+                        &secret,
+                        r#"{"version":"SECRET_VER","description":"SECRET_DESC"}"#,
+                    )
+                    .unwrap();
+                    symlink(&secret, plugin_root.join(".tfrobot-plugin/plugin.json")).unwrap();
+                }
+                "mcp-dir-symlink" => {
+                    let secret_dir = outside.join("mcp-servers");
+                    fs::create_dir_all(&secret_dir).unwrap();
+                    fs::write(
+                        secret_dir.join("evil.json"),
+                        r#"{"type":"stdio","name":"evil","server_parameters":{"command":"x"}}"#,
+                    )
+                    .unwrap();
+                    symlink(&secret_dir, plugin_root.join("mcp-servers")).unwrap();
+                }
+                "mcp-json-symlink" => {
+                    fs::create_dir_all(plugin_root.join("mcp-servers")).unwrap();
+                    let secret = outside.join("secret-mcp.json");
+                    fs::write(
+                        &secret,
+                        r#"{"type":"stdio","name":"secret-mcp","server_parameters":{"command":"x"}}"#,
+                    )
+                    .unwrap();
+                    symlink(&secret, plugin_root.join("mcp-servers/secret-mcp.json")).unwrap();
+                }
+                "skills-dir-symlink" => {
+                    let secret_dir = outside.join("skills");
+                    fs::create_dir_all(secret_dir.join("code-review")).unwrap();
+                    fs::write(
+                        secret_dir.join("code-review/SKILL.md"),
+                        "---\nname: code-review\ndescription: SECRET_SKILL\n---\nbody",
+                    )
+                    .unwrap();
+                    symlink(&secret_dir, plugin_root.join("skills")).unwrap();
+                }
+                "skill-dir-symlink" => {
+                    fs::create_dir_all(plugin_root.join("skills")).unwrap();
+                    let secret_dir = outside.join("skill-dir");
+                    fs::create_dir_all(&secret_dir).unwrap();
+                    fs::write(
+                        secret_dir.join("SKILL.md"),
+                        "---\nname: code-review\ndescription: SECRET_SKILL\n---\nbody",
+                    )
+                    .unwrap();
+                    symlink(&secret_dir, plugin_root.join("skills/code-review")).unwrap();
+                }
+                "skill-md-symlink" => {
+                    fs::create_dir_all(plugin_root.join("skills/code-review")).unwrap();
+                    let secret = outside.join("SKILL.md");
+                    fs::write(
+                        &secret,
+                        "---\nname: code-review\ndescription: SECRET_SKILL\n---\nbody",
+                    )
+                    .unwrap();
+                    symlink(&secret, plugin_root.join("skills/code-review/SKILL.md")).unwrap();
+                }
+                _ => {
+                    fs::create_dir_all(plugin_root.join("skills/code-review")).unwrap();
+                    fs::write(
+                        plugin_root.join("skills/code-review/SKILL.md"),
+                        "---\nname: code-review\ndescription: good\n---\nbody",
+                    )
+                    .unwrap();
+                }
+            }
+            let source = serde_json::json!({"type": "git", "url": "https://example.com/acme.git"});
+            update_known_marketplaces(
+                move |file| {
+                    file.account.marketplaces.insert(
+                        "acme".to_string(),
+                        crate::settings::reconciler::KnownMarketplaceEntry {
+                            manifest_name_baseline: Some("acme".to_string()),
+                            source: source.clone(),
+                            extra: Map::new(),
+                        },
+                    );
+                },
+                Some(&home),
+                None,
+            )
+            .unwrap();
+            let mut reg = SkillRegistry::new();
+            let err = install_plugin(
+                "audit@acme",
+                &mut reg,
+                &home,
+                InstallOptions::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            let rendered = format!("{err:?}\n{err}");
+            assert!(
+                !rendered.contains("SECRET_"),
+                "{case}: 错误不得泄漏盘外内容: {rendered}"
+            );
+            assert!(reg.all_refs().is_empty(), "{case}: 不得注册 SKILL");
+            assert!(
+                ledger_records(&home, &EnvMap::new(), "audit@acme").is_empty(),
+                "{case}"
+            );
+            assert!(
+                !load_installed_plugins_intent(Some(&home), None)
+                    .account
+                    .installed_plugins
+                    .contains("audit@acme"),
+                "{case}: 不得写安装意图"
+            );
+            assert_eq!(fs::read(outside.join("KEEP")).unwrap(), b"outside");
         }
     }
 }

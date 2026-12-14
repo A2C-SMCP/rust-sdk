@@ -142,10 +142,11 @@ pub struct MarketplaceDeclarationError {
 pub struct GovernanceRecoveryReport {
     /// **marketplace clone 树存在（可达）故已尝试重挂**的启用 plugin id（`<plugin>@<mp>`）/ attempted plugins。
     ///
-    /// ⚠️ 语义为「**clone 可达 + 已尝试 stage**」，**非**「保证注册了 skill」：成功判定以 clone 树存在为代理
-    /// （[`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills) 失败降级吞错）。clone 存在但 manifest 损坏 / 条目非法时，pid 仍计入此处、
-    /// 但 [`restored_skills`](Self::restored_skills) 可能不含其 skill。**`restored_skills` 才是已注册 skill 的
-    /// 权威清单**（亦含合法但无 SKILL.md、仅带 bundled server 的 plugin → 不在 restored_skills 但在此）。
+    /// #325 六次复审 🟡7：recovery 使用结构化 stage 结果——**路径守卫拒绝 / clone 失败 / 清单不可读
+    /// 均 fail-closed**（回滚本次 registry 快照、计入 [`failed_marketplaces`](Self::failed_marketplaces)、
+    /// 不报 restored）。仅健康 stage（clone 可达且清单可读）的 pid 才计入此处；**`restored_skills` 才是
+    /// 已注册 skill 的权威清单**（亦含合法但无 SKILL.md、仅带 bundled server 的 plugin → 不在 restored_skills
+    /// 但在此）。
     pub restored_plugins: Vec<String>,
     /// 本次重新注册的全部 marketplace SKILL 名（**已注册 skill 的权威清单**）/ all SKILL names re-registered。
     pub restored_skills: Vec<String>,
@@ -1732,9 +1733,9 @@ mod tests {
         root.to_path_buf()
     }
 
-    // ---- 🟡7：clone 存在但 manifest 损坏 → pid 计入 restored_plugins 但 restored_skills 空（钉记文档语义）----
+    // ---- 六次复审 🟡7：clone 存在但 manifest 损坏 → fail-closed（failed_marketplaces，不报 restored）----
     #[tokio::test]
-    async fn recover_present_clone_broken_manifest_overcounts_plugins() {
+    async fn recover_present_clone_broken_manifest_fails_closed_325() {
         let tmp = TempDir::new().unwrap();
         let (home, _src) = setup_installed(&tmp).await;
         // 损坏 clone 的 marketplace.json（保留 clone 树存在）。
@@ -1746,13 +1747,17 @@ mod tests {
         let report =
             recover_marketplace_skills(&mut fresh, &home, None, &declared_enabled(&["audit@acme"]))
                 .await;
-        // clone 树存在 → 不算 failed；pid 计入 restored_plugins；但无 skill 注册。
-        assert_eq!(report.restored_plugins, vec!["audit@acme".to_string()]);
-        assert!(report.failed_marketplaces.is_empty(), "clone 存在不算降级");
         assert!(
-            report.restored_skills.is_empty(),
-            "manifest 损坏 → 无 skill 注册（restored_skills 才是权威）"
+            report.restored_plugins.is_empty(),
+            "manifest 损坏必须 fail-closed，不报 restored_plugins: {report:?}"
         );
+        assert_eq!(
+            report.failed_marketplaces,
+            vec!["acme".to_string()],
+            "manifest 损坏归 failed_marketplaces: {report:?}"
+        );
+        assert!(report.restored_skills.is_empty());
+        assert!(fresh.all_refs().is_empty());
     }
 
     // ---- 🟡8a：显式 enabledPlugins=true → 恢复（三态之 true）----------------------
