@@ -16,6 +16,7 @@ use crate::mcp_clients::model::{
 };
 use console::style;
 use serde_json::{json, Value};
+use smcp::utils::office_rejoin::{backoff_delay, retry_fits_budget, RejoinError, RejoinVerdict};
 use std::collections::HashMap;
 use std::path::Path;
 use thiserror::Error;
@@ -77,13 +78,11 @@ where
         match attempt().await {
             Ok(()) => return Ok(()),
             Err(CommandError::ComputerError(error)) => {
-                if crate::office_rejoin::classify_rejoin_error(&error)
-                    != crate::office_rejoin::RejoinVerdict::TransientConflict
-                {
+                if error.rejoin_verdict() != RejoinVerdict::TransientConflict {
                     return Err(CommandError::ComputerError(error));
                 }
-                let delay = crate::office_rejoin::backoff_delay(tries);
-                if !crate::office_rejoin::retry_fits_budget(started.elapsed(), delay, budget) {
+                let delay = backoff_delay(tries);
+                if !retry_fits_budget(started.elapsed(), delay, budget) {
                     return Err(CommandError::ComputerError(error));
                 }
                 eprintln!(

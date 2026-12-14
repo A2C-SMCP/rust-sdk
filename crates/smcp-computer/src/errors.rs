@@ -8,6 +8,7 @@
 * 描述: Computer模块的错误定义 / Error definitions for Computer module
 */
 
+use smcp::utils::office_rejoin::{RejoinError, RejoinErrorKind};
 use thiserror::Error;
 
 /// Computer模块的Result类型别名 / Result type alias for Computer module
@@ -203,6 +204,31 @@ impl From<Box<dyn std::error::Error + Send + Sync>> for ComputerError {
 impl From<crate::mcp_clients::RenderError> for ComputerError {
     fn from(err: crate::mcp_clients::RenderError) -> Self {
         ComputerError::RenderError(err.to_string())
+    }
+}
+
+/// Computer 错误 → 回房类别的适配 / adapter from `ComputerError` to the shared rejoin policy.
+///
+/// 生产 join 路径上的「绑定会话失效」由 [`ComputerError::SocketIoError`] 承载：`emit_with_ack`
+/// 发送失败在该错误生成时即被包成 `AckCallError::Interrupted`，随后映射为
+/// `JoinOfficeFailure::Interrupted`（`socketio_client.rs` join 路径），**在进入本分类前**就分流为
+/// 「保留重放意图、不重试」——见前置分流测试
+/// `classified_join_reports_interrupted_when_transport_is_closed` /
+/// `interrupted_rejoin_preserves_intent_and_pending_updates`。
+///
+/// 因此分类层必须把 [`ComputerError::SocketIoError`] 保持为永久失败：同一个变体也承载 ACK 超时
+/// 与坏形状（这些重试不改变结果）。[`ComputerError::ConnectionError`] 臂是防御映射，join 路径
+/// **不可达**。对端 [`ComputerError::ProtocolRejection`] 按其码交公共裁决（仅 `4101` 可退避重试）；
+/// 其余一律永久失败。
+///
+/// 白名单、退避曲线与预算判据见 [`smcp::utils::office_rejoin`]（单一权威，不得在此复制）。
+impl RejoinError for ComputerError {
+    fn rejoin_error_kind(&self) -> RejoinErrorKind {
+        match self {
+            ComputerError::ConnectionError(_) => RejoinErrorKind::Connection,
+            ComputerError::ProtocolRejection { code, .. } => RejoinErrorKind::Protocol(*code),
+            _ => RejoinErrorKind::Other,
+        }
     }
 }
 

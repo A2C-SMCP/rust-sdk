@@ -137,7 +137,8 @@ Socket.IO 的 room 成员关系挂在**namespace 会话**上。传输层断线�
 - **单次尝试是下限**：预算配 0 也只做一次尝试，绝不无界重试。
 - **其它一律不重试**：`4106 Already In Room`（重连产生的是新会话，不可能「已在其它房」，只由
   客户端状态错误产生）、`400` / `403` / `4103` / `4104`、**未知码**、**未获裁决**（ack 形状不认识）
-  与传输层错误——重试不改变结果。判定实现见 `office::classify_rejoin_error`。
+  与传输层错误——重试不改变结果。判定实现见 `smcp::utils::office_rejoin::classify_rejoin_error`
+  （白名单 / 曲线 / 预算的单一权威；Agent 与 Computer 仅保留「错误 → 类别」薄适配）。
 - **结果受世代约束**：落账前复核 `(generation, intent, connected)`；被 Close / 显式操作接管的在途
   结果一律丢弃。Close / 显式退房 / 显式入房都会 abort 在途回房 task（不持续抢房）。
 
@@ -181,9 +182,9 @@ Agent 已在**其它**房又请求入新房时，**MUST** 先显式 `server:leav
 ## 5. 已知边界与跨端差异
 
 - **预算/曲线与 python 的差异（有意为之）**：python 默认 `45s` 预算、`5s` 封顶；Rust
-  （Agent #219 与 Computer #234 同一曲线与口径，Computer 侧为镜像实现、需手动同步）为
-  `60s` 预算、`8s` 封顶。60s 在覆盖 socket.io 默认最长回收窗口 `45s` 之外仍留一次尝试的
-  余量；8s 与 Rust Agent 线对齐。协议把是否重试、退避曲线与预算大小留给 SDK 自治
+  （Agent #219 与 Computer #234 同一曲线与口径；#321 起策略上收 `smcp::utils::office_rejoin`，
+  两侧共用单一权威）为 `60s` 预算、`8s` 封顶。60s 在覆盖 socket.io 默认最长回收窗口 `45s` 之外
+  仍留一次尝试的余量；8s 与 Rust Agent 线对齐。协议把是否重试、退避曲线与预算大小留给 SDK 自治
   （room-model.md §静默断线与会话回收 / error-handling.md §建议的重试策略），故这是有意的
   跨 SDK 差异，不是遗漏 mirror。
 - **无 `disconnect_final` 信号**：python 侧用 engineio 的 `__disconnect_final` 在「重连彻底放弃」时
@@ -204,13 +205,17 @@ Agent 已在**其它**房又请求入新房时，**MUST** 先显式 `server:leav
 
 | 层次 | 位置 | 覆盖 |
 |---|---|---|
-| 纯函数 / 状态机单测 | `crates/smcp-agent/src/office.rs`（`#[cfg(test)]`） | 意图去留、世代作废、陈旧 Close、换房判据、退避曲线、预算边界、拒绝码分类、句柄世代约束 |
+| 策略纯函数单测 | `crates/smcp/src/utils/office_rejoin.rs`（`#[cfg(test)]`） | 白名单（仅 `4101`）、退避曲线、预算边界、错误类别 → 裁决 |
+| 状态机 / 适配单测 | `crates/smcp-agent/src/office.rs`（`#[cfg(test)]`） | 意图去留、世代作废、陈旧 Close、换房判据、Agent 错误适配、句柄世代约束 |
+| Computer 适配单测 | `crates/smcp-computer/tests/office_rejoin.rs` | Computer 错误适配与公共曲线/预算口径一致 |
+| 跨 crate 一致性 | `tests/office_rejoin_consistency.rs` | Agent / Computer 对同一协议码、连接失效与普通失败逐点同判（#321） |
 | 真设施端到端 | `crates/smcp-agent/tests/office_rejoin_test.rs` | 真实 Socket.IO 栈 + 真实 TCP 中断：重连重放并恢复 / 瞬态冲突退避重试恢复（并断言退避间隔真实生效）/ 预算耗尽回退且不再重试 / `4106` 不重试 / 在途回房被二次断连打断 / 无意图不重放 / 换房须先显式退房（本地 4106 且零请求） |
 | 真实 SMCP 服务端 | `crates/smcp-agent/tests/room_ack_wiring_test.rs` | 入房 ack 契约与错误码接线（`4101` / `403` / `4103` / 幂等退房） |
 
 ```
 cargo test -p smcp-agent --offline              # 单测 + 集成（含真设施回房矩阵）
 cargo test -p smcp-agent --test office_rejoin_test
+cargo test -p a2c-smcp --test office_rejoin_consistency   # 跨 crate 一致性（根包 dev-deps）
 ```
 
 ## 7. 相关
