@@ -2040,7 +2040,17 @@ impl<S: Session> Computer<S> {
         conflicts: &[SkillSourceConflict],
     ) {
         // 1) installedPlugins 意图：同裸名第二个及之后的 pid → PluginNameConflict。
-        let intent = crate::settings::store::load_installed_plugins_intent(Some(home), env);
+        // #326 六轮：strict 只读（损坏 intent 不得被 loose 改名）；读失败跳过冲突记录。
+        let intent = match crate::settings::store::load_installed_plugins_intent_strict(
+            Some(home),
+            env,
+        ) {
+            Ok(file) => file,
+            Err(e) => {
+                warn!(error = %e, "governance: installed_plugins_intent.json strict read failed; skipping name-conflict diagnostics");
+                return;
+            }
+        };
         let mut first_by_plugin: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         for pid in &intent.account.installed_plugins {
@@ -2235,7 +2245,16 @@ impl<S: Session> Computer<S> {
                 &mut reg, &home, env, declared,
             )
             .await;
-            let known = crate::settings::store::load_known_marketplaces(Some(&home), env).account;
+            let known = match crate::settings::store::load_known_marketplaces_strict(
+                Some(&home),
+                env,
+            ) {
+                Ok(file) => file.account,
+                Err(e) => {
+                    warn!(error = %e, "governance: known_marketplaces.json strict read failed; keeping source-conflict diagnostics conservative");
+                    crate::settings::reconciler::KnownMarketplaces::default()
+                }
+            };
             let retained = live_skill_source_conflicts(&reg, &known, &prior);
             let mut conflicts = reg.drain_source_conflicts();
             for conflict in retained {
@@ -2262,7 +2281,14 @@ impl<S: Session> Computer<S> {
         .await;
 
         // #162：治理降级进结构化诊断（Degraded 级 + Governance 源；marketplace 键 / plugin 键）。
+        // #326 六轮：recovery strict 读失败以内部标识回报 → 单条 Runtime 级 Governance Degraded 诊断
+        // （不伪装成 marketplace/plugin 目标）。
+        let mut governance_store_read_failed = false;
         for mp in &report.failed_marketplaces {
+            if mp == crate::settings::recovery::GOVERNANCE_STORE_ERROR {
+                governance_store_read_failed = true;
+                continue;
+            }
             self.status.record_diagnostic(RuntimeDiagnostic::new(
                 DiagnosticCode::MarketplaceSyncFailed,
                 DiagnosticSeverity::Degraded,
@@ -2273,6 +2299,10 @@ impl<S: Session> Computer<S> {
             ));
         }
         for pid in &report.failed_rematerialize {
+            if pid == crate::settings::recovery::GOVERNANCE_STORE_ERROR {
+                governance_store_read_failed = true;
+                continue;
+            }
             self.status.record_diagnostic(RuntimeDiagnostic::new(
                 DiagnosticCode::LedgerRematerializeFailed,
                 DiagnosticSeverity::Degraded,
@@ -2280,6 +2310,16 @@ impl<S: Session> Computer<S> {
                 DiagnosticOperation::LedgerRematerialize,
                 DiagnosticTarget::Plugin(pid.clone()),
                 format!("ledger rematerialize failed for enabled plugin: {pid}"),
+            ));
+        }
+        if governance_store_read_failed {
+            self.status.record_diagnostic(RuntimeDiagnostic::new(
+                DiagnosticCode::LedgerRematerializeFailed,
+                DiagnosticSeverity::Degraded,
+                DiagnosticSource::Governance,
+                DiagnosticOperation::LedgerRematerialize,
+                DiagnosticTarget::Runtime,
+                "governance state strict read failed; recovery degraded (corrupt files left untouched for manual repair/retry)".to_string(),
             ));
         }
         // #275：存量双装（同裸名多 marketplace）与 SKILL 源冲突 → 结构化诊断（Degraded / Governance）。
@@ -3248,12 +3288,22 @@ impl<S: Session> Computer<S> {
             }
             self.reconcile_governance(None, None).await
         } else {
-            // #326 五轮：迁移失败（如损坏/不可写 legacy 账本）后不得继续 loose 读账本（legacy cleanup /
-            // recovery 会改名备份或写空 intent，永久跳过迁移）。跳过本轮治理恢复，保持盘上字节不变；
-            // 下次启动（修复/可写后）重试迁移。
+            // #326 五/六轮：迁移失败（如损坏/不可写 legacy 账本）或已存在 intent 内容损坏后不得继续 loose
+            // 读账本（legacy cleanup / recovery 会改名备份或写空 intent，永久跳过迁移）。跳过本轮治理恢复，
+            // 保持盘上字节不变；记入 Governance Degraded 诊断（生命周期 Degraded），下次启动重试迁移。
             warn!(
                 "governance boot: skipping legacy ledger cleanup and governance recovery after migration failure (non-blocking; ledger left untouched for retry)"
             );
+            self.status
+                .clear_diagnostics_where(|d| d.source == DiagnosticSource::Governance);
+            self.status.record_diagnostic(RuntimeDiagnostic::new(
+                DiagnosticCode::LedgerRematerializeFailed,
+                DiagnosticSeverity::Degraded,
+                DiagnosticSource::Governance,
+                DiagnosticOperation::LedgerRematerialize,
+                DiagnosticTarget::Runtime,
+                "governance migration/strict ledger read failed; bundled server recovery skipped (files left untouched for retry)".to_string(),
+            ));
             crate::settings::recovery::GovernanceRecoveryReport::default()
         };
         if !recovery.restored_plugins.is_empty()
@@ -15295,6 +15345,19 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path().join("skill-home");
         std::fs::create_dir_all(&home).unwrap();
+        let env_home = tmp.path().join("env-home");
+        let env_xdg = tmp.path().join("env-xdg");
+        std::fs::create_dir_all(&env_home).unwrap();
+        std::fs::create_dir_all(&env_xdg).unwrap();
+        let env: EnvMap = [
+            ("HOME".to_string(), env_home.to_string_lossy().into_owned()),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                env_xdg.to_string_lossy().into_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect();
         let ledger = crate::settings::store::installed_plugins_path(Some(&home), None);
         let intent = crate::settings::store::installed_plugins_intent_path(Some(&home), None);
         let corrupt = b"{ definitely not valid json";
@@ -15310,7 +15373,7 @@ mod tests {
         .with_skill_home(home.clone())
         .with_blob_cache_root(tmp.path().join("blob"))
         .with_config_dir(tmp.path().join("config"))
-        .with_config_env(EnvMap::new());
+        .with_config_env(env.clone());
         computer.boot_up().await.unwrap();
         assert_eq!(
             std::fs::read(&ledger).unwrap(),
@@ -15329,6 +15392,24 @@ mod tests {
                 .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
             "不得产生 .corrupt-*.bak 备份: {names:?}"
         );
+        // #326 六轮：迁移失败不再仅 warn——记入 Governance Degraded 诊断并降级生命周期。
+        let snap = computer.status().await;
+        assert_eq!(snap.lifecycle, LifecycleState::Degraded);
+        assert!(
+            snap.diagnostics.iter().any(|d| {
+                d.code == DiagnosticCode::LedgerRematerializeFailed
+                    && d.severity == DiagnosticSeverity::Degraded
+                    && d.source == DiagnosticSource::Governance
+                    && d.target == DiagnosticTarget::Runtime
+            }),
+            "迁移失败须写 Governance Degraded 诊断: {:?}",
+            snap.diagnostics
+        );
+        assert!(
+            !env_xdg.join("a2c/settings.json").exists()
+                && !env_home.join(".config/a2c/settings.json").exists(),
+            "不得写宿主/回退 HOME settings"
+        );
         computer.shutdown().await.unwrap();
 
         // 修复账本后下次 boot 重试迁移成功（空账本落空 intent 标记）。
@@ -15345,10 +15426,82 @@ mod tests {
         .with_skill_home(home.clone())
         .with_blob_cache_root(tmp.path().join("blob2"))
         .with_config_dir(tmp.path().join("config2"))
-        .with_config_env(EnvMap::new());
+        .with_config_env(env);
         computer2.boot_up().await.unwrap();
         assert!(intent.exists(), "修复账本后重试迁移应落 intent 标记");
         assert_eq!(std::fs::read(&ledger).unwrap(), valid_empty);
         computer2.shutdown().await.unwrap();
+    }
+
+    /// #326 六轮：corrupt intent / known strict 读取失败——字节不变、不产生 `.corrupt-*.bak`，
+    /// 并写 Governance Degraded 诊断（生命周期 Degraded）。
+    #[tokio::test]
+    async fn boot_up_corrupt_intent_and_known_left_untouched_with_diagnostic_326() {
+        for (case, filename) in [
+            ("intent", "installed_plugins_intent.json"),
+            ("known", "known_marketplaces.json"),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let home = tmp.path().join("skill-home");
+            std::fs::create_dir_all(&home).unwrap();
+            let env_home = tmp.path().join("env-home");
+            let env_xdg = tmp.path().join("env-xdg");
+            std::fs::create_dir_all(&env_home).unwrap();
+            std::fs::create_dir_all(&env_xdg).unwrap();
+            let env: EnvMap = [
+                ("HOME".to_string(), env_home.to_string_lossy().into_owned()),
+                (
+                    "XDG_CONFIG_HOME".to_string(),
+                    env_xdg.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect();
+            let target = home.join(filename);
+            let corrupt = b"{ definitely not valid json";
+            std::fs::write(&target, corrupt).unwrap();
+            let computer = Computer::new(
+                "c326boot-corrupt",
+                SilentSession::new("s"),
+                None,
+                None,
+                false,
+                false,
+            )
+            .with_skill_home(home.clone())
+            .with_blob_cache_root(tmp.path().join("blob"))
+            .with_config_dir(tmp.path().join("config"))
+            .with_config_env(env);
+            computer.boot_up().await.unwrap();
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                corrupt,
+                "{case}: 损坏文件必须逐字节不变"
+            );
+            let names: Vec<String> = std::fs::read_dir(&home)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                names
+                    .iter()
+                    .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+                "{case}: 不得产生 .corrupt-*.bak 备份: {names:?}"
+            );
+            let snap = computer.status().await;
+            assert_eq!(snap.lifecycle, LifecycleState::Degraded, "{case}");
+            assert!(
+                snap.diagnostics.iter().any(|d| {
+                    d.code == DiagnosticCode::LedgerRematerializeFailed
+                        && d.severity == DiagnosticSeverity::Degraded
+                        && d.source == DiagnosticSource::Governance
+                        && d.target == DiagnosticTarget::Runtime
+                }),
+                "{case}: 须写 Governance Degraded 诊断: {:?}",
+                snap.diagnostics
+            );
+            computer.shutdown().await.unwrap();
+        }
     }
 }

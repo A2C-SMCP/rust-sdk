@@ -42,10 +42,10 @@
 //!    → 不复活。（#94 enable-rollback **窄残窗**：回写 false 也失败 → 账本残留 `true` → 据账本视其为启用重挂，
 //!    与持久化态一致，属可容忍降级，见 [`installer`](crate::settings::installer) enable 回滚注释。）
 //! 2. **additive-only**：只增不删（不 prune/gc 孤儿——那是 §7.3 显式入口）。重复调用幂等。
-//! 3. **离线复用 / 严格离线（#326 五轮）**：阶段一已存在 clone 树经离线清单/baseline 校验后复用、**不触网**；clone
-//!    树缺失（或离线校验不合法）才经 **guarded** `refresh_marketplace_clone` 尝试 clone/fetch（每
-//!    marketplace 一次，baseline/§5.14 清单名校验；失败降级）。阶段一·五账本重建**严格离线**：仅复用既有
-//!    catalog/外部 plugin 树，缺失/损坏 fail-fast，**不触网、不阻塞启动**。
+//! 3. **离线复用 / 严格离线（#326 五/六轮）**：阶段一已存在 clone 树经离线清单/baseline + git 根校验后
+//!    复用、**不触网**；既有 clone 校验不合法 → fail-closed（不改写/不触网）；仅 clone 树缺失才经 **guarded**
+//!    `refresh_marketplace_clone` 尝试 clone/fetch（每 marketplace 一次，baseline/§5.14 清单名校验；失败降级）。
+//!    阶段一·五账本重建**严格离线**：仅复用既有 catalog/外部 plugin 树，缺失/损坏 fail-fast，**不触网、不阻塞启动**。
 //! 4. **降级铁律**（§7.2）：marketplace 源不可达 / clone 树缺失且 clone 失败 → 该 marketplace 入
 //!    `failed_marketplaces` + WARN，**不**阻断恢复其余、**不**抛。
 //!
@@ -76,15 +76,20 @@ use crate::settings::schema::{
 };
 use crate::settings::scope::EnvMap;
 use crate::settings::store::{
-    load_installed_plugins_intent, load_installed_plugins_strict, load_known_marketplaces,
+    load_installed_plugins_intent_strict, load_installed_plugins_strict_gc,
+    load_known_marketplaces_strict,
 };
 use crate::skills::home::marketplace_skill_dir;
 use crate::skills::manifest::load_bundled_servers;
 use crate::skills::registry::SkillRegistry;
 use crate::skills::staging::{
-    dir_resolves_within, stage_marketplace_offline_or_clone_guarded, DEFAULT_GIT_TIMEOUT,
+    dir_resolves_within, format_manifest_advisory, stage_marketplace_offline_or_clone_guarded,
+    DEFAULT_GIT_TIMEOUT,
 };
 use crate::skills::{compare_marketplace_sources, MarketplaceSourceRelation};
+
+/// 治理状态文件严格读取失败时写入报告 failed_* 的内部诊断标识（#326 六轮；不冒充真实 marketplace/pid）。
+pub(crate) const GOVERNANCE_STORE_ERROR: &str = "<governance-store-read-failed>";
 
 // ===========================================================================
 // 恢复报告 / Recovery report
@@ -302,9 +307,9 @@ pub fn plugin_enabled_origin(
 /// 从 ledger 重挂**已装且启用**的 marketplace plugin skills（additive、离线复用优先、降级）/ Restage skills。
 ///
 /// 读 `installedPlugins` 意图 + `known_marketplaces.json`（marketplace git 源）；按 marketplace 分组启用
-/// plugin，逐 marketplace 经 `stage_marketplace_offline_or_clone_guarded`（已有 clone 离线校验复用、
-/// 缺失/不合法走 guarded `refresh_marketplace_clone`；`plugin_filter = 启用 plugin 名`、`recorder = None`）
-/// 重挂。enabled 门控见模块文档。
+/// plugin，逐 marketplace 经 `stage_marketplace_offline_or_clone_guarded`（已有 clone 离线校验合法则复用、
+/// 不合法 fail-closed；仅缺失 clone 走 guarded `refresh_marketplace_clone`；`plugin_filter = 启用 plugin 名`、
+/// `recorder = None`）重挂。enabled 门控见模块文档。
 ///
 /// **声明面换源检测（#295，§5.14）**：`declared` 中的 `extraKnownMarketplaces` 与 `known_marketplaces`
 /// 的注册 source 比对；给已注册名换源者**拒绝声明变更**、记入
@@ -323,11 +328,35 @@ pub async fn recover_marketplace_skills(
     env: Option<&EnvMap>,
     declared: &Map<String, Value>,
 ) -> GovernanceRecoveryReport {
-    // install-set 取自 `installedPlugins` 意图（v0.3.0 权威）；账本仅供 materialization 细节，不再当 install-set。
-    let intent = load_installed_plugins_intent(Some(home), env).account;
-    let known = load_known_marketplaces(Some(home), env).account;
-
     let mut report = GovernanceRecoveryReport::default();
+    // install-set 取自 `installedPlugins` 意图（v0.3.0 权威）；#326 六轮：intent/known 均 strict 读，
+    // 损坏不改名 `.corrupt-`、不静默空写——记入 failed_marketplaces（内部标识）+ WARN，fail-closed。
+    let intent = match load_installed_plugins_intent_strict(Some(home), env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "recover: installed_plugins_intent.json strict read failed; skipping marketplace recovery"
+            );
+            report
+                .failed_marketplaces
+                .push(GOVERNANCE_STORE_ERROR.to_string());
+            return report;
+        }
+    };
+    let known = match load_known_marketplaces_strict(Some(home), env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "recover: known_marketplaces.json strict read failed; skipping marketplace recovery"
+            );
+            report
+                .failed_marketplaces
+                .push(GOVERNANCE_STORE_ERROR.to_string());
+            return report;
+        }
+    };
     // 按 marketplace 分组启用 plugin（保意图首见顺序）：mp → (启用 plugin 名集, 启用 pid 列表)。
     let mut by_marketplace: IndexMap<String, (HashSet<String>, Vec<String>)> = IndexMap::new();
 
@@ -399,8 +428,8 @@ pub async fn recover_marketplace_skills(
             .unwrap_or(false);
 
         let snapshot = registry.clone();
-        // #326 五轮：已有 clone 离线校验复用；缺失/不合法走 guarded refresh_marketplace_clone（baseline/
-        // 清单名校验 + staged swap），绝不走 unguarded 直 clone。
+        // #326 五/六轮：已有 clone 统一离线校验（清单/baseline/git 根）；不合法 fail-closed（不触网/不改写）；
+        // 仅缺失 clone 走 guarded refresh_marketplace_clone，绝不走 unguarded 直 clone。
         let staged = stage_marketplace_offline_or_clone_guarded(
             marketplace,
             &record.source,
@@ -426,11 +455,16 @@ pub async fn recover_marketplace_skills(
             report.failed_marketplaces.push(marketplace.clone());
             continue;
         }
-        if let Some((kind, message)) = &staged.advisory {
+        if let Some(line) = format_manifest_advisory(
+            "recover",
+            marketplace,
+            &staged.advisory,
+            staged.applied_baseline.as_deref(),
+        ) {
             tracing::warn!(
                 marketplace = %marketplace,
-                advisory = ?kind,
-                message = %message,
+                applied_baseline = ?staged.applied_baseline,
+                advisory = %line,
                 "recover: legacy manifest-name advisory"
             );
         }
@@ -493,12 +527,21 @@ pub fn collect_enabled_bundled_servers(
     declared: &Map<String, Value>,
 ) -> Vec<BundledServerRecord> {
     // 权威 install-set = `installedPlugins` 意图；账本仅供 installPath / bundled 细节。
-    let intent = load_installed_plugins_intent(Some(home), env).account;
-    // #326 五轮：严格只读——损坏账本不得被 loose 改名；降级空集。
-    let installed = match load_installed_plugins_strict(Some(home), env) {
+    // #326 六轮：intent/known/ledger 均 strict 只读；ledger 用 strict_gc 允许手编非标准 key（逐 key 解析跳过非法项）。
+    let intent = match load_installed_plugins_intent_strict(Some(home), env) {
         Ok(file) => file.account,
         Err(e) => {
-            tracing::warn!(
+            tracing::error!(
+                error = %e,
+                "recover: installed_plugins_intent.json strict read failed; skipping bundled server collection"
+            );
+            return Vec::new();
+        }
+    };
+    let installed = match load_installed_plugins_strict_gc(Some(home), env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            tracing::error!(
                 error = %e,
                 "recover: installed_plugins.json strict read failed; skipping bundled server collection"
             );
@@ -516,9 +559,9 @@ pub fn collect_enabled_bundled_servers(
         if !plugin_enabled(declared, pid) {
             continue;
         }
-        // pid = `<plugin>@<marketplace>`；本地-only（无 '@'）记录**跳过**——与同文件 recover_marketplace_skills
-        // (`:146`) 及 Python `collect_enabled_bundled_servers`（`_split_pid` → continue）一致：非 marketplace
-        // plugin，归属恢复不涉及（严格同构；避免以退化 `marketplace:""` 归属误入 inventory）。
+        // pid = `<plugin>@<marketplace>`；非法/手编非标准 key / 本地-only 记录**跳过**——与同文件
+        // recover_marketplace_skills 及 Python `collect_enabled_bundled_servers` 一致；strict_gc 让单个非法
+        // key 不致使整份账本失败（#326 六轮）。
         let Some((plugin, marketplace)) = split_enabled_plugin_key(pid) else {
             continue;
         };
@@ -594,15 +637,31 @@ pub async fn rematerialize_missing_ledger_records(
     report: &mut GovernanceRecoveryReport,
 ) {
     // 权威 install-set = `installedPlugins` 意图；单次账本快照供「已有记录」判定（逐 pid 只写自身、pid 唯一 →
-    // 快照跨迭代无 staleness）。#326 五轮：账本严格只读——损坏不算「无记录」，也不得 loose 改名/空写。
-    let intent = load_installed_plugins_intent(Some(home), env).account;
-    let installed = match load_installed_plugins_strict(Some(home), env) {
+    // 快照跨迭代无 staleness）。#326 六轮：intent/ledger 严格只读（ledger strict_gc 允许手编非标准 key，
+    // 逐 key 解析跳过非法项）——损坏不算「无记录」，也不得 loose 改名/空写；记入 failed_rematerialize 降级。
+    let intent = match load_installed_plugins_intent_strict(Some(home), env) {
         Ok(file) => file.account,
         Err(e) => {
-            tracing::warn!(
+            tracing::error!(
+                error = %e,
+                "recover: installed_plugins_intent.json strict read failed; skipping ledger rematerialization"
+            );
+            report
+                .failed_rematerialize
+                .push(GOVERNANCE_STORE_ERROR.to_string());
+            return;
+        }
+    };
+    let installed = match load_installed_plugins_strict_gc(Some(home), env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            tracing::error!(
                 error = %e,
                 "recover: installed_plugins.json strict read failed; skipping ledger rematerialization"
             );
+            report
+                .failed_rematerialize
+                .push(GOVERNANCE_STORE_ERROR.to_string());
             return;
         }
     };
@@ -2194,5 +2253,237 @@ mod tests {
         assert!(!git_log.exists(), "严格离线账本重建不得调用 git（不触网）");
         assert!(!home.join("marketplace/acme").exists());
         assert!(!crate::settings::store::installed_plugins_path(Some(&home), Some(&env)).exists());
+    }
+
+    /// #326 六轮：recovery strict 读损坏 intent/known → 不改名、无备份、零写入；报告 fail + 空恢复。
+    #[tokio::test]
+    async fn recover_corrupt_intent_and_known_left_untouched_326() {
+        for (case, filename) in [
+            ("intent", "installed_plugins_intent.json"),
+            ("known", "known_marketplaces.json"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            fs::create_dir_all(&home).unwrap();
+            let target = home.join(filename);
+            let corrupt = b"{ definitely not valid json";
+            fs::write(&target, corrupt).unwrap();
+            let mut reg = SkillRegistry::new();
+            let report = recover_marketplace_skills(
+                &mut reg,
+                &home,
+                None,
+                &declared_enabled(&["audit@acme"]),
+            )
+            .await;
+            assert_eq!(
+                report.failed_marketplaces,
+                vec![GOVERNANCE_STORE_ERROR.to_string()],
+                "{case}: should report store read failure"
+            );
+            assert!(report.restored_plugins.is_empty());
+            assert!(reg.is_empty());
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                corrupt,
+                "{case}: corrupt file bytes unchanged"
+            );
+            let names: Vec<String> = fs::read_dir(&home)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                names
+                    .iter()
+                    .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+                "{case}: no backup: {names:?}"
+            );
+            if case == "known" {
+                assert!(
+                    !home.join("installed_plugins_intent.json").exists(),
+                    "known corrupt: no empty intent marker"
+                );
+            }
+        }
+    }
+
+    /// #326 六轮：hand-edited 非标准 pid key 存在时 strict_gc 不整份失败——合法 pid 仍可 collect/重建。
+    #[tokio::test]
+    async fn recovery_strict_gc_tolerates_nonstandard_key_and_restores_valid_pid_326() {
+        let tmp = TempDir::new().unwrap();
+        let (home, _src) = setup_installed(&tmp).await;
+        let ledger_path = crate::settings::store::installed_plugins_path(Some(&home), None);
+        // collect：在合法账本上叠加手编非标准 key（#314 允许）→ strict_gc 整体可读、合法 pid 恢复。
+        let raw_text = fs::read_to_string(&ledger_path).unwrap();
+        let body = raw_text
+            .lines()
+            .skip_while(|l| l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut raw: Value = serde_json::from_str(&body).unwrap();
+        raw["plugins"]["bad key@mp"] =
+            json!([{"installPath": "/definitely/outside", "mcpServers": []}]);
+        fs::write(&ledger_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        let declared = declared_enabled(&["audit@acme"]);
+        let collected = collect_enabled_bundled_servers(&home, None, &declared);
+        assert_eq!(
+            collected
+                .iter()
+                .map(|r| r.config.name())
+                .collect::<Vec<_>>(),
+            vec!["audit-mcp"],
+            "非法 key 行不得使整份账本失败：合法 pid 仍 collect"
+        );
+
+        // rematerialize：账本仅剩非法 key 记录（合法 pid 缺记录）→ 仅按 intent 重建合法 pid。
+        let raw_only_bad = json!({
+            "version": 1,
+            "plugins": {"bad key@mp": [{"installPath": "/definitely/outside", "mcpServers": []}]}
+        });
+        fs::write(
+            &ledger_path,
+            serde_json::to_string_pretty(&raw_only_bad).unwrap(),
+        )
+        .unwrap();
+        let mut report = GovernanceRecoveryReport::default();
+        rematerialize_missing_ledger_records(&home, None, &declared, &mut report).await;
+        assert_eq!(
+            report.rematerialized_plugins,
+            vec!["audit@acme".to_string()],
+            "手编非法 key 不应阻断合法 pid 账本重建: {report:?}"
+        );
+        assert!(report.failed_rematerialize.is_empty());
+        let rebuilt = fs::read_to_string(&ledger_path).unwrap();
+        let rebuilt_body = rebuilt
+            .lines()
+            .skip_while(|l| l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rebuilt: Value = serde_json::from_str(&rebuilt_body).unwrap();
+        assert!(rebuilt["plugins"].get("audit@acme").is_some(), "{rebuilt}");
+    }
+
+    /// #326 六轮：legacy baseline=None 改名 → recovery advisory 日志含 applied_baseline，known 字节/基线不变。
+    #[tokio::test]
+    async fn recover_legacy_rename_logs_advisory_with_applied_baseline_no_pin_326() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let source = build_source_repo(&repo);
+        let manifest = repo.join(".tfrobot-plugin/marketplace.json");
+        let renamed = fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("\"acme\"", "\"acme-v2\"");
+        fs::write(&manifest, renamed).unwrap();
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "rename"], &repo);
+        let home = tmp.path().join("home");
+        fs::create_dir_all(home.join("marketplace")).unwrap();
+        git(
+            &[
+                "clone",
+                "-q",
+                repo.to_str().unwrap(),
+                home.join("marketplace/acme").to_str().unwrap(),
+            ],
+            tmp.path(),
+        );
+        update_known_marketplaces(
+            move |file| {
+                file.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::reconciler::KnownMarketplaceEntry {
+                        manifest_name_baseline: None,
+                        source,
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        let known_path = crate::settings::store::known_marketplaces_path(Some(&home), None);
+        let known_before = fs::read(&known_path).unwrap();
+        seed_intent(&home, &["audit@acme"]);
+        let (logs, subscriber) = capture_subscriber();
+        let mut reg = SkillRegistry::new();
+        let report =
+            recover_marketplace_skills(&mut reg, &home, None, &declared_enabled(&["audit@acme"]))
+                .with_subscriber(subscriber)
+                .await;
+        let logs_text = logs.contents();
+        assert!(
+            logs_text.contains("legacy manifest-name advisory")
+                && logs_text.contains("applied_baseline")
+                && logs_text.contains("acme-v2"),
+            "recovery advisory 须含 advisory+applied_baseline: {logs_text}"
+        );
+        assert_eq!(report.restored_plugins, vec!["audit@acme".to_string()]);
+        assert_eq!(fs::read(&known_path).unwrap(), known_before);
+        assert!(
+            load_known_marketplaces_strict(Some(&home), None)
+                .unwrap()
+                .account
+                .marketplaces["acme"]
+                .manifest_name_baseline
+                .is_none(),
+            "recovery 不隐式 pin baseline"
+        );
+    }
+
+    /// #326 六轮：非 git 既有 catalog → recovery 与 rematerialize 均 fail-closed（不半恢复）。
+    #[tokio::test]
+    async fn recovery_and_rematerialize_reject_non_git_catalog_326() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let source = build_source_repo(&repo);
+        let home = tmp.path().join("home");
+        fs::create_dir_all(home.join("marketplace")).unwrap();
+        let clone = home.join("marketplace/acme");
+        git(
+            &[
+                "clone",
+                "-q",
+                repo.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+            tmp.path(),
+        );
+        fs::remove_dir_all(clone.join(".git")).unwrap();
+        update_known_marketplaces(
+            move |file| {
+                file.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::reconciler::KnownMarketplaceEntry {
+                        manifest_name_baseline: Some("acme".to_string()),
+                        source,
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        seed_intent(&home, &["audit@acme"]);
+        let declared = declared_enabled(&["audit@acme"]);
+
+        let mut reg = SkillRegistry::new();
+        let report = recover_marketplace_skills(&mut reg, &home, None, &declared).await;
+        assert_eq!(report.failed_marketplaces, vec!["acme".to_string()]);
+        assert!(report.restored_plugins.is_empty());
+        assert!(reg.is_empty());
+        assert!(clone.join(".tfrobot-plugin/marketplace.json").is_file());
+
+        let mut report2 = GovernanceRecoveryReport::default();
+        rematerialize_missing_ledger_records(&home, None, &declared, &mut report2).await;
+        assert_eq!(
+            report2.failed_rematerialize,
+            vec!["audit@acme".to_string()],
+            "非 git catalog 不得重建账本半恢复: {report2:?}"
+        );
+        assert!(report2.rematerialized_plugins.is_empty());
+        assert!(!crate::settings::store::installed_plugins_path(Some(&home), None).exists());
     }
 }

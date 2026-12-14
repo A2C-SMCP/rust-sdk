@@ -84,9 +84,10 @@ use crate::skills::sources::{
     compare_marketplace_sources, marketplace_clone_url, MarketplaceSourceRelation,
 };
 use crate::skills::staging::{
-    dir_resolves_within, external_plugin_dir, git_head_sha, git_remote_origin, is_git_repo_root,
-    path_walk_within_root, read_manifest_at_head, refresh_marketplace_clone, same_source_url,
-    stage_marketplace_skills_checked, validate_manifest_plugins_array,
+    dir_resolves_within, external_plugin_dir, format_manifest_advisory, git_head_sha,
+    git_remote_origin, is_git_repo_root, path_walk_within_root, read_manifest_at_head,
+    refresh_marketplace_clone, same_source_url, stage_marketplace_skills_checked,
+    validate_manifest_plugins_array, validate_marketplace_clone_offline_reuse,
     validate_marketplace_manifest_for_offline_reuse, KnownMarketplaceRecorder,
     MarketplaceStageOptions, MarketplaceStageOutcome, PathWalkError, DEFAULT_GIT_TIMEOUT,
     EXTERNAL_PLUGINS_NS,
@@ -1504,7 +1505,15 @@ pub async fn reconcile(
             // #325：离线复用先按 refresh 同一策略校验清单（name 策略 + `plugins` 数组结构），
             // 非法（损坏/缺 name/非法 name/plugins 非数组/有 baseline 时改名）归 `failed`（validation）。
             let baseline = baseline_snapshot.as_deref();
-            match validate_marketplace_manifest_for_offline_reuse(name, baseline, &clone_dir, home)
+            match validate_marketplace_clone_offline_reuse(
+                name,
+                baseline,
+                &clone_dir,
+                home,
+                timeout,
+                options.env,
+            )
+            .await
             {
                 Ok(decision) => {
                     offline_applied_baseline = Some(decision.applied_baseline.clone());
@@ -1550,11 +1559,16 @@ pub async fn reconcile(
                 }
             }
         };
-        if let Some((kind, message)) = &outcome.advisory {
+        if let Some(line) = format_manifest_advisory(
+            "reconcile",
+            name,
+            &outcome.advisory,
+            outcome.applied_baseline.as_deref(),
+        ) {
             tracing::warn!(
                 marketplace = %name,
-                advisory = ?kind,
-                message = %message,
+                applied_baseline = ?outcome.applied_baseline,
+                advisory = %line,
                 "reconcile: legacy manifest-name advisory"
             );
         }
@@ -8264,5 +8278,88 @@ mod tests {
             .load_known_marketplaces()
             .marketplaces
             .contains_key("acme"));
+    }
+
+    /// #326 六轮：离线复用统一校验含 git 根；缺 manifest（legacy baseline=None）与非 git catalog 均
+    /// fail-closed（不注册/不写账本、不半恢复）。
+    #[tokio::test]
+    async fn reconcile_offline_rejects_missing_manifest_legacy_and_non_git_catalog_326() {
+        for (case, baseline, remove_git, remove_manifest) in [
+            ("missing-manifest-legacy", None, false, true),
+            ("non-git-catalog", Some("acme"), true, false),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let repo = make_marketplace_repo(tmp.path(), "review code");
+            let home = tmp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let url = format!("file://{}", repo.display());
+            let clone_dir = clone_catalog(&home, &url, "acme");
+            if remove_git {
+                std::fs::remove_dir_all(clone_dir.join(".git")).unwrap();
+            }
+            if remove_manifest {
+                std::fs::remove_file(clone_dir.join(".tfrobot-plugin/marketplace.json")).unwrap();
+            }
+            let store = MemStore::default();
+            store.record_with_baseline(
+                KnownMarketplaceRecord {
+                    name: "acme",
+                    source: &serde_json::json!({"type": "git", "url": url}),
+                    install_location: &clone_dir,
+                    commit_sha: None,
+                    auto_update: false,
+                    changed: false,
+                },
+                baseline,
+            );
+            let d = declared(serde_json::json!({
+                "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url}}},
+                "enabledPlugins": {"audit@acme": true}
+            }));
+            let mut reg = SkillRegistry::new();
+            let (logs, subscriber) = capture_subscriber();
+            let report = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default())
+                .with_subscriber(subscriber)
+                .await;
+            assert_eq!(
+                report.failed,
+                vec!["acme".to_string()],
+                "{case}: {report:?}"
+            );
+            assert!(
+                report.up_to_date.is_empty()
+                    && report.updated.is_empty()
+                    && report.registered_skills.is_empty(),
+                "{case}: {report:?}"
+            );
+            assert!(!reg.contains("audit:code-review"), "{case}");
+            assert_eq!(
+                *store.known_update_calls.lock().unwrap(),
+                0,
+                "{case}: 失败不得写账本"
+            );
+            assert_eq!(
+                store
+                    .load_known_marketplaces()
+                    .marketplaces
+                    .get("acme")
+                    .and_then(|e| e.manifest_name_baseline.clone())
+                    .as_deref(),
+                baseline,
+                "{case}: baseline 不变"
+            );
+            let logs_text = logs.contents();
+            if case == "missing-manifest-legacy" {
+                assert!(
+                    logs_text.contains("marketplace_manifest_unreadable"),
+                    "{logs_text}"
+                );
+            } else {
+                assert!(
+                    logs_text.contains("not a git repository root"),
+                    "{logs_text}"
+                );
+            }
+        }
     }
 }

@@ -1298,93 +1298,138 @@ fn cli_plugin_install_missing_catalog_offline_failure_visible_zero_write_326() {
 }
 
 #[test]
-fn cli_plugin_commands_corrupt_legacy_ledger_strict_then_retry_326() {
-    let dir = tempdir().unwrap();
-    let home = dir.path();
-    let skill_home = home.join("skill-home");
-    fs::create_dir_all(&skill_home).unwrap();
-    let url = build_relative_source_repo_with_plugins(
-        &home.join("mp-a-src"),
-        "mp-a",
-        &[("alpha", "legacy content")],
-    );
-    add_marketplace(home, &skill_home, &url, "mp-a");
-    let ledger = skill_home.join("installed_plugins.json");
-    let intent = installed_plugins_intent_path(Some(&skill_home), None);
-    let _ = fs::remove_file(&intent);
-    let corrupt = b"{ definitely not valid json";
-    fs::write(&ledger, corrupt).unwrap();
-    let known = known_marketplaces_path(Some(&skill_home), None);
-    let known_before = fs::read(&known).unwrap();
-
-    for args in [
-        vec!["plugin", "list", "--json"],
-        vec!["plugin", "info", "alpha@mp-a", "--json"],
-        vec!["plugin", "install", "alpha@mp-a", "--json"],
-        vec!["plugin", "enable", "alpha@mp-a", "--json"],
-        vec!["plugin", "disable", "alpha@mp-a", "--json"],
-        vec!["plugin", "uninstall", "alpha@mp-a", "--json"],
-        vec!["plugin", "gc", "--json"],
+fn cli_plugin_commands_corrupt_state_matrix_strict_then_retry_326() {
+    for (case, filename, msg_needle) in [
+        (
+            "ledger",
+            "installed_plugins.json",
+            "installed_plugins.json strictly",
+        ),
+        (
+            "intent",
+            "installed_plugins_intent.json",
+            "installed_plugins_intent.json strictly",
+        ),
+        (
+            "known",
+            "known_marketplaces.json",
+            "known_marketplaces.json strictly",
+        ),
     ] {
-        let out = run_binary(home, &skill_home, &args);
-        assert_eq!(
-            out.status.code(),
-            Some(1),
-            "{args:?} 损坏 legacy 账本应统一用户错退出: stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let skill_home = home.join("skill-home");
+        fs::create_dir_all(&skill_home).unwrap();
+        let url = build_relative_source_repo_with_plugins(
+            &home.join("mp-a-src"),
+            "mp-a",
+            &[("alpha", "legacy content")],
         );
-        let err = json_stdout(&out);
-        assert!(
-            err["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("installed_plugins.json strictly"),
-            "{args:?}: {err}"
-        );
-        assert_eq!(
-            fs::read(&ledger).unwrap(),
-            corrupt,
-            "{args:?}: 损坏 legacy 账本必须逐字节不变"
-        );
-        assert!(!intent.exists(), "{args:?}: 不得写空 intent 标记");
-        assert_eq!(fs::read(&known).unwrap(), known_before, "{args:?}");
-        let names: Vec<String> = fs::read_dir(&skill_home)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            names
-                .iter()
-                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
-            "{args:?}: 不得产生 .corrupt-*.bak 备份: {names:?}"
-        );
-    }
+        add_marketplace(home, &skill_home, &url, "mp-a");
+        let ledger = skill_home.join("installed_plugins.json");
+        let intent = installed_plugins_intent_path(Some(&skill_home), None);
+        let known = known_marketplaces_path(Some(&skill_home), None);
+        let _ = fs::remove_file(&intent);
+        let _ = fs::remove_file(&ledger);
+        let known_valid = fs::read(&known).unwrap();
+        let corrupt = b"{ definitely not valid json";
+        let target = skill_home.join(filename);
+        fs::write(&target, corrupt).unwrap();
 
-    // 修复 legacy 账本后重试：plugin/skill 命令可正常迁移并展示 legacy 插件。
-    let legacy = json!({
-        "version": 1,
-        "plugins": {
-            "alpha@mp-a": [{
-                "installPath": skill_home.join("marketplace/mp-a/plugins/alpha").display().to_string(),
-                "mcpServers": [],
-                "scope": "user"
-            }]
+        for args in [
+            vec!["plugin", "list", "--json"],
+            vec!["plugin", "info", "alpha@mp-a", "--json"],
+            vec!["plugin", "install", "alpha@mp-a", "--json"],
+            vec!["plugin", "enable", "alpha@mp-a", "--json"],
+            vec!["plugin", "disable", "alpha@mp-a", "--json"],
+            vec!["plugin", "uninstall", "alpha@mp-a", "--json"],
+            vec!["plugin", "gc", "--json"],
+        ] {
+            let out = run_binary(home, &skill_home, &args);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{case}/{args:?} 损坏状态应统一用户错退出: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let err = json_stdout(&out);
+            assert!(
+                err["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(msg_needle),
+                "{case}/{args:?}: {err}"
+            );
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                corrupt,
+                "{case}/{args:?}: 损坏文件必须逐字节不变"
+            );
+            match case {
+                "ledger" => {
+                    assert!(!intent.exists(), "{case}/{args:?}: 不得写空 intent 标记");
+                    assert_eq!(fs::read(&known).unwrap(), known_valid, "{case}/{args:?}");
+                }
+                "intent" => {
+                    assert!(!ledger.exists(), "{case}/{args:?}: 不得写 ledger");
+                    assert_eq!(fs::read(&known).unwrap(), known_valid, "{case}/{args:?}");
+                }
+                _ => {
+                    assert!(!intent.exists(), "{case}/{args:?}: 不得写空 intent 标记");
+                    assert!(!ledger.exists(), "{case}/{args:?}: 不得写 ledger");
+                }
+            }
+            let names: Vec<String> = fs::read_dir(&skill_home)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                names
+                    .iter()
+                    .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+                "{case}/{args:?}: 不得产生 .corrupt-*.bak 备份: {names:?}"
+            );
         }
-    });
-    fs::write(&ledger, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
-    let out = run_binary(home, &skill_home, &["plugin", "list", "--json"]);
-    assert_ok(&out, "plugin list retry after ledger fixed");
-    let rows = skill_rows(&out);
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0]["id"], "alpha@mp-a", "{rows:?}");
-    assert_eq!(rows[0]["enabled"], true, "{rows:?}");
-    assert!(intent.exists(), "修复后重试迁移须落 intent");
 
-    let out = run_binary(home, &skill_home, &["skill", "list", "--json"]);
-    assert_ok(&out, "skill list after retry migration");
-    let rows = skill_rows(&out);
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0]["name"], "alpha:code-review", "{rows:?}");
+        // 修复对应损坏文件后重试：命令恢复正常迁移/读取。
+        match case {
+            "ledger" => {
+                let legacy = json!({
+                    "version": 1,
+                    "plugins": {
+                        "alpha@mp-a": [{
+                            "installPath": skill_home.join("marketplace/mp-a/plugins/alpha").display().to_string(),
+                            "mcpServers": [],
+                            "scope": "user"
+                        }]
+                    }
+                });
+                fs::write(&ledger, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+                let out = run_binary(home, &skill_home, &["plugin", "list", "--json"]);
+                assert_ok(&out, "ledger fixed: plugin list retry");
+                let rows = skill_rows(&out);
+                assert_eq!(rows.len(), 1, "{rows:?}");
+                assert_eq!(rows[0]["id"], "alpha@mp-a", "{rows:?}");
+                assert_eq!(rows[0]["enabled"], true, "{rows:?}");
+                assert!(intent.exists(), "修复后重试迁移须落 intent");
+                let out = run_binary(home, &skill_home, &["skill", "list", "--json"]);
+                assert_ok(&out, "ledger fixed: skill list retry");
+                assert_eq!(skill_rows(&out).len(), 1);
+            }
+            "intent" => {
+                fs::write(&intent, r#"{"version":1,"installedPlugins":[]}"#).unwrap();
+                let out = run_binary(home, &skill_home, &["plugin", "list", "--json"]);
+                assert_ok(&out, "intent fixed: plugin list retry");
+                assert!(skill_rows(&out).is_empty());
+            }
+            _ => {
+                fs::write(&known, known_valid).unwrap();
+                let out = run_binary(home, &skill_home, &["plugin", "list", "--json"]);
+                assert_ok(&out, "known fixed: plugin list retry");
+                assert!(skill_rows(&out).is_empty());
+            }
+        }
+    }
 }

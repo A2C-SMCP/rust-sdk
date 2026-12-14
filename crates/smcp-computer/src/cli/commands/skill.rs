@@ -28,10 +28,12 @@ use super::{
 };
 use crate::settings::scope::EnvMap;
 use crate::settings::store::{
-    installed_marketplace_order_from_installed, load_installed_plugins_intent,
-    load_known_marketplaces,
+    installed_marketplace_order_from_installed, load_installed_plugins_intent_strict,
+    load_known_marketplaces_strict,
 };
-use crate::skills::staging::{stage_marketplace_offline_or_clone_guarded, DEFAULT_GIT_TIMEOUT};
+use crate::skills::staging::{
+    format_manifest_advisory, stage_marketplace_offline_or_clone_guarded, DEFAULT_GIT_TIMEOUT,
+};
 use crate::skills::{
     stage_user_skills, SkillRegistry, SOURCE_MARKETPLACE, SOURCE_MCP, SOURCE_USER,
 };
@@ -210,10 +212,25 @@ pub(crate) async fn rebuild_registry_with_context(
             "v0.3.0 ledger-to-intent migration failed (non-blocking): {e}"
         ));
     }
-    let known = load_known_marketplaces(Some(home), env).account;
-    let installed = load_installed_plugins_intent(Some(home), env)
-        .account
-        .installed_plugins;
+    // #326 六轮：known/intent strict 只读（损坏不改名 `.corrupt-`；降级空 + 诊断）。
+    let known = match load_known_marketplaces_strict(Some(home), env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            diagnostics.push(format!(
+                "known_marketplaces.json strict read failed (degraded): {e}"
+            ));
+            Default::default()
+        }
+    };
+    let installed = match load_installed_plugins_intent_strict(Some(home), env) {
+        Ok(file) => file.account.installed_plugins,
+        Err(e) => {
+            diagnostics.push(format!(
+                "installed_plugins_intent.json strict read failed (degraded): {e}"
+            ));
+            Default::default()
+        }
+    };
     let (enabled, settings_diagnostics) =
         enabled_plugins_with_diagnostics(cwd, env, flag_settings_path);
     diagnostics.extend(settings_diagnostics);
@@ -246,8 +263,9 @@ pub(crate) async fn rebuild_registry_with_context(
             .get("autoUpdate")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        // #326 五轮：已存在 clone 离线校验复用；缺失/不合法走 guarded refresh_marketplace_clone
-        // （baseline/清单名校验 + staged swap），绝不走 unguarded 直 clone。失败回滚/诊断可见。
+        // #326 五/六轮：已存在 clone 统一离线校验（清单/baseline/git 根）合法则复用、不合法 fail-closed；
+        // 仅缺失 clone 走 guarded refresh_marketplace_clone（baseline/清单名校验 + staged swap），
+        // 绝不走 unguarded 直 clone。失败回滚/诊断可见。
         let snapshot = registry.clone();
         let outcome = stage_marketplace_offline_or_clone_guarded(
             name,
@@ -267,8 +285,13 @@ pub(crate) async fn rebuild_registry_with_context(
             diagnostics.push(format!("marketplace {name:?}: {failure}"));
             continue;
         }
-        if let Some((_, message)) = &outcome.advisory {
-            diagnostics.push(message.clone());
+        if let Some(line) = format_manifest_advisory(
+            "rebuild_registry",
+            name,
+            &outcome.advisory,
+            outcome.applied_baseline.as_deref(),
+        ) {
+            diagnostics.push(line);
         }
     }
     stage_user_skills(&mut registry, home);
@@ -1064,5 +1087,74 @@ mod tests {
         assert_eq!(std::fs::read(&known_path).unwrap(), known_before);
         assert_eq!(std::fs::read(&intent_path).unwrap(), intent_before);
         assert_eq!(std::fs::read(&settings_path).unwrap(), settings_before);
+    }
+
+    /// #326 六轮：rebuild legacy baseline=None 改名 advisory 经统一 helper 进入 diagnostics（含
+    /// applied_baseline），known 字节不变、baseline 仍 None。
+    #[tokio::test]
+    async fn rebuild_registry_legacy_rename_advisory_carries_applied_baseline_326() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let env = isolated_env(home);
+        let repo = home.join("repo");
+        let url = build_marketplace_repo_with_plugins(&repo, "acme", &[("beta", "b")]);
+        let manifest = repo.join(".tfrobot-plugin/marketplace.json");
+        let renamed = std::fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("\"acme\"", "\"acme-v2\"");
+        std::fs::write(&manifest, renamed).unwrap();
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "rename"], &repo);
+        update_known_marketplaces(
+            move |f| {
+                f.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::reconciler::KnownMarketplaceEntry {
+                        manifest_name_baseline: None,
+                        source: json!({"type": "git", "url": url}),
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        update_installed_plugins_intent(
+            |f| {
+                f.account.installed_plugins.insert("beta@acme".to_string());
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        write_enabled_plugins(&env, &[("beta@acme", true)]);
+        let known_path = crate::settings::store::known_marketplaces_path(Some(home), Some(&env));
+        let known_before = std::fs::read(&known_path).unwrap();
+
+        let rebuilt = rebuild_registry_with_context(home, Some(&env), None, Some(home)).await;
+        assert!(
+            rebuilt.registry.contains("beta:code-review"),
+            "legacy 改名被接受为 advisory，正常技能仍可重建"
+        );
+        assert!(
+            rebuilt.diagnostics.iter().any(|line| {
+                line.contains("legacy manifest-name advisory")
+                    && line.contains("applied_baseline")
+                    && line.contains("acme-v2")
+            }),
+            "diagnostics 须携带 advisory+applied_baseline: {:?}",
+            rebuilt.diagnostics
+        );
+        assert_eq!(
+            std::fs::read(&known_path).unwrap(),
+            known_before,
+            "rebuild 不写 known/baseline"
+        );
+        let known =
+            crate::settings::store::load_known_marketplaces_strict(Some(home), Some(&env)).unwrap();
+        assert!(known.account.marketplaces["acme"]
+            .manifest_name_baseline
+            .is_none());
     }
 }

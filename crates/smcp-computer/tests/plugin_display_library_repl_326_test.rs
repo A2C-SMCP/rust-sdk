@@ -3,8 +3,9 @@
 #![cfg(feature = "cli")]
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -55,7 +56,7 @@ fn write_installed(skill_home: &Path, ids: &[&str]) {
     .unwrap();
 }
 
-fn run_child(helper: &str, cwd: &Path, envs: &[(&str, String)]) -> Output {
+fn run_child_with_input(helper: &str, cwd: &Path, envs: &[(&str, String)], input: &str) -> Output {
     let exe = std::env::current_exe().expect("current test binary");
     let mut cmd = Command::new(exe);
     cmd.args([
@@ -71,11 +72,23 @@ fn run_child(helper: &str, cwd: &Path, envs: &[(&str, String)]) -> Output {
     .env("PATH", std::env::var("PATH").unwrap_or_default())
     .env("HOME", cwd.join(".isolated-home"))
     .env("XDG_CONFIG_HOME", cwd.join(".isolated-xdg"))
-    .env("A2C_SKILL_HOME", cwd.join(".isolated-skill-home"));
+    .env("A2C_SKILL_HOME", cwd.join(".isolated-skill-home"))
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    cmd.output().expect("spawn child test helper")
+    let mut child = cmd.spawn().expect("spawn child test helper");
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+        let _ = stdin.flush();
+    }
+    child.wait_with_output().expect("wait child test helper")
+}
+
+fn run_child(helper: &str, cwd: &Path, envs: &[(&str, String)]) -> Output {
+    run_child_with_input(helper, cwd, envs, "")
 }
 
 fn extract_case(stdout: &str, case: &str) -> Value {
@@ -197,6 +210,11 @@ async fn helper_repl_plugin_env_326() {
 
     dispatch_plugin(&comp, &["plugin", "install", "alpha@acme", "--json"]).await;
     dispatch_plugin(&comp, &["plugin", "enable", "alpha@acme", "--json"]).await;
+    // #326 六轮：正向断言 enable 写入 true（disable 之前快照到父测试可读路径）。
+    if let Ok(snapshot) = std::env::var("T326_ENABLE_SNAPSHOT") {
+        let settings = injected_xdg.join("a2c/settings.json");
+        fs::copy(&settings, snapshot).expect("snapshot enabled settings");
+    }
     dispatch_plugin(&comp, &["plugin", "disable", "alpha@acme", "--json"]).await;
     dispatch_plugin(&comp, &["plugin", "install", "beta@acme", "--json"]).await;
     dispatch_plugin(&comp, &["plugin", "enable", "beta@acme", "--json"]).await;
@@ -454,6 +472,7 @@ fn repl_plugin_user_scope_writes_use_injected_config_env_326() {
     )
     .unwrap();
 
+    let enable_snapshot = root.join("enabled-before-disable.json");
     let envs = [
         ("T326_SKILL_HOME", skill_home.to_string_lossy().into_owned()),
         (
@@ -463,6 +482,10 @@ fn repl_plugin_user_scope_writes_use_injected_config_env_326() {
         (
             "T326_INJECTED_XDG",
             injected_xdg.to_string_lossy().into_owned(),
+        ),
+        (
+            "T326_ENABLE_SNAPSHOT",
+            enable_snapshot.to_string_lossy().into_owned(),
         ),
         ("HOME", ambient_home.to_string_lossy().into_owned()),
         (
@@ -484,6 +507,14 @@ fn repl_plugin_user_scope_writes_use_injected_config_env_326() {
         "child failed: stdout={stdout}\nstderr={stderr}"
     );
     assert!(stdout.contains("@@REPL_ENV_DONE@@"), "{stdout}");
+    // enable 正向写入 true（注入 env）。
+    let enabled_snapshot: Value =
+        serde_json::from_str(&fs::read_to_string(&enable_snapshot).unwrap()).unwrap();
+    assert_eq!(
+        enabled_snapshot["enabledPlugins"]["alpha@acme"],
+        json!(true),
+        "enable 须向注入 env user settings 写 true: {enabled_snapshot}"
+    );
 
     // 注入 user settings：alpha 经 disable 写为 false；beta 经 uninstall 清键。
     let injected_settings = injected_xdg.join("a2c/settings.json");
@@ -501,10 +532,19 @@ fn repl_plugin_user_scope_writes_use_injected_config_env_326() {
         settings["enabledPlugins"].get("beta@acme").is_none(),
         "uninstall 须清注入 XDG user settings 的 enabled 键: {settings}"
     );
-    // ambient 不得被写。
+    // ambient 不得被写（HOME/XDG 均无文件）。
     assert!(
         !ambient_xdg.join("a2c/settings.json").exists(),
         "ambient XDG 不得被写入（env 同源）"
+    );
+    assert!(
+        !ambient_home.join(".config/a2c/settings.json").exists(),
+        "ambient HOME 不得被写入（env 同源）"
+    );
+    assert!(
+        fs::read_dir(&ambient_xdg).unwrap().next().is_none()
+            && fs::read_dir(&ambient_home).unwrap().next().is_none(),
+        "ambient HOME/XDG 目录应保持空（无宿主写入）"
     );
     // 安装/卸载落 skill_home：alpha 仍在 intent/ledger；beta 已卸载。
     let ledger =
@@ -526,5 +566,200 @@ fn repl_plugin_user_scope_writes_use_injected_config_env_326() {
             .unwrap()
             .contains(&json!("beta@acme")),
         "{intent}"
+    );
+}
+
+/// 子进程 helper：REPL marketplace remove 在注入 env 下 revoke trust + 保护注入环境 server。
+#[tokio::test]
+#[ignore]
+async fn helper_repl_marketplace_remove_env_326() {
+    use smcp_computer::cli::repl::{dispatch_marketplace, dispatch_plugin};
+    use smcp_computer::computer::{Computer, SilentSession};
+    use smcp_computer::mcp_clients::model::MCPServerConfig;
+
+    let skill_home = PathBuf::from(std::env::var("T326_SKILL_HOME").unwrap());
+    let injected_home = PathBuf::from(std::env::var("T326_INJECTED_HOME").unwrap());
+    let injected_xdg = PathBuf::from(std::env::var("T326_INJECTED_XDG").unwrap());
+    let config_dir = PathBuf::from(std::env::var("T326_CONFIG_DIR").unwrap());
+    let state_out = PathBuf::from(std::env::var("T326_STATE_OUT").unwrap());
+    let env = path_env_map(&skill_home, &injected_home, &injected_xdg);
+    let comp = Computer::new(
+        "c326replmpenv",
+        SilentSession::new("s"),
+        None,
+        None,
+        false,
+        false,
+    )
+    .with_skill_home(skill_home.clone())
+    .with_config_dir(config_dir)
+    .with_config_env(env)
+    .with_blob_cache_root(skill_home.join("blob"));
+
+    // 用户 server（注入 env user mcp.json 声明同名 shared）与 plugin bundled server 同 bundle_id；
+    // marketplace remove 级联卸载时不得把它当可回收依赖停摘。
+    let cfg: MCPServerConfig = serde_json::from_value(json!({
+        "type": "stdio",
+        "name": "shared",
+        "server_parameters": {"command": "node"}
+    }))
+    .unwrap();
+    comp.mount_server(cfg).await.unwrap();
+
+    dispatch_plugin(&comp, &["plugin", "install", "alpha@acme", "--json"]).await;
+    dispatch_marketplace(&comp, &["marketplace", "remove", "acme", "--json"]).await;
+    let servers: Vec<String> = comp
+        .list_mcp_servers()
+        .await
+        .iter()
+        .map(|c| c.name().to_string())
+        .collect();
+    fs::write(
+        &state_out,
+        serde_json::to_string(&json!({"servers": servers})).unwrap(),
+    )
+    .unwrap();
+    println!("@@REPL_MP_ENV_DONE@@");
+}
+
+#[test]
+fn repl_marketplace_remove_uses_config_env_and_protects_injected_server_326() {
+    use smcp_computer::settings::store::update_known_marketplaces;
+    use smcp_computer::settings::KnownMarketplaceEntry;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let skill_home = root.join("skill-home");
+    let injected_home = root.join("injected-home");
+    let injected_xdg = root.join("injected-xdg");
+    let ambient_home = root.join("ambient-home");
+    let ambient_xdg = root.join("ambient-xdg");
+    let proj = root.join("proj");
+    let config_dir = root.join("config");
+    for d in [
+        &skill_home,
+        &injected_home,
+        &injected_xdg,
+        &ambient_home,
+        &ambient_xdg,
+        &proj,
+        &config_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let repo = root.join("repo");
+    let url = cli_binary::build_relative_source_repo_with_plugins(
+        &repo,
+        "acme",
+        &[("alpha", "from alpha")],
+    );
+    let server_dir = repo.join("plugins/alpha/mcp-servers");
+    fs::create_dir_all(&server_dir).unwrap();
+    fs::write(
+        server_dir.join("shared.json"),
+        r#"{"type":"stdio","name":"shared","server_parameters":{"command":"node"}}"#,
+    )
+    .unwrap();
+    cli_binary::git(&["add", "-A"], &repo);
+    cli_binary::git(&["commit", "-qm", "add bundled server"], &repo);
+
+    update_known_marketplaces(
+        move |f| {
+            f.account.marketplaces.insert(
+                "acme".to_string(),
+                KnownMarketplaceEntry {
+                    manifest_name_baseline: Some("acme".to_string()),
+                    source: json!({"type": "git", "url": url}),
+                    extra: serde_json::Map::new(),
+                },
+            );
+        },
+        Some(&skill_home),
+        None,
+    )
+    .unwrap();
+    // 注入 env 声明同 bundle_id 用户 server + trustedMarketplaces（供 remove revoke 写）。
+    let injected_mcp = injected_xdg.join("a2c/mcp.json");
+    fs::create_dir_all(injected_mcp.parent().unwrap()).unwrap();
+    fs::write(
+        &injected_mcp,
+        serde_json::to_string_pretty(&json!({
+            "servers": {
+                "shared": {
+                    "type": "stdio",
+                    "server_parameters": {"command": "node"}
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let injected_settings = injected_xdg.join("a2c/settings.json");
+    fs::write(
+        &injected_settings,
+        serde_json::to_string_pretty(&json!({
+            "trustedMarketplaces": ["acme"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let state_out = root.join("repl-mp-state.json");
+    let envs = [
+        ("T326_SKILL_HOME", skill_home.to_string_lossy().into_owned()),
+        (
+            "T326_INJECTED_HOME",
+            injected_home.to_string_lossy().into_owned(),
+        ),
+        (
+            "T326_INJECTED_XDG",
+            injected_xdg.to_string_lossy().into_owned(),
+        ),
+        ("T326_CONFIG_DIR", config_dir.to_string_lossy().into_owned()),
+        ("T326_STATE_OUT", state_out.to_string_lossy().into_owned()),
+        ("HOME", ambient_home.to_string_lossy().into_owned()),
+        (
+            "XDG_CONFIG_HOME",
+            ambient_xdg.to_string_lossy().into_owned(),
+        ),
+        (
+            "A2C_SKILL_HOME",
+            root.join("ambient-skill-home")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    ];
+    let out = run_child_with_input(
+        "helper_repl_marketplace_remove_env_326",
+        &proj,
+        &envs,
+        "y\n",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "child failed: stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(stdout.contains("@@REPL_MP_ENV_DONE@@"), "{stdout}");
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_out).unwrap()).unwrap();
+    assert!(
+        state["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "shared"),
+        "注入 env 声明的用户 server 不得被误停摘: {state}"
+    );
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(&injected_settings).unwrap()).unwrap();
+    assert_eq!(
+        settings["trustedMarketplaces"],
+        json!([]),
+        "remove 须写注入 XDG settings 撤销 trust: {settings}"
+    );
+    assert!(
+        !ambient_xdg.join("a2c/settings.json").exists()
+            && !ambient_home.join(".config/a2c/settings.json").exists(),
+        "ambient HOME/XDG 不得被写"
     );
 }

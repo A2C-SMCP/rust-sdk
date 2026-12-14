@@ -108,6 +108,9 @@ pub async fn dispatch_marketplace<S: Session>(comp: &Computer<S>, parts: &[&str]
     let pos = positionals(&args);
     let home = comp.skill_home();
     let reg_arc = comp.skill_registry_arc();
+    // #326 六轮：所有 REPL marketplace 子命令统一消费注入实例的 config_env（与 plugin 分支一致），
+    // 避免 non_plugin / trust / remove 等读宿主配置或写宿主 ~/.config/a2c/settings.json。
+    let env = comp.config_env();
     let confirm = ReplConfirm;
 
     match sub.as_str() {
@@ -123,7 +126,7 @@ pub async fn dispatch_marketplace<S: Session>(comp: &Computer<S>, parts: &[&str]
             let code = marketplace_add(
                 &mut registry,
                 &home,
-                None,
+                env,
                 url,
                 MarketplaceAddOptions {
                     name: name.as_deref(),
@@ -144,14 +147,14 @@ pub async fn dispatch_marketplace<S: Session>(comp: &Computer<S>, parts: &[&str]
             }
         }
         "list" => {
-            marketplace_list(&home, None, json);
+            marketplace_list(&home, env, json);
         }
         "info" => {
             let Some(name) = pos.first() else {
                 msg_warn("usage: marketplace info <name>");
                 return;
             };
-            marketplace_info(&home, None, name, json);
+            marketplace_info(&home, env, name, json);
         }
         "remove" | "rm" => {
             let Some(name) = pos.first() else {
@@ -160,12 +163,12 @@ pub async fn dispatch_marketplace<S: Session>(comp: &Computer<S>, parts: &[&str]
             };
             let hooks = CliMcpHooks::new(comp, None, None).await;
             // #139：marketplace 级联卸载的回收判据数据源（全集）——传空集会连坐用户/宿主自有 server。
-            let non_plugin = comp.non_plugin_declared_bundle_ids(&home, None);
+            let non_plugin = comp.non_plugin_declared_bundle_ids(&home, env);
             let mut registry = reg_arc.write().await;
             let (_code, changed) = marketplace_remove_with_changes(
                 &mut registry,
                 &home,
-                None,
+                env,
                 name,
                 MarketplaceRemoveOptions {
                     keep_plugins: has_flag(&args, "--keep-plugins"),
@@ -187,7 +190,7 @@ pub async fn dispatch_marketplace<S: Session>(comp: &Computer<S>, parts: &[&str]
             let target = pos.first().map(String::as_str).unwrap_or("all").to_string();
             let mut registry = reg_arc.write().await;
             let _spinner = clone_spinner("Refreshing marketplaces...", !json);
-            let code = marketplace_refresh(&mut registry, &home, None, &target, json).await;
+            let code = marketplace_refresh(&mut registry, &home, env, &target, json).await;
             drop(_spinner);
             drop(registry);
             if code == EXIT_OK {
@@ -200,7 +203,7 @@ pub async fn dispatch_marketplace<S: Session>(comp: &Computer<S>, parts: &[&str]
                 return;
             }
             let (key, value) = pos[1].split_once('=').unwrap_or((pos[1].as_str(), ""));
-            marketplace_set(&home, None, &pos[0], key, value, json);
+            marketplace_set(&home, env, &pos[0], key, value, json);
         }
         "migrate" => {
             // 写入路径只在非交互 CLI 提供；REPL 仅 dry-run（或明确报 usage），避免与 clap 约束分叉。
@@ -226,7 +229,7 @@ pub async fn dispatch_marketplace<S: Session>(comp: &Computer<S>, parts: &[&str]
             }
             let code = marketplace_migrate(
                 &home,
-                None,
+                env,
                 false,
                 has_flag(&args, "--update-declarations"),
                 false,
@@ -1152,9 +1155,12 @@ mod tests {
         .with_blob_cache_root(tmp.path().join("blob"));
         for args in [
             vec!["plugin", "list", "--json"],
+            vec!["plugin", "info", "alpha@acme", "--json"],
             vec!["plugin", "install", "alpha@acme", "--json"],
             vec!["plugin", "enable", "alpha@acme", "--json"],
+            vec!["plugin", "disable", "alpha@acme", "--json"],
             vec!["plugin", "uninstall", "alpha@acme", "--json"],
+            vec!["plugin", "gc", "--json"],
         ] {
             dispatch_plugin(&comp, &args).await;
         }

@@ -65,7 +65,7 @@ use crate::settings::scope::{
     workdir_project_settings_path, EnvMap,
 };
 use crate::settings::store::{
-    self, load_installed_plugins, load_installed_plugins_intent, load_installed_plugins_strict,
+    self, load_installed_plugins, load_installed_plugins_intent, load_installed_plugins_strict_gc,
     load_known_marketplaces, update_installed_plugins, update_installed_plugins_intent,
     update_known_marketplaces, InstalledPluginsFile, SettingsStoreError,
 };
@@ -78,9 +78,10 @@ use crate::skills::manifest::{
 };
 use crate::skills::registry::{SkillRegistry, SkillSourceConflict};
 use crate::skills::staging::{
-    dir_resolves_within, has_projectable_skill, is_git_repo_root, locate_plugin_root_tx,
-    plugin_skill_container_dirs, refresh_marketplace_clone, refresh_marketplace_working_copy,
-    stage_marketplace_skills_checked, validate_marketplace_manifest_for_offline_reuse,
+    dir_resolves_within, format_manifest_advisory, has_projectable_skill, is_git_repo_root,
+    locate_plugin_root_tx, plugin_skill_container_dirs, refresh_marketplace_clone,
+    refresh_marketplace_working_copy, stage_marketplace_skills_checked,
+    validate_marketplace_clone_offline_reuse, validate_marketplace_manifest_for_offline_reuse,
     ExternalPluginTx, MarketplaceStageOptions, MarketplaceWorkingCopy, SkillStagingError,
     DEFAULT_GIT_TIMEOUT,
 };
@@ -1119,12 +1120,16 @@ async fn ensure_marketplace_catalog_present_with_resolved(
             home,
         ) {
             Ok(decision) if is_git_repo_root(&catalog_dir, timeout, env).await => {
-                if let Some((kind, message)) = &decision.advisory {
+                if let Some(line) = format_manifest_advisory(
+                    "catalog ensure",
+                    marketplace,
+                    &decision.advisory,
+                    decision.applied_baseline.as_deref(),
+                ) {
                     tracing::warn!(
                         marketplace = %marketplace,
-                        advisory = ?kind,
                         applied_baseline = ?decision.applied_baseline,
-                        message = %message,
+                        advisory = %line,
                         "catalog ensure: legacy manifest-name advisory (baseline not persisted; run marketplace refresh to pin)"
                     );
                 }
@@ -1171,12 +1176,16 @@ async fn ensure_marketplace_catalog_present_with_resolved(
             "marketplace {marketplace:?} catalog ensure failed: {failure}"
         ))));
     }
-    if let Some((kind, message)) = &outcome.advisory {
+    if let Some(line) = format_manifest_advisory(
+        "catalog ensure",
+        marketplace,
+        &outcome.advisory,
+        outcome.applied_baseline.as_deref(),
+    ) {
         tracing::warn!(
             marketplace = %marketplace,
-            advisory = ?kind,
             applied_baseline = ?outcome.applied_baseline,
-            message = %message,
+            advisory = %line,
             "catalog ensure: legacy manifest-name advisory (baseline not persisted; run marketplace refresh to pin)"
         );
     }
@@ -1341,23 +1350,30 @@ async fn materialize_plugin(
                 catalog_dir.display()
             )));
         }
-        let decision = validate_marketplace_manifest_for_offline_reuse(
+        let decision = validate_marketplace_clone_offline_reuse(
             &marketplace,
             resolved.manifest_name_baseline.as_deref(),
             &catalog_dir,
             home,
+            timeout,
+            env,
         )
+        .await
         .map_err(|failure| {
             PluginInstallError::Staging(SkillStagingError(format!(
                 "marketplace {marketplace:?} offline catalog validation failed: {failure}"
             )))
         })?;
-        if let Some((kind, message)) = &decision.advisory {
+        if let Some(line) = format_manifest_advisory(
+            "offline materialize",
+            &marketplace,
+            &decision.advisory,
+            decision.applied_baseline.as_deref(),
+        ) {
             tracing::warn!(
                 marketplace = %marketplace,
-                advisory = ?kind,
                 applied_baseline = ?decision.applied_baseline,
-                message = %message,
+                advisory = %line,
                 "offline materialize: legacy manifest-name advisory (baseline not persisted)"
             );
         }
@@ -2590,7 +2606,8 @@ pub(crate) async fn enable_plugin_with_reclaim(
 pub fn discard_legacy_bundled_mcp_servers(home: &Path, env: Option<&EnvMap>) -> usize {
     const LEGACY_KEY: &str = "bundledMcpServers";
     // #326 五轮：严格只读——损坏 legacy 账本不得被 loose 改名 `.corrupt-*.bak`；跳过清理、零写入。
-    let installed = match load_installed_plugins_strict(Some(home), env) {
+    // 允许手编非标准 pid key（#314），同时损坏 JSON/结构仍 fail-closed、零改名零写（#326 六轮）。
+    let installed = match load_installed_plugins_strict_gc(Some(home), env) {
         Ok(file) => file,
         Err(e) => {
             tracing::warn!(
@@ -2639,8 +2656,10 @@ pub fn migrate_ledger_to_intent_once(
     home: &Path,
     env: Option<&EnvMap>,
 ) -> Result<bool, PluginInstallError> {
-    // 已有意图文件 → 迁移已跑过（或本就是 v0.3.0 新装），跳过。
+    // 已有意图文件 → 迁移已跑过（或本就是 v0.3.0 新装）；先 strict 校验内容（损坏 → Err，零写入，
+    // 不因「文件存在」短路掩盖损坏；#326 六轮）。
     if store::installed_plugins_intent_path(Some(home), env).exists() {
+        store::load_installed_plugins_intent_strict(Some(home), env)?;
         return Ok(false);
     }
     // #326：严格只读——损坏账本不得经 loose loader 改名 `.corrupt-*.bak` 后落空 intent 标记（那会
@@ -9606,10 +9625,9 @@ mod tests {
         .collect();
         let repo = tmp.path().join("repo");
         let source = build_source_repo_with_servers(&repo, &[]);
-        // 非 git 旧 catalog 目录 → refresh 走 staged clone swap。
+        // 空非 git 旧 catalog 目录 → refresh 走 staged clone swap（非空非 git 目录按 #326 六轮 fail-closed）。
         let old_clone = home.join("marketplace/acme");
         fs::create_dir_all(&old_clone).unwrap();
-        fs::write(old_clone.join("OLD-CATALOG"), b"old").unwrap();
         update_known_marketplaces(
             {
                 let source = source.clone();
@@ -10567,5 +10585,172 @@ mod tests {
         assert!(!git_log.exists(), "严格离线模式不得调用 git（不触网）");
         assert!(!home.join("marketplace/acme").exists());
         assert!(!installed_plugins_path(Some(&home), Some(&env)).exists());
+    }
+
+    /// #326 六轮：既有 git clone 缺 manifest + legacy baseline=None → 离线校验必须失败并触发 guarded
+    /// staged-swap 自愈（上游健康）。
+    #[tokio::test]
+    async fn ensure_catalog_missing_manifest_legacy_self_heals_from_upstream_326() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let source = build_source_repo_with_servers(&repo, &[]);
+        let home = tmp.path().join("home");
+        let env = xdg_only(&tmp);
+        fs::create_dir_all(home.join("marketplace")).unwrap();
+        let clone = home.join("marketplace/acme");
+        git(
+            &[
+                "clone",
+                "-q",
+                source["url"].as_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+            tmp.path(),
+        );
+        seed_known_entry(&home, &env, "acme", source, None);
+        let known_before = fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap();
+        let manifest_path = clone.join(".tfrobot-plugin/marketplace.json");
+        let upstream_manifest = fs::read(repo.join(".tfrobot-plugin/marketplace.json")).unwrap();
+        fs::remove_file(&manifest_path).unwrap();
+        assert!(!manifest_path.exists());
+
+        ensure_marketplace_catalog_present("acme", &home, Some(&env), Duration::from_secs(30))
+            .await
+            .expect("missing manifest legacy clone should self-heal via guarded staged swap");
+        assert_eq!(
+            fs::read(&manifest_path).unwrap(),
+            upstream_manifest,
+            "上游有效 manifest 应恢复到 clone"
+        );
+        assert_eq!(
+            fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap(),
+            known_before,
+            "自愈不得写 known/baseline"
+        );
+    }
+
+    /// #326 六轮：既有 git clone 缺 manifest + baseline=None 且上游不可达 → fail-closed 保留旧树。
+    #[tokio::test]
+    async fn ensure_catalog_missing_manifest_legacy_unrepairable_fails_closed_326() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let source = build_source_repo_with_servers(&repo, &[]);
+        let home = tmp.path().join("home");
+        let env = xdg_only(&tmp);
+        fs::create_dir_all(home.join("marketplace")).unwrap();
+        let clone = home.join("marketplace/acme");
+        git(
+            &[
+                "clone",
+                "-q",
+                source["url"].as_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+            tmp.path(),
+        );
+        seed_known_entry(&home, &env, "acme", source, None);
+        let manifest_path = clone.join(".tfrobot-plugin/marketplace.json");
+        fs::remove_file(&manifest_path).unwrap();
+        fs::remove_dir_all(&repo).unwrap();
+
+        let err =
+            ensure_marketplace_catalog_present("acme", &home, Some(&env), Duration::from_secs(30))
+                .await
+                .expect_err("unrepairable missing manifest must fail closed");
+        assert!(
+            err.to_string().contains("manifest")
+                || err.to_string().contains("catalog ensure failed"),
+            "{err}"
+        );
+        assert!(
+            !manifest_path.exists(),
+            "失败不得伪造/写入 manifest 或替换旧树"
+        );
+        assert!(clone.is_dir(), "旧 clone 树保留");
+    }
+
+    /// #326 六轮：非空非 git 既有目录不得被 staged-swap 静默清除用户内容（fail-closed 保留旧树）。
+    #[tokio::test]
+    async fn ensure_catalog_non_git_nonempty_dir_fails_closed_preserving_files_326() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let source = build_source_repo_with_servers(&repo, &[]);
+        let home = tmp.path().join("home");
+        let env = xdg_only(&tmp);
+        let dir = home.join("marketplace/acme");
+        fs::create_dir_all(dir.join(".tfrobot-plugin")).unwrap();
+        fs::write(
+            dir.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"acme","plugins":[{"name":"audit","source":"./plugins/audit"}]}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("USER-KEEP.txt"), b"important user content").unwrap();
+        seed_known_entry(&home, &env, "acme", source, Some("acme"));
+
+        let err =
+            ensure_marketplace_catalog_present("acme", &home, Some(&env), Duration::from_secs(30))
+                .await
+                .expect_err("non-empty non-git existing dir must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("catalog ensure failed") || msg.contains("work-dir"),
+            "{msg}"
+        );
+        assert_eq!(
+            fs::read(dir.join("USER-KEEP.txt")).unwrap(),
+            b"important user content",
+            "用户附加文件必须保留"
+        );
+        assert!(
+            dir.join(".tfrobot-plugin/marketplace.json").is_file(),
+            "旧目录不得被替换/删除"
+        );
+        assert!(
+            !home.join("marketplace/.trash").exists()
+                || fs::read_dir(home.join("marketplace/.trash"))
+                    .map(|mut rd| rd.next().is_none())
+                    .unwrap_or(true),
+            "fail-closed 不应留下 trash 副本"
+        );
+    }
+
+    /// #326 六轮：hand-edited 非标准 pid key 存在时，discard legacy bundledMcpServers 仍能清理合法记录
+    /// （strict_gc 允许非标准 key；损坏 JSON 仍 fail-closed）。
+    #[tokio::test]
+    async fn discard_legacy_cleanup_tolerates_hand_edited_nonstandard_key_326() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let env = xdg_only(&tmp);
+        let ledger = installed_plugins_path(Some(&home), Some(&env));
+        let raw = serde_json::json!({
+            "version": 1,
+            "plugins": {
+                "bad key@mp": [{"installPath": "/x", "mcpServers": []}],
+                "audit@acme": [{
+                    "installPath": "/y",
+                    "bundledMcpServers": ["legacy-name"]
+                }]
+            }
+        });
+        fs::write(&ledger, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        assert_eq!(discard_legacy_bundled_mcp_servers(&home, Some(&env)), 1);
+        let saved: Value = serde_json::from_str(
+            std::fs::read_to_string(&ledger)
+                .unwrap()
+                .lines()
+                .skip_while(|l| l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .as_str(),
+        )
+        .unwrap();
+        assert!(
+            saved["plugins"]["audit@acme"][0]
+                .get("bundledMcpServers")
+                .is_none(),
+            "{saved}"
+        );
+        assert!(saved["plugins"].get("bad key@mp").is_some(), "{saved}");
     }
 }

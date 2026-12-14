@@ -2,7 +2,7 @@
 //!
 //! 覆盖错误面（install/enable → `plugin_name_conflict` + 退出码 1）与「已安装来源胜过仅 add 的
 //! marketplace」的关键交互（CLI 每次命令先 `rebuild_registry`，按 installed ∧ enabled 过滤 stage；
-//! mutation 入口确保目标 marketplace catalog 已物化）。
+//! mutation 入口经共享 installer guarded ensure 确保目标 marketplace catalog 已校验/物化）。
 #![cfg(feature = "cli")]
 
 use std::fs;
@@ -471,8 +471,9 @@ fn plugin_enable_prior_true_mcp_conflict_reports_retained() {
     );
 }
 
-/// 🔴1 回归：CLI 每次命令先 `rebuild_registry` 全量 stage 已知 marketplace。仅 add、从未安装的
-/// mp-a 不得凭载入序成为 owner，挡住已安装 `alpha@mp-b` 的 enable。
+/// 🔴1 回归：CLI `rebuild_registry` 只 stage installed ∧ enabled 的 marketplace；仅 add、从未安装的
+/// mp-a 不进入 filter/不成为 owner，挡住已安装 `alpha@mp-b` 的 enable；mutation 入口缺失 catalog 由
+/// 共享 installer guarded ensure 物化。
 #[test]
 fn plugin_enable_installed_plugin_wins_over_add_only_marketplace() {
     let dir = tempdir().unwrap();

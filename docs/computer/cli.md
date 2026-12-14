@@ -527,14 +527,23 @@ marketplace migrate --rollback <timestamp>            # 按备份回滚
   - 失败期间没有权威 intent，已装集合视为空（`skill list/plugin list` 暂不展示 legacy 插件）；
   - 修复账本或恢复可写后再次读取即可成功迁移并恢复展示。
 - 所有 `plugin` 子命令（list/info/install/enable/disable/uninstall/gc）与 REPL plugin 命令在任何
-  loose 账本读取之前先做 strict 预读：损坏 legacy `installed_plugins.json` / intent / known 统一
-  用户错退出（exit 1），账本逐字节不变、不产生 `.corrupt-*.bak`、不写空 intent 标记；修复后重试即可迁移。
+  loose 账本读取之前先做 strict 预读：损坏 legacy `installed_plugins.json` / `installed_plugins_intent.json`
+  / `known_marketplaces.json` 统一用户错退出（exit 1），文件逐字节不变、不产生 `.corrupt-*.bak`、不写空
+  intent 标记；修复对应文件后重试即可迁移/读取。
+- boot/recovery 同样 strict 读取 intent/known/ledger（账本允许手编非标准 pid key，逐 key 跳过非法项）：
+  损坏不改名、不空写；boot 迁移失败或 recovery strict 读失败记入 Governance `Degraded` 诊断（不静默报
+  Started），损坏文件保留供修复后下次启动重试。
 - `plugin install` / `plugin enable` 的目标 marketplace catalog 缺失或已有目录的离线清单/baseline/git 根
   校验不合法时，经 guarded `refresh_marketplace_clone` 修复/物化（可能触网 clone/fetch、受 git 超时约束）：
   baseline 清单改名、路径 symlink/逃逸、未添加 marketplace 或离线 clone 失败均 fail-closed、错误可见、
   零账本/known 写入；已有合法 clone 离线复用不触网。
-- legacy（`manifestNameBaseline` 缺失）注册在 ensure/离线复用中遇到清单改名按 legacy advisory 记录 WARN，
-  **不隐式持久化 baseline**（需要钉住请显式 `marketplace refresh` 或 `install --refresh`）。
+- 离线复用既有 catalog 统一要求清单/baseline 合法且为 **git 仓库根**：manifest 文件缺失无论 legacy 与否均
+  视为不可复用（ensure 走 guarded staged-swap 自愈或 fail-closed）；既有 clone 不合法在 rebuild/recovery/
+  reconcile 中 fail-closed（不触网/不改写旧树），避免 phase1.5/phase2 半恢复。既有**非空非 git** 目录被
+  stage/refesh 替换时 fail-closed 保留旧目录与用户文件（空非 git 目录可自愈替换）。
+- legacy（`manifestNameBaseline` 缺失）注册在 ensure/离线复用中遇到清单改名按统一 advisory 记录 WARN，
+  日志/rebuild diagnostics 携带 `advisory` + `applied_baseline`，**不隐式持久化 baseline**（需要钉住请显式
+  `marketplace refresh` 或 `install --refresh`）。
 - 账本重建（boot recovery 的 `materialize_plugin_record` / `rematerialize_missing_ledger_records`）严格离线：
-  只复用既有 catalog 与外部 plugin 树并做离线清单/baseline 校验；缺失/损坏 fail-fast 记入降级，
-  **不 clone/fetch、不触网、不阻塞启动**。
+  只复用既有 catalog 与外部 plugin 树并做离线清单/baseline + git 根校验；缺失/损坏/非 git 树 fail-fast 记入
+  failed_rematerialize，**不 clone/fetch、不触网、不阻塞启动**。
