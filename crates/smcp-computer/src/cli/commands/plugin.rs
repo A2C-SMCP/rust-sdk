@@ -106,7 +106,7 @@ fn installed_records(
 /// 五层合并视图的 `enabledPlugins` 映射（`id → bool`）/ merged enabledPlugins map。
 ///
 /// v0.3.0：调用方仅把 `== Some(true)` 视为启用（absent / `false` 均未启用）。#98：project/local 锚定 `cwd`（`None` → 进程 cwd）。
-fn enabled_plugins_view(cwd: Option<&Path>, env: Option<&EnvMap>) -> Map<String, Value> {
+pub(crate) fn enabled_plugins_view(cwd: Option<&Path>, env: Option<&EnvMap>) -> Map<String, Value> {
     match resolved_settings(cwd, env, None).get("enabledPlugins") {
         Some(Value::Object(map)) => map.clone(),
         _ => Map::new(),
@@ -139,7 +139,7 @@ pub struct PluginInstallOptions<'a> {
     pub scope: &'a str,
     /// project/local scope 的锚定目录（#98：进程 cwd；`user` scope 不需要）/ anchor dir for project/local。
     pub project_path: Option<&'a str>,
-    /// git tag/SHA 锁版本（`--version`）/ version override。
+    /// 仅写入账本 `version` 字段（`--version`）；不锁定/不改变 source 内容（内容锁定请在源仓库侧固定 commit/ref）/ ledger-only version metadata.
     pub version: Option<&'a str>,
     /// MCP 注入回调（REPL 装配；Typer 非交互 `None` = ledger-only）/ MCP hooks。
     pub hooks: Option<&'a dyn McpInstallHooks>,

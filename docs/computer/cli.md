@@ -482,6 +482,13 @@ a2c> notify update
 3. `marketplace add <git-url> --trust`（重新 clone 并重新授予 trust；**注册名取清单顶层 `name`，`--name` 仅作期望名校验、不再改名**，清单名与旧名不同会导致旧 `<plugin>@<old-name>` 引用失效——见 [Marketplace 身份模型](./marketplace-identity.md)；原来开过 auto-update 的加 `--auto-update`）
 4. 逐一按原 scope `plugin install <plugin>@<name> --scope <scope>`——缺省 user；多 scope 每个 scope 各装一次；project/local 须在原项目目录执行（cwd 即 projectPath）；`--version` 仅恢复账本字段、不锁定内容。此前启用过的再 `plugin enable <plugin>@<name>`
 
+### 10.5 `plugin install --version` 语义（账本-only）
+
+`plugin install <plugin>@<mp> --version <V>` **只写入账本** `installed_plugins.json` 派生记录的 `version`
+字段（及 JSON 输出），**不锁定、不切换、不改变** marketplace/plugin 源内容：materialize 始终使用当前
+catalog/plugin 源。需要固定内容时，请在 marketplace 源仓库侧固定 commit/ref（或 plugin source 显式使用
+`sha`）。CLI 当前没有内容锁定参数；这是 v0.5.1 起既有契约，本版本在 CLI `--help` 与文档中显式化。
+
 ## 11. Marketplace 注册名迁移（#289）
 
 0.5.1 之前注册的 marketplace 可能保留了旧注册名（URL 派生名 / `--name` 别名）。用

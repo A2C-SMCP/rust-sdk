@@ -92,8 +92,8 @@ git ls-tree -r <commit> -- plugins/xxx
    - **多 scope 的插件要对每个 scope 各执行一次 `plugin install`**（一次只装一个 scope）。
    - **project / local scope 必须以原项目目录为 cwd 执行**：CLI 把当前工作目录记为 `projectPath`，
      不在原目录执行会装到错误路径。
-   - `--version` 只写回账本 `version` 字段，**不会锁定或改变 source 内容**；需要与旧内容完全一致，
-     应在 marketplace 源仓库侧使用原 commit/ref（当前 CLI 无 catalog 版本锁定参数，见 #267 后续项）。
+   - `--version` 只写回账本 `version` 字段，**不会锁定或改变 source 内容**（v0.5.3 #326 用户裁决保留
+     账本-only，CLI 无内容锁定参数）；需要与旧内容完全一致，应在 marketplace 源仓库侧使用原 commit/ref。
      取不到历史值就按当前版本恢复。
 
 ## 4. 验证

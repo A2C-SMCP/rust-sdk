@@ -19,9 +19,12 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
+use super::plugin::enabled_plugins_view;
 use super::{err_flat as err, msg_dim, msg_warn, print_json, EXIT_OK, EXIT_USER_ERROR};
 use crate::settings::scope::EnvMap;
-use crate::settings::store::{installed_marketplace_order, load_known_marketplaces};
+use crate::settings::store::{
+    installed_marketplace_order, load_installed_plugins_intent, load_known_marketplaces,
+};
 use crate::skills::{
     stage_marketplace_skills, stage_user_skills, MarketplaceStageOptions, SkillRegistry,
     SOURCE_MARKETPLACE, SOURCE_MCP, SOURCE_USER,
@@ -151,13 +154,39 @@ pub fn skill_info(registry: &SkillRegistry, name: &str, json_output: bool) -> i3
     EXIT_OK
 }
 
+/// 某 marketplace 下应投影到 CLI 的 plugin 名集：`installedPlugins` 意图 ∧ `enabledPlugins[id] == true`
+/// （#326：mixed marketplace 下避免未安装/未启用 plugin 抢注同名 SKILL 导致 `skill list/info` 的
+/// source/path 指向错误来源；与 boot 活跃集 `installed ∧ enabled` 同口径）。
+fn installed_enabled_plugin_filter(
+    marketplace: &str,
+    installed: &indexmap::IndexSet<String>,
+    enabled: &Map<String, Value>,
+) -> std::collections::HashSet<String> {
+    let suffix = format!("@{marketplace}");
+    installed
+        .iter()
+        .filter(|pid| pid.len() > suffix.len() && pid.ends_with(&suffix))
+        .filter(|pid| enabled.get(pid.as_str()).and_then(Value::as_bool) == Some(true))
+        .filter_map(|pid| pid.strip_suffix(&suffix))
+        .map(str::to_string)
+        .collect()
+}
+
 /// 非交互重建 registry：从 `known_marketplaces.json` 离线重扫 marketplace clone + user DropIn / offline rebuild。
 ///
 /// 新进程 registry 为空；据已物化 marketplace clone（`refresh=false` 复用本地树、不触网）+ user 源就地发现
 /// 重新注册。**mcp 源不在此**（需运行中 MCP 服务器，仅 REPL 可见）。
+///
+/// #326：每个 marketplace 仅 stage `installedPlugins` 意图 ∧ 合并设置 `enabledPlugins[id] == true` 的
+/// plugin（`plugin_filter`），未安装/未启用 plugin 不进入 registry，避免 mixed marketplace 同名 plugin
+/// 抢注后 `skill list/info` 展示错误 source/path；与 boot 活跃集及 REPL 过滤口径一致。
 pub async fn rebuild_registry(home: &Path, env: Option<&EnvMap>) -> SkillRegistry {
     let mut registry = SkillRegistry::new();
     let known = load_known_marketplaces(Some(home), env).account;
+    let installed = load_installed_plugins_intent(Some(home), env)
+        .account
+        .installed_plugins;
+    let enabled = enabled_plugins_view(None, env);
     // #275：已装 plugin 的 marketplace 优先 stage（installed intent 顺序），避免「仅添加」的源凭
     // known_marketplaces 载入序抢占同名 SKILL 所有权（reload 经 serde_json Map 不保证文件原序）。
     let priority = installed_marketplace_order(Some(home), env);
@@ -178,13 +207,14 @@ pub async fn rebuild_registry(home: &Path, env: Option<&EnvMap>) -> SkillRegistr
             .get("autoUpdate")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let filter = installed_enabled_plugin_filter(name, &installed, &enabled);
         stage_marketplace_skills(
             name,
             &rec.source,
             &mut registry,
             home,
             MarketplaceStageOptions {
-                plugin_filter: None,
+                plugin_filter: Some(&filter),
                 auto_update,
                 refresh: false,
                 timeout: None,
@@ -276,11 +306,69 @@ mod tests {
         assert_eq!(skill_info(&registry, "alpha", true), EXIT_OK);
     }
 
+    fn isolated_env(dir: &std::path::Path) -> EnvMap {
+        let xdg = dir.join("xdg");
+        std::fs::create_dir_all(&xdg).unwrap();
+        let mut env = EnvMap::new();
+        env.insert(
+            "XDG_CONFIG_HOME".to_string(),
+            xdg.to_string_lossy().into_owned(),
+        );
+        env
+    }
+
+    fn write_enabled_plugins(env: &EnvMap, plugins: &[(&str, bool)]) {
+        let path = crate::settings::scope::user_settings_path(Some(env));
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut enabled = Map::new();
+        for (id, value) in plugins {
+            enabled.insert((*id).to_string(), json!(value));
+        }
+        std::fs::write(
+            path,
+            serde_json::to_string(&json!({ "enabledPlugins": enabled })).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn build_marketplace_repo_with_plugins(
+        repo: &std::path::Path,
+        marketplace: &str,
+        plugins: &[(&str, &str)],
+    ) -> String {
+        std::fs::create_dir_all(repo.join(".tfrobot-plugin")).unwrap();
+        let entries: Vec<Value> = plugins
+            .iter()
+            .map(|(name, _)| json!({"name": name, "source": format!("./plugins/{name}")}))
+            .collect();
+        std::fs::write(
+            repo.join(".tfrobot-plugin/marketplace.json"),
+            serde_json::to_string(&json!({"name": marketplace, "plugins": entries})).unwrap(),
+        )
+        .unwrap();
+        for (name, description) in plugins {
+            let skill = repo.join("plugins").join(name).join("skills/code-review");
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: code-review\ndescription: {description}\n---\nbody"),
+            )
+            .unwrap();
+        }
+        git(&["init", "-q"], repo);
+        git(&["add", "-A"], repo);
+        git(&["commit", "-qm", "init"], repo);
+        format!("file://{}", repo.display())
+    }
+
     #[tokio::test]
     async fn rebuild_registry_empty_home_is_offline_empty() {
         // 空 home：无 known_marketplaces（不触网）+ 无 user DropIn → 空 registry，不 panic。
         let dir = tempfile::tempdir().unwrap();
-        let registry = rebuild_registry(dir.path(), None).await;
+        let env = isolated_env(dir.path());
+        let registry = rebuild_registry(dir.path(), Some(&env)).await;
         assert!(registry.is_empty());
     }
 
@@ -289,6 +377,7 @@ mod tests {
         // user DropIn（home/user/<skill>/SKILL.md）离线重建被注册；mcp 源不在离线重建内。
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
+        let env = isolated_env(home);
         let skill_dir = home.join("user").join("mytool");
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::write(
@@ -296,7 +385,7 @@ mod tests {
             "---\nname: mytool\ndescription: a tool\n---\nbody",
         )
         .unwrap();
-        let registry = rebuild_registry(home, None).await;
+        let registry = rebuild_registry(home, Some(&env)).await;
         assert!(registry
             .all_refs()
             .iter()
@@ -354,6 +443,7 @@ mod tests {
     async fn rebuild_registry_prioritizes_installed_marketplace_over_add_only() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
+        let env = isolated_env(home);
         let url_a = build_marketplace_repo(&dir.path().join("repo-a"), "mp-a", "from mp-a");
         let url_b = build_marketplace_repo(&dir.path().join("repo-b"), "mp-b", "from mp-b");
         let mut throwaway = SkillRegistry::new();
@@ -365,6 +455,7 @@ mod tests {
                 home,
                 MarketplaceStageOptions {
                     refresh: true,
+                    env: Some(&env),
                     ..Default::default()
                 },
             )
@@ -384,7 +475,7 @@ mod tests {
                 }
             },
             Some(home),
-            None,
+            Some(&env),
         )
         .unwrap();
         update_installed_plugins_intent(
@@ -392,11 +483,12 @@ mod tests {
                 f.account.installed_plugins.insert("alpha@mp-b".to_string());
             },
             Some(home),
-            None,
+            Some(&env),
         )
         .unwrap();
+        write_enabled_plugins(&env, &[("alpha@mp-b", true)]);
 
-        let registry = rebuild_registry(home, None).await;
+        let registry = rebuild_registry(home, Some(&env)).await;
         let (kept, _) = registry
             .all_refs()
             .into_iter()
@@ -447,6 +539,7 @@ mod tests {
         )
         .unwrap();
         symlink(&outside, bad.join("mcp-servers")).unwrap();
+        let env = isolated_env(home);
         update_known_marketplaces(
             |f| {
                 f.account.marketplaces.insert(
@@ -459,15 +552,199 @@ mod tests {
                 );
             },
             Some(home),
-            None,
+            Some(&env),
         )
         .unwrap();
-        let registry = rebuild_registry(home, None).await;
+        update_installed_plugins_intent(
+            |f| {
+                f.account.installed_plugins.insert("good@acme".to_string());
+                f.account.installed_plugins.insert("bad@acme".to_string());
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        write_enabled_plugins(&env, &[("good@acme", true), ("bad@acme", true)]);
+        let registry = rebuild_registry(home, Some(&env)).await;
         assert!(
             registry.resolve("good:code-review").is_none(),
             "guard 失败必须回滚整次 stage，不得残留 good: {:?}",
             registry.all_refs()
         );
         assert!(registry.all_refs().is_empty());
+    }
+
+    /// #326：mixed marketplace（mp-b 同时含已装 beta 与未装 alpha；mp-a 含已装 alpha）下，按
+    /// installed ∧ enabled 过滤 plugin，未装 alpha@mp-b 不得抢注同名 SKILL，展示 source/path 与已装一致。
+    #[tokio::test]
+    async fn rebuild_registry_mixed_marketplace_uses_installed_enabled_source_326() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let env = isolated_env(home);
+        let url_a = build_marketplace_repo_with_plugins(
+            &home.join("repo-a"),
+            "mp-a",
+            &[("alpha", "from alpha-a")],
+        );
+        let url_b = build_marketplace_repo_with_plugins(
+            &home.join("repo-b"),
+            "mp-b",
+            &[
+                ("alpha", "from uninstalled alpha-b"),
+                ("beta", "from beta-b"),
+            ],
+        );
+        let mut throwaway = SkillRegistry::new();
+        for (name, url) in [("mp-a", &url_a), ("mp-b", &url_b)] {
+            stage_marketplace_skills(
+                name,
+                &json!({"type": "git", "url": url}),
+                &mut throwaway,
+                home,
+                MarketplaceStageOptions {
+                    refresh: true,
+                    env: Some(&env),
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
+        update_known_marketplaces(
+            |f| {
+                for (name, url) in [("mp-a", &url_a), ("mp-b", &url_b)] {
+                    f.account.marketplaces.insert(
+                        name.to_string(),
+                        crate::settings::reconciler::KnownMarketplaceEntry {
+                            manifest_name_baseline: None,
+                            source: json!({"type": "git", "url": url}),
+                            extra: Map::new(),
+                        },
+                    );
+                }
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        // intent 顺序 mp-b 在前（beta@mp-b），验证按 marketplace 优先级不够、必须按 plugin 过滤。
+        update_installed_plugins_intent(
+            |f| {
+                f.account.installed_plugins.insert("beta@mp-b".to_string());
+                f.account.installed_plugins.insert("alpha@mp-a".to_string());
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        write_enabled_plugins(&env, &[("beta@mp-b", true), ("alpha@mp-a", true)]);
+
+        let registry = rebuild_registry(home, Some(&env)).await;
+        let alpha = registry
+            .resolve("alpha:code-review")
+            .expect("已安装且启用的 alpha@mp-a 应可见");
+        assert_eq!(alpha.source, "marketplace:mp-a");
+        assert!(
+            alpha.path.contains("mp-a/plugins/alpha"),
+            "path 必须指向已安装 alpha@mp-a，不得指向未装 alpha@mp-b: {}",
+            alpha.path
+        );
+        assert_eq!(alpha.description, "from alpha-a");
+
+        let beta = registry
+            .resolve("beta:code-review")
+            .expect("已安装且启用的 beta@mp-b 应可见");
+        assert_eq!(beta.source, "marketplace:mp-b");
+        assert!(beta.path.contains("mp-b/plugins/beta"));
+        assert_eq!(beta.description, "from beta-b");
+        assert_eq!(
+            registry.all_refs().len(),
+            2,
+            "未安装 alpha@mp-b 不得进入 registry: {:?}",
+            registry.all_refs()
+        );
+    }
+
+    /// #326：只有 installed ∧ enabledPlugins[id] == true 才展示；禁用或未安装均不进入 registry
+    /// （干净负对照）；重新启用后恢复可见。
+    #[tokio::test]
+    async fn rebuild_registry_requires_installed_and_enabled_326() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let env = isolated_env(home);
+        let url = build_marketplace_repo_with_plugins(
+            &home.join("repo-a"),
+            "mp-a",
+            &[("alpha", "from alpha-a")],
+        );
+        let mut throwaway = SkillRegistry::new();
+        stage_marketplace_skills(
+            "mp-a",
+            &json!({"type": "git", "url": url}),
+            &mut throwaway,
+            home,
+            MarketplaceStageOptions {
+                refresh: true,
+                env: Some(&env),
+                ..Default::default()
+            },
+        )
+        .await;
+        update_known_marketplaces(
+            |f| {
+                f.account.marketplaces.insert(
+                    "mp-a".to_string(),
+                    crate::settings::reconciler::KnownMarketplaceEntry {
+                        manifest_name_baseline: None,
+                        source: json!({"type": "git", "url": url}),
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+
+        // 未安装 + enabled=true → 不展示。
+        write_enabled_plugins(&env, &[("alpha@mp-a", true)]);
+        let registry = rebuild_registry(home, Some(&env)).await;
+        assert!(
+            registry.resolve("alpha:code-review").is_none(),
+            "未安装 plugin 即使 enabledPlugins=true 也不得进入 registry"
+        );
+
+        // 已安装 + enabled=false → 不展示。
+        update_installed_plugins_intent(
+            |f| {
+                f.account.installed_plugins.insert("alpha@mp-a".to_string());
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        write_enabled_plugins(&env, &[("alpha@mp-a", false)]);
+        let registry = rebuild_registry(home, Some(&env)).await;
+        assert!(
+            registry.resolve("alpha:code-review").is_none(),
+            "显式禁用 plugin 不得进入 registry"
+        );
+
+        // 已安装 + enabled=true → 展示正确来源/path。
+        write_enabled_plugins(&env, &[("alpha@mp-a", true)]);
+        let registry = rebuild_registry(home, Some(&env)).await;
+        let alpha = registry
+            .resolve("alpha:code-review")
+            .expect("已安装且启用应可见");
+        assert_eq!(alpha.source, "marketplace:mp-a");
+        assert!(alpha.path.contains("mp-a/plugins/alpha"));
+
+        // 已安装但 enabledPlugins 键缺席（absent = 未启用）→ 不展示。
+        let settings_path = crate::settings::scope::user_settings_path(Some(&env));
+        std::fs::write(&settings_path, "{}").unwrap();
+        let registry = rebuild_registry(home, Some(&env)).await;
+        assert!(
+            registry.resolve("alpha:code-review").is_none(),
+            "enabledPlugins 缺席（未启用）不得进入 registry"
+        );
     }
 }

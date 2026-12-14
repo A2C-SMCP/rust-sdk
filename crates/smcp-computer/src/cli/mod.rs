@@ -224,6 +224,7 @@ pub enum PluginCmd {
         id: String,
         #[arg(long, default_value = "user")]
         scope: String,
+        /// 仅写入账本 `version` 字段（不锁定/不改变 source 内容）；需锁定内容请在 marketplace 源仓库侧固定 commit/ref
         #[arg(long)]
         version: Option<String>,
         #[arg(long)]
@@ -1310,5 +1311,18 @@ mod tests {
         );
 
         assert!(normalize_root_flag_path(&RootState::default()).is_none());
+    }
+
+    /// #326：CLI `--help` 显式声明 `plugin install --version` 账本-only 契约（不锁定内容）。
+    #[test]
+    fn plugin_install_help_states_version_is_ledger_only_326() {
+        let err = Args::try_parse_from(["smcp-computer", "plugin", "install", "--help"])
+            .expect_err("--help should return DisplayHelp");
+        let help = err.to_string();
+        assert!(help.contains("--version"), "{help}");
+        assert!(
+            help.contains("账本") && help.contains("不锁定"),
+            "help 须显式说明 --version 仅写账本、不锁定内容: {help}"
+        );
     }
 }

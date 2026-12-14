@@ -194,7 +194,7 @@ fn namespace_commands(ns: &str) -> &'static [(&'static str, &'static str)] {
         "plugin" => &[
             (
                 "plugin install <plugin>@<mp> [--version V] [--scope S]",
-                "安装 plugin（外来 MCP 同名硬抛）/ install (name conflict aborts)",
+                "安装 plugin（外来 MCP 同名硬抛；--version 仅写账本 version，不锁定/不改变内容）/ install (--version is ledger-only metadata, does not pin content)",
             ),
             (
                 "plugin uninstall <plugin>@<mp> [--keep-servers]",
@@ -302,5 +302,25 @@ pub fn render_help(namespace: Option<&str>) {
     for (cmd, desc) in rows {
         println!("  {}", style(cmd).cyan());
         println!("      {desc}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #326：REPL `help plugin` 同样显式声明 `--version` 账本-only 契约（不锁定内容）。
+    #[test]
+    fn plugin_install_help_description_states_version_ledger_only_326() {
+        let row = namespace_commands("plugin")
+            .iter()
+            .find(|(cmd, _)| cmd.starts_with("plugin install"))
+            .expect("plugin install help row");
+        assert!(row.1.contains("--version"), "{}", row.1);
+        assert!(
+            row.1.contains("账本") && row.1.contains("不锁定"),
+            "help 描述须说明 --version 仅写账本、不锁定内容: {}",
+            row.1
+        );
     }
 }

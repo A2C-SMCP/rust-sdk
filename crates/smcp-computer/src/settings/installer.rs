@@ -359,7 +359,8 @@ pub struct InstallOptions<'a> {
     pub scope: Option<&'a str>,
     /// project/local scope 的锚定目录（#98：进程 cwd；`user` scope 不需要）/ anchor dir for project/local。
     pub project_path: Option<&'a str>,
-    /// 记录版本覆盖（`--version`）；缺省按 entry > plugin.json > commitSha 解析 / version override。
+    /// 仅记录账本版本覆盖（`--version`）；缺省按 entry > plugin.json > commitSha 解析。**不锁定/不改变**
+    /// source/ref 或 materialize 内容（内容锁定须在源仓库侧固定 commit/ref）/ ledger-only version metadata.
     pub version: Option<&'a str>,
     /// `true` → catalog 先经守卫 refresh（fetch → 来料清单名预校验 → ff / staged swap，#267），再解析
     /// plugin 根；独立 Git plugin 源重 clone（sha-pin 例外）。清单改名 → `Staging` 错误且零变更。
@@ -9664,5 +9665,78 @@ mod tests {
                 .is_empty(),
             "账本不应含失败安装的 pid"
         );
+    }
+
+    /// #326：`plugin install --version` 用户裁决保留账本-only——只写账本 `version` 字段，不锁定/不改变
+    /// materialize 内容（即使源仓库存在同名 tag 旧提交，仍安装当前 HEAD 内容）。
+    #[tokio::test]
+    async fn install_version_override_is_ledger_only_and_keeps_materialized_content_326() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".tfrobot-plugin")).unwrap();
+        fs::write(
+            repo.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"acme","plugins":[{"name":"alpha","source":"./plugins/alpha"}]}"#,
+        )
+        .unwrap();
+        let skill = repo.join("plugins/alpha/skills/code-review");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: code-review\ndescription: v1-tag-content\n---\nbody",
+        )
+        .unwrap();
+        git(&["init", "-q"], &repo);
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "v1"], &repo);
+        git(&["tag", "v1"], &repo);
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: code-review\ndescription: v2-current-content\n---\nbody",
+        )
+        .unwrap();
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "v2"], &repo);
+
+        let source =
+            serde_json::json!({"type": "git", "url": format!("file://{}", repo.display())});
+        let (home, env) = setup_home_with_catalog(&tmp, source).await;
+        let mut reg = SkillRegistry::new();
+        let record = install_plugin(
+            "alpha@acme",
+            &mut reg,
+            &home,
+            InstallOptions {
+                env: Some(&env),
+                version: Some("v1"),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("install with --version");
+        assert_eq!(
+            record.extra.get("version").and_then(Value::as_str),
+            Some("v1"),
+            "--version 必须写入账本 version 字段"
+        );
+        let install_path = record.install_path.as_deref().expect("installPath");
+        let content =
+            fs::read_to_string(Path::new(install_path).join("skills/code-review/SKILL.md"))
+                .unwrap();
+        assert!(
+            content.contains("description: v2-current-content"),
+            "--version 不得锁定/切换 tag 内容，materialize 应保持当前源内容: {content}"
+        );
+        assert!(
+            !content.contains("v1-tag-content"),
+            "--version 不得把内容切到 v1: {content}"
+        );
+        let (skill_ref, _) = reg
+            .all_refs()
+            .into_iter()
+            .find(|(r, _)| r.name == "alpha:code-review")
+            .expect("alpha:code-review registered");
+        assert_eq!(skill_ref.description, "v2-current-content");
     }
 }
