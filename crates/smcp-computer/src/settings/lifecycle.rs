@@ -35,7 +35,9 @@ use crate::settings::installer::{
     uninstall_plugin, McpInstallHooks, PluginInstallError, UninstallOptions,
 };
 use crate::settings::policy::resolve_policy_settings;
-use crate::settings::reconciler::{intent_reference_ids, prune_marketplaces, SkillGovernanceStore};
+use crate::settings::reconciler::{
+    intent_reference_ids, prune_marketplaces_detailed, SkillGovernanceStore,
+};
 use crate::settings::redaction::{
     git_source_for_error, known_git_source_for_display, redact_git_urls_in_text,
     untrusted_name_for_display, REDACTED_GIT_SOURCE,
@@ -48,9 +50,9 @@ use crate::settings::store::{
 };
 use crate::settings::{is_valid_git_url, is_valid_marketplace_name, KnownMarketplaceEntry};
 use crate::skills::staging::{
-    commit_prepared_marketplace, git_remote_origin, materialize_marketplace_clone,
-    prepare_marketplace_add, refresh_marketplace_clone, same_source_url,
-    MarketplaceMaterializeOptions, DEFAULT_GIT_TIMEOUT,
+    commit_prepared_marketplace, dir_resolves_within, git_remote_origin,
+    materialize_marketplace_clone, prepare_marketplace_add, refresh_marketplace_clone,
+    same_source_url, MarketplaceMaterializeOptions, DEFAULT_GIT_TIMEOUT,
 };
 use crate::skills::{
     compare_marketplace_sources, marketplace_skill_dir, normalize_repo_shorthand,
@@ -611,6 +613,15 @@ pub async fn add_marketplace(
             }
             .into());
         }
+        // 二次复审：no_clone 读取 origin 前须校验 catalog 解析后仍在 SKILL Home 边界内且不是叶子 symlink
+        //（防 leaf symlink 指盘外仓库根 / 中间段 symlink 逃逸）。
+        if !dir_resolves_within(&final_dir, home)
+            || std::fs::symlink_metadata(&final_dir)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true)
+        {
+            return Err(GovernanceError::SourceEquivalenceUnknown(name));
+        }
         let Some(origin) = git_remote_origin(&final_dir, DEFAULT_GIT_TIMEOUT, env).await else {
             return Err(GovernanceError::SourceEquivalenceUnknown(name));
         };
@@ -911,10 +922,14 @@ pub async fn refresh_marketplaces(
 /// #325：合法名的 prune 被拒/失败时 [`MarketplaceRemoveOutcome::pruned`] 为空——调用方据此判失败（CLI
 /// 返回用户错且不撤销 trust），重试 remove 可收敛。预检拒绝时账本、SKILL、clone 与外部树全保留；
 /// clone 已删但外部树 IO 失败的部分态：SKILL 已注销（与已删 clone 一致）、账本条目保留可重试。
+/// 内部详细入口 `remove_marketplace_detailed` 额外暴露 `partial_clone_removed` 供 CLI/Computer 区分
+/// 文案与标脏（不破公开 `MarketplaceRemoveOutcome` 签名）。
 ///
 /// # Errors
-/// 未知 marketplace → [`GovernanceError::UnknownMarketplace`]。级联卸载内部失败按既有语义吞掉（best-effort，
-/// 仅统计 `Ok(true)`），不向上抛断。
+/// 未知 marketplace → [`GovernanceError::UnknownMarketplace`]。**级联卸载 fail-closed**（二次复审）：
+/// 任一 victim `uninstall_plugin` 返回 `Err`（含 `InstallPathRemovalFailed`）→ 立即返回
+/// [`GovernanceError::Plugin`]，**不进入 prune**、保留 marketplace 账本/SKILL/trust；此前已成功卸载的
+/// victim 不回滚（磁盘与账本保持一致），后续 victim 不再尝试。
 pub async fn remove_marketplace(
     registry: &mut SkillRegistry,
     home: &Path,
@@ -923,6 +938,23 @@ pub async fn remove_marketplace(
     params: RemoveMarketplaceParams<'_>,
     non_plugin_bundle_ids: &std::collections::HashSet<crate::mcp_clients::model::BundleId>,
 ) -> Result<MarketplaceRemoveOutcome, GovernanceError> {
+    Ok(
+        remove_marketplace_detailed(registry, home, env, name, params, non_plugin_bundle_ids)
+            .await?
+            .0,
+    )
+}
+
+/// [`remove_marketplace`] 的 crate 内部细化入口：返回公开 outcome + 部分 prune 的 marketplace 名列表
+/// （clone 已删、外部树失败；SKILL 已注销、账本保留）。
+pub(crate) async fn remove_marketplace_detailed(
+    registry: &mut SkillRegistry,
+    home: &Path,
+    env: Option<&EnvMap>,
+    name: &str,
+    params: RemoveMarketplaceParams<'_>,
+    non_plugin_bundle_ids: &std::collections::HashSet<crate::mcp_clients::model::BundleId>,
+) -> Result<(MarketplaceRemoveOutcome, Vec<String>), GovernanceError> {
     if !marketplace_name_taken(home, env, name) {
         return Err(GovernanceError::UnknownMarketplace(
             untrusted_name_for_display(name),
@@ -945,7 +977,9 @@ pub async fn remove_marketplace(
         // 本自由函数无 Computer 实例，MUST NOT 自行以残缺声明面重算（漏 embed/flag/config_dir ⇒ 连坐用户/
         // 宿主自有 server，#139「永不连坐」）。
         for pid in &victims {
-            let res = uninstall_plugin(
+            // 二次复审：级联卸载遇任何 Err 立即 fail-closed 返回（不进入 prune；marketplace 账本/SKILL
+            // 保留）。已成功卸载的前序 victim 不回滚；后序 victim 不再尝试。
+            let removed = uninstall_plugin(
                 pid,
                 registry,
                 home,
@@ -957,16 +991,19 @@ pub async fn remove_marketplace(
                 non_plugin_bundle_ids,
                 params.hooks,
             )
-            .await;
-            if matches!(res, Ok(true)) {
+            .await?;
+            if removed {
                 uninstalled.push(pid.clone());
             }
         }
     }
 
     let store = make_store(home, env);
+    let mut partial_clone_removed: Vec<String> = Vec::new();
     let pruned = if valid_name {
-        prune_marketplaces(&[name.to_string()], registry, home, &store)
+        let prune_report = prune_marketplaces_detailed(&[name.to_string()], registry, home, &store);
+        partial_clone_removed = prune_report.partial_clone_removed;
+        prune_report.removed
     } else {
         // 手编账本可能含非法 key。它不能安全映射为文件系统路径，也不能原样传入 reconciler tracing；
         // 仅按精确原始 key 删除账本记录，公开 outcome 使用脱敏展示值，plugin 记录留待显式 GC。
@@ -976,12 +1013,15 @@ pub async fn remove_marketplace(
         });
         vec![untrusted_name_for_display(name)]
     };
-    Ok(MarketplaceRemoveOutcome {
-        name: untrusted_name_for_display(name),
-        pruned,
-        uninstalled_plugins: uninstalled,
-        kept_plugins: params.keep_plugins || !valid_name,
-    })
+    Ok((
+        MarketplaceRemoveOutcome {
+            name: untrusted_name_for_display(name),
+            pruned,
+            uninstalled_plugins: uninstalled,
+            kept_plugins: params.keep_plugins || !valid_name,
+        },
+        partial_clone_removed,
+    ))
 }
 
 #[cfg(test)]
@@ -1629,6 +1669,333 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "ghost");
         assert_eq!(rows[0].status, RefreshStatus::Missing);
+    }
+
+    /// #325 二次复审 🔴1：级联卸载遇 `InstallPathRemovalFailed`（symlink / 非目录独占 clone）→
+    /// remove_marketplace 立即返回 `Err(GovernanceError::Plugin)`，不进入 prune；installed/intent/MCP/
+    /// skills/marketplace 账本/clone 全不变，盘外目标不动。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_cascade_uninstall_failure_aborts_before_prune_325() {
+        use std::os::unix::fs::symlink;
+        for use_symlink in [true, false] {
+            let dir = tempdir().unwrap();
+            let home = dir.path();
+            update_known_marketplaces(
+                |data| {
+                    data.account.marketplaces.insert(
+                        "acme".to_string(),
+                        KnownMarketplaceEntry {
+                            manifest_name_baseline: None,
+                            source: json!({"type": "git", "url": "https://example.com/acme.git"}),
+                            extra: Map::new(),
+                        },
+                    );
+                },
+                Some(home),
+                None,
+            )
+            .unwrap();
+            let clone_dir = marketplace_skill_dir(home, "acme", &[]);
+            std::fs::create_dir_all(&clone_dir).unwrap();
+            std::fs::write(clone_dir.join("SENTINEL-CLONE"), b"keep").unwrap();
+            let ext_root = home.join("marketplace/.plugins/acme/audit");
+            std::fs::create_dir_all(ext_root.parent().unwrap()).unwrap();
+            let outside = dir.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("keep"), b"x").unwrap();
+            if use_symlink {
+                symlink(&outside, &ext_root).unwrap();
+            } else {
+                std::fs::write(&ext_root, b"not-a-dir").unwrap();
+            }
+            crate::settings::store::update_installed_plugins(
+                |file| {
+                    file.account.plugins.insert(
+                        "audit@acme".to_string(),
+                        vec![crate::settings::reconciler::InstalledPluginRecord {
+                            install_path: Some(ext_root.to_string_lossy().into_owned()),
+                            mcp_servers: vec![crate::mcp_clients::model::BundleId::try_from(
+                                "audit-mcp".to_string(),
+                            )
+                            .unwrap()],
+                            extra: Map::new(),
+                        }],
+                    );
+                },
+                Some(home),
+                None,
+            )
+            .unwrap();
+            crate::settings::store::update_installed_plugins_intent(
+                |file| {
+                    file.account
+                        .installed_plugins
+                        .insert("audit@acme".to_string());
+                },
+                Some(home),
+                None,
+            )
+            .unwrap();
+            let mut registry = SkillRegistry::new();
+            registry.register(smcp::A2CSkillRef {
+                name: "audit:code-review".to_string(),
+                source: "marketplace:acme".to_string(),
+                uri: None,
+                path: clone_dir.to_string_lossy().into_owned(),
+                description: "d".to_string(),
+                license: None,
+                compatibility: None,
+                allowed_tools: None,
+                tags: None,
+                version: None,
+                skill_metadata: None,
+            });
+            let hooks = RecordingHooks {
+                removed: Mutex::new(Vec::new()),
+            };
+            let err = remove_marketplace(
+                &mut registry,
+                home,
+                None,
+                "acme",
+                RemoveMarketplaceParams {
+                    keep_plugins: false,
+                    hooks: Some(&hooks),
+                },
+                &std::collections::HashSet::new(),
+            )
+            .await
+            .expect_err("级联卸载失败必须返回 Err");
+            let case = if use_symlink {
+                "symlink"
+            } else {
+                "regular-file"
+            };
+            assert!(
+                matches!(
+                    &err,
+                    GovernanceError::Plugin(PluginInstallError::InstallPathRemovalFailed { plugin_id, .. })
+                        if plugin_id == "audit@acme"
+                ),
+                "{case}: {err:?}"
+            );
+            assert!(
+                marketplace_name_taken(home, None, "acme"),
+                "{case}: marketplace 账本保留（未进入 prune）"
+            );
+            assert!(
+                clone_dir.join("SENTINEL-CLONE").exists(),
+                "{case}: clone 保留（未 prune）"
+            );
+            assert!(is_installed(home, "audit@acme"), "{case}: plugin 账本保留");
+            assert!(
+                load_installed_plugins_intent(Some(home), None)
+                    .account
+                    .installed_plugins
+                    .contains("audit@acme"),
+                "{case}: intent 保留"
+            );
+            assert!(registry.contains("audit:code-review"), "{case}: SKILL 保留");
+            assert!(
+                hooks.removed.lock().unwrap().is_empty(),
+                "{case}: MCP 不得停摘"
+            );
+            if use_symlink {
+                assert!(std::fs::symlink_metadata(&ext_root)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                assert!(outside.join("keep").exists(), "{case}: 盘外目标不动");
+            } else {
+                assert_eq!(std::fs::read(&ext_root).unwrap(), b"not-a-dir");
+            }
+        }
+    }
+
+    /// #325 二次复审 🔴1：多 victim——遇错中止后续与 prune；已成功卸载的首个 victim 不回滚。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_cascade_uninstall_aborts_after_success_not_rolled_back_325() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        update_known_marketplaces(
+            |data| {
+                data.account.marketplaces.insert(
+                    "acme".to_string(),
+                    KnownMarketplaceEntry {
+                        manifest_name_baseline: None,
+                        source: json!({"type": "git", "url": "https://example.com/acme.git"}),
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(home),
+            None,
+        )
+        .unwrap();
+        let clone_dir = marketplace_skill_dir(home, "acme", &[]);
+        std::fs::create_dir_all(&clone_dir).unwrap();
+        std::fs::write(clone_dir.join("SENTINEL-CLONE"), b"keep").unwrap();
+        // 第一个 victim a@acme：正常独占外部 clone（可删）。
+        let ext_a = home.join("marketplace/.plugins/acme/a");
+        std::fs::create_dir_all(&ext_a).unwrap();
+        std::fs::write(ext_a.join("marker"), b"a").unwrap();
+        // 第二个 victim b@acme：独占外部 clone 为逃逸 symlink（删除失败）。
+        let ext_b = home.join("marketplace/.plugins/acme/b");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"x").unwrap();
+        symlink(&outside, &ext_b).unwrap();
+        crate::settings::store::update_installed_plugins(
+            |file| {
+                for (pid, ext, mcp) in [("a@acme", &ext_a, "a-mcp"), ("b@acme", &ext_b, "b-mcp")] {
+                    file.account.plugins.insert(
+                        pid.to_string(),
+                        vec![crate::settings::reconciler::InstalledPluginRecord {
+                            install_path: Some(ext.to_string_lossy().into_owned()),
+                            mcp_servers: vec![crate::mcp_clients::model::BundleId::try_from(
+                                mcp.to_string(),
+                            )
+                            .unwrap()],
+                            extra: Map::new(),
+                        }],
+                    );
+                }
+            },
+            Some(home),
+            None,
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins_intent(
+            |file| {
+                for pid in ["a@acme", "b@acme"] {
+                    file.account.installed_plugins.insert(pid.to_string());
+                }
+            },
+            Some(home),
+            None,
+        )
+        .unwrap();
+        let mut registry = SkillRegistry::new();
+        for (name, path) in [("a:code", &ext_a), ("b:code", &ext_b)] {
+            registry.register(smcp::A2CSkillRef {
+                name: name.to_string(),
+                source: "marketplace:acme".to_string(),
+                uri: None,
+                path: path.to_string_lossy().into_owned(),
+                description: "d".to_string(),
+                license: None,
+                compatibility: None,
+                allowed_tools: None,
+                tags: None,
+                version: None,
+                skill_metadata: None,
+            });
+        }
+        let hooks = RecordingHooks {
+            removed: Mutex::new(Vec::new()),
+        };
+        let err = remove_marketplace(
+            &mut registry,
+            home,
+            None,
+            "acme",
+            RemoveMarketplaceParams {
+                keep_plugins: false,
+                hooks: Some(&hooks),
+            },
+            &std::collections::HashSet::new(),
+        )
+        .await
+        .expect_err("第二个 victim 失败必须中止");
+        assert!(
+            matches!(
+                &err,
+                GovernanceError::Plugin(PluginInstallError::InstallPathRemovalFailed { plugin_id, .. })
+                    if plugin_id == "b@acme"
+            ),
+            "{err:?}"
+        );
+        // 已成功卸载的 a@acme 不回滚。
+        assert!(!is_installed(home, "a@acme"));
+        assert!(!load_installed_plugins_intent(Some(home), None)
+            .account
+            .installed_plugins
+            .contains("a@acme"));
+        assert!(!ext_a.exists());
+        assert!(!registry.contains("a:code"));
+        assert_eq!(*hooks.removed.lock().unwrap(), vec!["a-mcp".to_string()]);
+        // 失败的 b@acme 全保留且未停摘。
+        assert!(is_installed(home, "b@acme"));
+        assert!(load_installed_plugins_intent(Some(home), None)
+            .account
+            .installed_plugins
+            .contains("b@acme"));
+        assert!(std::fs::symlink_metadata(&ext_b)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(registry.contains("b:code"));
+        assert!(!hooks.removed.lock().unwrap().contains(&"b-mcp".to_string()));
+        // 未进入 prune：marketplace 账本与 clone 保留，盘外目标不动。
+        assert!(marketplace_name_taken(home, None, "acme"));
+        assert!(clone_dir.join("SENTINEL-CLONE").exists());
+        assert!(outside.join("keep").exists());
+    }
+
+    /// #325 二次复审 🟡5：no_clone 读取 origin 前校验边界——catalog 叶子是 symlink 指向盘外仓库根
+    /// （含同源 origin）→ 拒绝 SourceEquivalenceUnknown，不写账本。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn add_no_clone_rejects_catalog_leaf_symlink_to_outside_repo_325() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let outside_repo = dir.path().join("outside-repo");
+        let _ = build_repo(&outside_repo, "skills");
+        git(
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/skills.git",
+            ],
+            &outside_repo,
+        );
+        std::fs::create_dir_all(home.join("marketplace")).unwrap();
+        let catalog = home.join("marketplace/skills");
+        symlink(&outside_repo, &catalog).unwrap();
+        let mut registry = SkillRegistry::new();
+        let err = add_marketplace(
+            &mut registry,
+            home,
+            Some(&test_env(home)),
+            "https://github.com/acme/skills.git",
+            AddMarketplaceParams {
+                name: Some("skills"),
+                no_clone: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, GovernanceError::SourceEquivalenceUnknown(name) if name == "skills"),
+            "{err:?}"
+        );
+        assert!(
+            !marketplace_name_taken(home, None, "skills"),
+            "leaf symlink 不得触发 no_clone 写账本"
+        );
+        assert!(std::fs::symlink_metadata(&catalog)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(outside_repo
+            .join(".tfrobot-plugin/marketplace.json")
+            .exists());
     }
 
     // ── 真实 git fixture + 记录式 hooks（级联卸载 / refresh 分类测试用）─────────────

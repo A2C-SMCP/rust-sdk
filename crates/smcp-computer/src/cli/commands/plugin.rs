@@ -48,9 +48,13 @@ use crate::skills::SkillRegistry;
 
 // ── 输出辅助 / output helpers ────────────────────────────────────────────────
 /// 对标 Python `_err(..., error_code=...)`：JSON 形态为 `{error, message}` / structured plugin error。
+fn plugin_error_payload(msg: &str, error_code: Option<&str>) -> Value {
+    json!({ "error": error_code.unwrap_or("error"), "message": msg })
+}
+
 fn plugin_err(msg: &str, json_output: bool, code: i32, error_code: Option<&str>) -> i32 {
     if json_output {
-        print_json(&json!({ "error": error_code.unwrap_or("error"), "message": msg }));
+        print_json(&plugin_error_payload(msg, error_code));
     } else {
         msg_err(msg);
     }
@@ -63,6 +67,17 @@ fn enable_failure_error_code(err: &PluginInstallError) -> Option<&'static str> {
     match err.retained_source_deep() {
         PluginInstallError::Conflict(_) => Some("mcp_server_name_conflict"),
         PluginInstallError::NameConflict(_) => Some("plugin_name_conflict"),
+        _ => None,
+    }
+}
+
+/// uninstall 失败的稳定 error_code（二次复审）：独占外部 clone 删除失败 → 专属结构化 code；
+/// 其余（含 no-op 的 `Ok(false)` 走 caller 分支无 code）返回 `None`。
+fn uninstall_failure_error_code(err: &PluginInstallError) -> Option<&'static str> {
+    match err.retained_source_deep() {
+        PluginInstallError::InstallPathRemovalFailed { .. } => {
+            Some("plugin_install_path_removal_failed")
+        }
         _ => None,
     }
 }
@@ -257,7 +272,14 @@ pub async fn plugin_uninstall(
                 None,
             )
         }
-        Err(e) => return plugin_err(&e.to_string(), json_output, EXIT_USER_ERROR, None),
+        Err(e) => {
+            return plugin_err(
+                &e.to_string(),
+                json_output,
+                EXIT_USER_ERROR,
+                uninstall_failure_error_code(&e),
+            )
+        }
     }
     if json_output {
         print_json(&json!({ "uninstalled": plugin_id, "keptServers": keep_servers }));
@@ -1033,6 +1055,155 @@ mod tests {
         .unwrap();
         seed_plugin(home, env, "figma@acme", scope);
         root
+    }
+
+    /// #325 二次复审 🟡11：`InstallPathRemovalFailed` Display 脱敏 + 专属 error_code + JSON 载荷；
+    /// 相邻的 `Ok(false)` no-op 仍保持无 error_code（`"error"`）。
+    #[test]
+    fn install_path_removal_failed_error_code_and_sanitization_325() {
+        let err = PluginInstallError::InstallPathRemovalFailed {
+            plugin_id: "audit@acme".to_string(),
+            path: "/tmp/home/marketplace/.plugins/acme/audit/alice:pw@host/sub?token=SECRET"
+                .to_string(),
+        };
+        let display = err.to_string();
+        assert!(
+            !display.contains("SECRET") && !display.contains("pw@host"),
+            "Display 不得回显凭据形态路径: {display}"
+        );
+        assert!(display.contains("audit@acme"), "{display}");
+        assert_eq!(
+            uninstall_failure_error_code(&err),
+            Some("plugin_install_path_removal_failed")
+        );
+        let payload = plugin_error_payload(&display, uninstall_failure_error_code(&err));
+        assert_eq!(
+            payload["error"],
+            json!("plugin_install_path_removal_failed")
+        );
+        assert_eq!(payload["message"], json!(display));
+        assert!(!payload.to_string().contains("SECRET"));
+
+        // 相邻路径：非删除失败（含 Ok(false) no-op 分支）无专属 error_code，JSON error 回落 "error"。
+        let other = PluginInstallError::Precondition("not installed".to_string());
+        assert_eq!(uninstall_failure_error_code(&other), None);
+        let noop_payload = plugin_error_payload("plugin \"x@y\" not installed (no-op)", None);
+        assert_eq!(noop_payload["error"], json!("error"));
+    }
+
+    /// #325 二次复审 🟡11：CLI uninstall 独占外部 clone 删除失败 → 退出码 1、账本/intent/skills 不变，
+    /// 错误文本脱敏（不回显 installPath 中凭据形态片段）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plugin_uninstall_removal_failure_returns_user_error_keeps_state_and_redacts_325() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        let ext_root = home.join("marketplace/.plugins/acme/audit");
+        std::fs::create_dir_all(ext_root.parent().unwrap()).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"x").unwrap();
+        symlink(&outside, &ext_root).unwrap();
+        let install_path = ext_root.join("alice:pw@host/sub?token=SECRET");
+        update_installed_plugins(
+            |file| {
+                file.account.plugins.insert(
+                    "audit@acme".to_string(),
+                    vec![InstalledPluginRecord {
+                        install_path: Some(install_path.to_string_lossy().into_owned()),
+                        mcp_servers: Vec::new(),
+                        extra: Map::new(),
+                    }],
+                );
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins_intent(
+            |file| {
+                file.account
+                    .installed_plugins
+                    .insert("audit@acme".to_string());
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        let mut registry = SkillRegistry::new();
+        registry.register(smcp::A2CSkillRef {
+            name: "audit:code-review".to_string(),
+            source: "marketplace:acme".to_string(),
+            uri: None,
+            path: ext_root.to_string_lossy().into_owned(),
+            description: "d".to_string(),
+            license: None,
+            compatibility: None,
+            allowed_tools: None,
+            tags: None,
+            version: None,
+            skill_metadata: None,
+        });
+
+        // 直接调用 installer 校验 Display 脱敏（CLI 文本路径同用 e.to_string()）。
+        let err = crate::settings::installer::uninstall_plugin(
+            "audit@acme",
+            &mut registry,
+            home,
+            crate::settings::installer::UninstallOptions {
+                env: Some(&env),
+                ..Default::default()
+            },
+            &HashSet::new(),
+            None,
+        )
+        .await
+        .expect_err("删除失败必须返回 Err");
+        assert!(
+            matches!(err, PluginInstallError::InstallPathRemovalFailed { .. }),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("SECRET") && !msg.contains("pw@host"),
+            "错误文本不得回显凭据形态 installPath: {msg}"
+        );
+        assert_eq!(
+            uninstall_failure_error_code(&err),
+            Some("plugin_install_path_removal_failed")
+        );
+
+        // CLI handler（JSON 路径）：退出码 1，账本/intent/skills 不变。
+        let code = plugin_uninstall(
+            &mut registry,
+            home,
+            Some(&env),
+            "audit@acme",
+            false,
+            &HashSet::new(),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert!(
+            load_installed_plugins(Some(home), Some(&env))
+                .account
+                .plugins
+                .contains_key("audit@acme"),
+            "账本保留"
+        );
+        assert!(
+            load_installed_plugins_intent(Some(home), Some(&env))
+                .account
+                .installed_plugins
+                .contains("audit@acme"),
+            "intent 保留"
+        );
+        assert!(registry.contains("audit:code-review"), "SKILL 保留");
+        assert!(outside.join("keep").exists());
     }
 
     /// CLI 剥壳（Discussion#82 / 架构师确认）：`EnableFailedRetained` 包装不得改变内层 error_code；

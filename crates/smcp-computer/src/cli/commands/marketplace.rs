@@ -28,7 +28,7 @@ use super::{
 };
 use crate::settings::installer::McpInstallHooks;
 use crate::settings::lifecycle::{
-    add_marketplace, marketplace_name_taken, refresh_marketplaces, remove_marketplace,
+    add_marketplace, marketplace_name_taken, refresh_marketplaces, remove_marketplace_detailed,
     resolve_marketplace_add_request, AddMarketplaceParams, GovernanceError, MarketplaceRefreshRow,
     MarketplaceRemoveOutcome, RefreshStatus, RemoveMarketplaceParams,
 };
@@ -531,9 +531,30 @@ pub struct MarketplaceRemoveOptions<'a> {
     pub json_output: bool,
 }
 
-/// #325：prune 失败的用户错误文案——按已级联卸载的 plugin 数区分，避免已卸载 plugin 却声称「skills kept」。
-fn prune_failure_message(display_name: &str, uninstalled_plugins: &[String]) -> String {
-    if uninstalled_plugins.is_empty() {
+/// #325：prune 失败的用户错误文案——按部分失败 / 已级联卸载 plugin 数区分，避免文案与事实不符：
+/// ① 部分删除（clone 已删、SKILL 已注销、外部树失败、账本保留）；② 全部保留但已级联卸载 N 个 plugin；
+/// ③ 全部保留且无 plugin 被卸载。
+fn prune_failure_message(
+    display_name: &str,
+    uninstalled_plugins: &[String],
+    partial_clone_removed: bool,
+) -> String {
+    if partial_clone_removed {
+        if uninstalled_plugins.is_empty() {
+            format!(
+                "failed to remove marketplace {display_name:?}: partial removal \
+                 (clone deleted and skills unregistered; external plugin tree could not be deleted; \
+                 marketplace ledger kept for retry; see logs)"
+            )
+        } else {
+            format!(
+                "failed to remove marketplace {display_name:?}: partial removal after uninstalling {} plugin(s) \
+                 (clone deleted and skills unregistered; external plugin tree could not be deleted; \
+                 marketplace ledger kept for retry; see logs)",
+                uninstalled_plugins.len()
+            )
+        }
+    } else if uninstalled_plugins.is_empty() {
         format!(
             "failed to remove marketplace {display_name:?}: files could not be deleted \
              (ledger and skills kept; see logs)"
@@ -547,10 +568,15 @@ fn prune_failure_message(display_name: &str, uninstalled_plugins: &[String]) -> 
     }
 }
 
+/// prune 失败错误 JSON 载荷（`{"error": message}`，与 `err_flat` 同形；纯函数便于断言）。
+fn prune_failure_json(message: &str) -> Value {
+    json!({ "error": message })
+}
+
 /// 移除 marketplace。默认级联卸载其下 installed plugin（含 MCP server）；`keep_plugins` 仅 prune clone。
 ///
 /// **薄封装**：未知校验 + confirm 闸门 + trust 撤销（user-scope）属 CLI 表现层，级联卸载 + prune 编排委托非
-/// CLI 的 [`remove_marketplace`]；本 handler 仅做结构化结果 → 退出码映射。
+/// CLI 的 lifecycle `remove_marketplace_detailed`；本 handler 仅做结构化结果 → 退出码映射。
 /// `non_plugin_bundle_ids`：#139 回收判据「非用户声明」数据源（`origin != plugin` 全集）——MUST 由持有
 /// `Computer` 的调用方经 `Computer::non_plugin_declared_bundle_ids` 供给；空集会连坐用户/宿主自有 server。
 /// `opts.hooks == None` 的路径不停摘，该集未被读取。
@@ -578,7 +604,7 @@ pub async fn marketplace_remove(
         }
     }
 
-    let outcome = match remove_marketplace(
+    let (outcome, partial_clone_removed) = match remove_marketplace_detailed(
         registry,
         home,
         env,
@@ -595,14 +621,16 @@ pub async fn marketplace_remove(
         Err(e) => return err(&e.to_string(), json_output, EXIT_USER_ERROR),
     };
 
-    // #325：合法名的 prune 失败（删除受阻 → 账本保留）必须报错并**跳过** trust 撤销；文案按是否已级联
-    // 卸载 plugin 区分（默认 keep_plugins=false 在 prune 前已卸载其插件，不能笼统声称 skills kept）。
+    // #325：合法名的 prune 失败（删除受阻 → 账本保留）必须报错并**跳过** trust 撤销；文案区分部分删除 /
+    // 已级联卸载 N 个 plugin / 全部保留（默认 keep_plugins=false 在 prune 前已卸载其插件）。
     if is_valid_marketplace_name(name) && outcome.pruned.is_empty() {
-        return err(
-            &prune_failure_message(&display_name, &outcome.uninstalled_plugins),
-            json_output,
-            EXIT_USER_ERROR,
-        );
+        let partial = partial_clone_removed.iter().any(|n| n == name);
+        let message = prune_failure_message(&display_name, &outcome.uninstalled_plugins, partial);
+        if json_output {
+            print_json(&prune_failure_json(&message));
+            return EXIT_USER_ERROR;
+        }
+        return err(&message, false, EXIT_USER_ERROR);
     }
 
     // 撤销信任，避免 trustedMarketplaces 只增不减（user scope）。best-effort：对标 Python（marketplace.py:309
@@ -1698,13 +1726,15 @@ mod tests {
 
     #[test]
     fn prune_failure_message_distinguishes_uninstalled_plugins_325() {
-        let no_plugins = prune_failure_message("team-tools", &[]);
+        let no_plugins = prune_failure_message("team-tools", &[], false);
         assert!(
             no_plugins.contains("ledger and skills kept"),
             "{no_plugins}"
         );
         assert!(!no_plugins.contains("uninstalled"), "{no_plugins}");
-        let with_plugins = prune_failure_message("team-tools", &["audit@team-tools".to_string()]);
+        assert!(!no_plugins.contains("partial removal"), "{no_plugins}");
+        let with_plugins =
+            prune_failure_message("team-tools", &["audit@team-tools".to_string()], false);
         assert!(
             with_plugins.contains("uninstalled 1 plugin(s) first"),
             "{with_plugins}"
@@ -1713,6 +1743,243 @@ mod tests {
             with_plugins.contains("marketplace ledger and remaining skills kept"),
             "{with_plugins}"
         );
+        let partial_no_plugins = prune_failure_message("team-tools", &[], true);
+        assert!(
+            partial_no_plugins.contains("partial removal"),
+            "{partial_no_plugins}"
+        );
+        assert!(
+            partial_no_plugins.contains("clone deleted and skills unregistered"),
+            "{partial_no_plugins}"
+        );
+        assert!(
+            partial_no_plugins.contains("external plugin tree could not be deleted"),
+            "{partial_no_plugins}"
+        );
+        assert!(
+            partial_no_plugins.contains("marketplace ledger kept for retry"),
+            "{partial_no_plugins}"
+        );
+        assert!(
+            !partial_no_plugins.contains("ledger and skills kept"),
+            "部分失败不得声称 skills kept: {partial_no_plugins}"
+        );
+        let partial_with_plugins =
+            prune_failure_message("team-tools", &["audit@team-tools".to_string()], true);
+        assert!(
+            partial_with_plugins.contains("partial removal after uninstalling 1 plugin(s)"),
+            "{partial_with_plugins}"
+        );
+        let json_no_plugins = prune_failure_json(&no_plugins);
+        assert_eq!(json_no_plugins["error"], json!(no_plugins));
+        let json_partial = prune_failure_json(&partial_no_plugins);
+        assert_eq!(json_partial["error"], json!(partial_no_plugins));
+        assert!(
+            json_partial["error"]
+                .as_str()
+                .unwrap()
+                .contains("partial removal"),
+            "{json_partial}"
+        );
+    }
+
+    /// #325 二次复审 🟡8：`--keep-plugins` 部分 prune 失败（clone 已删、外部树 IO 失败、SKILL 已注销、
+    /// 账本保留）→ CLI 用户错、trust 未撤、JSON 路径文案为 partial，状态与文案一致。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_partial_prune_keep_plugins_reports_partial_json_325() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        let mut registry = SkillRegistry::new();
+        let url = build_marketplace_repo(&dir.path().join("repo"), "team-tools");
+        marketplace_add(
+            &mut registry,
+            home,
+            Some(&env),
+            &url,
+            MarketplaceAddOptions {
+                trust: true,
+                json_output: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(load_trusted(Some(&env)), vec!["team-tools".to_string()]);
+        let clone = home.join("marketplace/team-tools");
+        registry.register(smcp::A2CSkillRef {
+            name: "audit:code-review".to_string(),
+            source: "marketplace:team-tools".to_string(),
+            uri: None,
+            path: clone.to_string_lossy().into_owned(),
+            description: "d".to_string(),
+            license: None,
+            compatibility: None,
+            allowed_tools: None,
+            tags: None,
+            version: None,
+            skill_metadata: None,
+        });
+        let locked = home.join("marketplace/.plugins/team-tools/audit");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("keep"), b"y").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let code = marketplace_remove(
+            &mut registry,
+            home,
+            Some(&env),
+            "team-tools",
+            MarketplaceRemoveOptions {
+                keep_plugins: true,
+                json_output: true,
+                ..Default::default()
+            },
+            &std::collections::HashSet::new(),
+        )
+        .await;
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+
+        assert_eq!(code, EXIT_USER_ERROR, "部分 prune 失败必须非零退出");
+        assert_eq!(
+            load_trusted(Some(&env)),
+            vec!["team-tools".to_string()],
+            "部分 prune 失败不得撤销 trust"
+        );
+        let known = crate::settings::store::load_known_marketplaces(Some(home), Some(&env));
+        assert!(
+            known.account.marketplaces.contains_key("team-tools"),
+            "部分失败必须保留 marketplace 账本（可重试）"
+        );
+        assert!(!clone.exists(), "clone 已删除");
+        assert!(
+            !registry.contains("audit:code-review"),
+            "clone 已删时 SKILL 必须注销（与磁盘一致）"
+        );
+        assert!(locked.join("keep").exists(), "外部树 IO 失败残留");
+    }
+
+    /// #325 二次复审 🔴1：级联卸载失败（独占外部 clone 为 symlink → InstallPathRemovalFailed）→
+    /// CLI 返回用户错、**不进入 prune**、不撤销 trust，plugin 账本/intent/skills 与 marketplace 账本/clone 全不变。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_cascade_uninstall_failure_keeps_trust_and_marketplace_325() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        let mut registry = SkillRegistry::new();
+        let url = build_marketplace_repo(&dir.path().join("repo"), "team-tools");
+        marketplace_add(
+            &mut registry,
+            home,
+            Some(&env),
+            &url,
+            MarketplaceAddOptions {
+                trust: true,
+                json_output: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(load_trusted(Some(&env)), vec!["team-tools".to_string()]);
+        let clone = home.join("marketplace/team-tools");
+        let ext_root = home.join("marketplace/.plugins/team-tools/audit");
+        std::fs::create_dir_all(ext_root.parent().unwrap()).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"x").unwrap();
+        symlink(&outside, &ext_root).unwrap();
+        crate::settings::store::update_installed_plugins(
+            |file| {
+                file.account.plugins.insert(
+                    "audit@team-tools".to_string(),
+                    vec![crate::settings::InstalledPluginRecord {
+                        install_path: Some(ext_root.to_string_lossy().into_owned()),
+                        mcp_servers: vec![crate::mcp_clients::model::BundleId::try_from(
+                            "audit-mcp".to_string(),
+                        )
+                        .unwrap()],
+                        extra: serde_json::Map::new(),
+                    }],
+                );
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins_intent(
+            |file| {
+                file.account
+                    .installed_plugins
+                    .insert("audit@team-tools".to_string());
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        registry.register(smcp::A2CSkillRef {
+            name: "audit:code-review".to_string(),
+            source: "marketplace:team-tools".to_string(),
+            uri: None,
+            path: clone.to_string_lossy().into_owned(),
+            description: "d".to_string(),
+            license: None,
+            compatibility: None,
+            allowed_tools: None,
+            tags: None,
+            version: None,
+            skill_metadata: None,
+        });
+
+        let code = marketplace_remove(
+            &mut registry,
+            home,
+            Some(&env),
+            "team-tools",
+            MarketplaceRemoveOptions {
+                keep_plugins: false,
+                json_output: true,
+                ..Default::default()
+            },
+            &std::collections::HashSet::new(),
+        )
+        .await;
+        assert_eq!(code, EXIT_USER_ERROR, "级联卸载失败必须返回用户错");
+        assert_eq!(
+            load_trusted(Some(&env)),
+            vec!["team-tools".to_string()],
+            "级联卸载失败不得撤销 trust"
+        );
+        let known = crate::settings::store::load_known_marketplaces(Some(home), Some(&env));
+        assert!(
+            known.account.marketplaces.contains_key("team-tools"),
+            "不得进入 prune：marketplace 账本保留"
+        );
+        let installed = crate::settings::store::load_installed_plugins(Some(home), Some(&env));
+        assert!(
+            installed.account.plugins.contains_key("audit@team-tools"),
+            "plugin 账本保留"
+        );
+        let intent = crate::settings::store::load_installed_plugins_intent(Some(home), Some(&env));
+        assert!(intent
+            .account
+            .installed_plugins
+            .contains("audit@team-tools"));
+        assert!(
+            registry.contains("audit:code-review"),
+            "plugin SKILL 保留（不得注销）"
+        );
+        assert!(clone.exists(), "marketplace clone 保留（未 prune）");
+        assert!(
+            std::fs::symlink_metadata(&ext_root)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "外部 clone symlink 保留"
+        );
+        assert!(outside.join("keep").exists(), "盘外目标不受影响");
     }
 
     /// #325 🟡11：keep_plugins=false + prune 失败——级联卸载已先移除 plugin（账本/intent/SKILL），

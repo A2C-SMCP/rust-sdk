@@ -219,11 +219,14 @@ pub enum PluginInstallError {
     #[error(transparent)]
     Hook(#[from] McpHookError),
     /// 独占外部 clone 删除失败（#325）：残留树仍在；账本 / intent / registry / MCP 均未改动（fail-closed）。
-    #[error("failed to remove exclusive plugin clone for {plugin_id:?} at {path:?}")]
+    #[error(
+        "failed to remove exclusive plugin clone for {plugin_id:?} at {:?}",
+        crate::settings::redaction::sanitize_source_path(.path)
+    )]
     InstallPathRemovalFailed {
         /// plugin id（`<plugin>@<marketplace>`）。
         plugin_id: String,
-        /// 独占外部 clone 根路径（删除失败）。
+        /// 独占外部 clone 根路径（构造时经展示漏斗脱敏）。
         path: String,
     },
     /// settings.json 持锁写 I/O 失败。
@@ -1648,7 +1651,7 @@ pub async fn uninstall_plugin(
                     );
                     return Err(PluginInstallError::InstallPathRemovalFailed {
                         plugin_id: plugin_id.to_string(),
-                        path: ip.to_string(),
+                        path: crate::settings::redaction::sanitize_source_path(ip),
                     });
                 }
             }

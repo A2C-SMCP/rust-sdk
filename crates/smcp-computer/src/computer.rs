@@ -1629,7 +1629,7 @@ impl<S: Session> Computer<S> {
         let non_plugin = self.non_plugin_declared_bundle_ids(&home, self.config_env());
         let res = {
             let mut reg = self.skill_registry.write().await;
-            crate::settings::lifecycle::remove_marketplace(
+            crate::settings::lifecycle::remove_marketplace_detailed(
                 &mut reg,
                 &home,
                 None,
@@ -1639,21 +1639,11 @@ impl<S: Session> Computer<S> {
             )
             .await
         };
-        // #325：prune 失败（合法名但 pruned 为空）且无 plugin 被卸载时，若 clone 已实际删除（clone 删成功 +
-        // 外部树 IO 失败的部分态，SKILL 已注销）仍须标脏/广播；clone 路径仍在（预检/守卫拒绝、无实际
-        // 变更）才不标脏/不广播。
-        if let Ok(outcome) = &res {
-            let clone_absent = matches!(
-                std::fs::symlink_metadata(crate::skills::home::marketplace_skill_dir(
-                    &home,
-                    name,
-                    &[]
-                )),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            );
+        // #325：部分 prune 由生命周期层的显式标志驱动（clone 已删 + 外部树失败 → SKILL 已注销、账本保留），
+        // 不探测文件系统猜 partial；先校验合法名。部分失败即使 pruned/uninstalled 均为空也须标脏/广播。
+        if let Ok((outcome, partial_clone_removed)) = &res {
             let partial_prune = crate::settings::is_valid_marketplace_name(name)
-                && outcome.pruned.is_empty()
-                && clone_absent;
+                && partial_clone_removed.iter().any(|n| n == name);
             if !outcome.pruned.is_empty()
                 || !outcome.uninstalled_plugins.is_empty()
                 || partial_prune
@@ -1662,7 +1652,7 @@ impl<S: Session> Computer<S> {
                 self.emit_governance_config_change().await;
             }
         }
-        res
+        res.map(|(outcome, _)| outcome)
     }
 
     /// 安装单个 plugin（外来 MCP 同名硬抛、原子失败，§10.6）/ install a plugin。
@@ -7559,6 +7549,7 @@ mod tests {
                 skill_metadata: None,
             });
         assert!(!computer.skill_settlement_pending(), "初始无挂起去抖窗口");
+        let rev_before = computer.config_revision();
 
         let outcome = computer
             .remove_marketplace(
@@ -7579,6 +7570,10 @@ mod tests {
         assert!(
             computer.skill_settlement_pending(),
             "部分 prune（已注销 SKILL）必须标脏/广播"
+        );
+        assert!(
+            computer.config_revision() > rev_before,
+            "部分 prune 必须 bump config revision（事件断言）"
         );
         assert!(!clone_dir.exists(), "clone 已删除");
         assert!(
@@ -7614,6 +7609,106 @@ mod tests {
                 .contains_key("acme"),
             "重试成功后账本条目移除"
         );
+    }
+
+    /// #325 二次复审 🟡10：clone 原本缺失 + 外部树预检失败 → 不是部分失败（显式标志为空），
+    /// 不标脏/不广播；账本/SKILL 保留，盘外目标不动。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn computer_remove_marketplace_missing_clone_preflight_failure_not_dirty_325() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let computer = Computer::new("c325n", SilentSession::new("s"), None, None, false, false)
+            .with_skill_home(home.clone())
+            .with_blob_cache_root(tmp.path().join("blob"))
+            .with_config_env({
+                let env: EnvMap = std::iter::once((
+                    "XDG_CONFIG_HOME".to_string(),
+                    tmp.path().join("xdg").to_string_lossy().into_owned(),
+                ))
+                .collect();
+                env
+            });
+        let mp = home.join("marketplace");
+        std::fs::create_dir_all(mp.join(".plugins")).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, mp.join(".plugins/acme")).unwrap();
+        crate::settings::store::update_known_marketplaces(
+            |file| {
+                file.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::KnownMarketplaceEntry {
+                        source: serde_json::json!({"type": "git", "url": "https://example.com/acme.git"}),
+                        manifest_name_baseline: None,
+                        extra: serde_json::Map::new(),
+                    },
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        computer
+            .skill_registry_arc()
+            .write()
+            .await
+            .register(A2CSkillRef {
+                name: "audit:code-review".to_string(),
+                source: "marketplace:acme".to_string(),
+                uri: None,
+                path: mp.join("acme").to_string_lossy().into_owned(),
+                description: "d".to_string(),
+                license: None,
+                compatibility: None,
+                allowed_tools: None,
+                tags: None,
+                version: None,
+                skill_metadata: None,
+            });
+        assert!(!computer.skill_settlement_pending());
+        let rev_before = computer.config_revision();
+
+        let outcome = computer
+            .remove_marketplace(
+                "acme",
+                RemoveMarketplaceParams {
+                    keep_plugins: true,
+                    hooks: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(outcome.pruned.is_empty(), "{outcome:?}");
+        assert!(
+            !computer.skill_settlement_pending(),
+            "clone 原本缺失 + 外部树预检失败不得标脏"
+        );
+        assert_eq!(
+            computer.config_revision(),
+            rev_before,
+            "不得广播 config change"
+        );
+        assert!(!mp.join("acme").exists(), "clone 仍缺失");
+        assert!(
+            crate::settings::load_known_marketplaces(Some(&home), None)
+                .account
+                .marketplaces
+                .contains_key("acme"),
+            "账本保留"
+        );
+        assert!(
+            computer
+                .skill_registry_arc()
+                .read()
+                .await
+                .contains("audit:code-review"),
+            "SKILL 保留"
+        );
+        assert!(std::fs::symlink_metadata(mp.join(".plugins/acme")).is_ok());
+        assert!(outside.exists());
     }
 
     #[tokio::test]

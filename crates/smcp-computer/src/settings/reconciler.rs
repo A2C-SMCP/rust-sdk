@@ -80,8 +80,8 @@ use crate::skills::sources::{
     compare_marketplace_sources, marketplace_clone_url, MarketplaceSourceRelation,
 };
 use crate::skills::staging::{
-    external_plugin_dir, git_head_sha, git_remote_origin, is_git_repo_root, read_manifest_at_head,
-    refresh_marketplace_clone, same_source_url, stage_marketplace_skills,
+    dir_resolves_within, external_plugin_dir, git_head_sha, git_remote_origin, is_git_repo_root,
+    read_manifest_at_head, refresh_marketplace_clone, same_source_url, stage_marketplace_skills,
     validate_marketplace_manifest_for_offline_reuse, KnownMarketplaceRecorder,
     MarketplaceStageOptions, MarketplaceStageOutcome, DEFAULT_GIT_TIMEOUT, EXTERNAL_PLUGINS_NS,
 };
@@ -242,7 +242,7 @@ pub trait McpTeardown: Send + Sync {
 /// `marketplace_dangling_references` / `marketplace_ledger_rebind_source_mismatch` /
 /// `marketplace_ledger_rebind_unavailable` / `marketplace_ledger_rebind_manifest_invalid` /
 /// `marketplace_ledger_rebind_conflict` / `marketplace_ledger_rebind_clone_changed` /
-/// `marketplace_ledger_rebind_persist_failed`），本结构不加字段以保 API 稳定。
+/// `marketplace_ledger_rebind_persist_failed` / `marketplace_offline_baseline_persist_failed`），本结构不加字段以保 API 稳定。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
     /// 本次新 clone 的 marketplace / newly cloned。
@@ -418,6 +418,11 @@ fn home_relative_segments(path: &Path, home: &Path) -> Option<Vec<std::ffi::OsSt
 ///
 /// #325：`NotFound` 不得早于 containment/symlink 守卫返回——祖先为逃逸/悬空 symlink 时叶子即使
 /// 不存在也必须拒绝（`false`）；盘外不存在的路径同样 `false`。
+///
+/// **已知竞态限制（非阻塞，有意保留）**：预检（本函数）与后续 `remove_dir_all` 是两个独立窗口——
+/// 并发进程若在两者之间把路径段替换为符号链接/移到别处，预检结论可能过期（TOCTOU）。本单不采用
+/// fd-based（`openat`/`O_NOFOLLOW`）重写，与 Python `_safe_rmtree` 保持同一限制；单用户本机场景下
+/// 由调用方串行文件锁 + 路径语义缓解，安全敏感场景需另行加固。
 pub(crate) fn removal_path_is_safe(path: &Path, home: &Path) -> bool {
     let Some(segments) = home_relative_segments(path, home) else {
         tracing::error!(
@@ -509,6 +514,9 @@ pub(crate) fn removal_path_is_safe(path: &Path, home: &Path) -> bool {
 /// - `NotFound` 的叶子不会绕过守卫：祖先为逃逸/悬空 symlink 时即使叶子缺失也返回 `false`；
 /// - 末段 symlink / 中间路径段 symlink（即使仍指向 Home 内，如 `.plugins -> shared`）一律拒删；
 /// - 其它 stat 错误（如 ENOTDIR）→ `false`。
+///
+/// **已知竞态限制**：预检（[`removal_path_is_safe`]）+ 末段复核与 `remove_dir_all` 之间存在双窗口
+/// TOCTOU；本实现不做 fd-based 重写，与 Python `_safe_rmtree` 同限制（见 [`removal_path_is_safe`]）。
 pub(crate) fn safe_rmtree(path: &Path, home: &Path) -> bool {
     if !removal_path_is_safe(path, home) {
         return false;
@@ -672,6 +680,9 @@ const REASON_LEDGER_REBIND_CLONE_CHANGED: &str = "marketplace_ledger_rebind_clon
 /// rebind 经 `update_known_marketplaces` 落账后回读校验失败（写失败 / 存储丢弃条目；#325 不冒成功）。
 const REASON_LEDGER_REBIND_PERSIST_FAILED: &str = "marketplace_ledger_rebind_persist_failed";
 
+/// 离线 legacy（baseline=None）复用观测到的基线持久化失败/冲突（#325 不冒成功，fail-closed）。
+const REASON_OFFLINE_BASELINE_PERSIST_FAILED: &str = "marketplace_offline_baseline_persist_failed";
+
 /// marketplace source Value → 安全展示值（日志/诊断边界）。
 ///
 /// 只取 `url` 子字段并经 [`git_url_for_display`] 脱敏（userinfo / query / fragment 一律移除）；
@@ -745,10 +756,18 @@ enum RebindWriteState {
 /// 任一失败 → 调用方 fail-closed（不 stage、不写账本、不动 clone/registry）。不触发 fetch/pull。
 async fn plan_missing_ledger_rebind(
     clone_dir: &Path,
+    home: &Path,
     declared_source: &Value,
     timeout: Duration,
     env: Option<&EnvMap>,
 ) -> Result<RebindPlan, (&'static str, String)> {
+    // 二次复审：clone 解析后必须仍位于期望边界 `<home>/...`（拒绝中间路径段 symlink 逃逸）。
+    if !dir_resolves_within(clone_dir, home) {
+        return Err((
+            REASON_LEDGER_REBIND_UNAVAILABLE,
+            "clone directory escapes SKILL Home".to_string(),
+        ));
+    }
     // #325 🔴1：clone 自身必须是 git 仓库根——否则 git 会向父目录发现仓库，把父仓库的 origin/HEAD
     // 当成 clone 自己的（同源/身份校验被绕过）。
     if !is_git_repo_root(clone_dir, timeout, env).await {
@@ -847,17 +866,28 @@ async fn plan_missing_ledger_rebind(
     })
 }
 
-/// #325：rebind 落账前重验 clone 状态未变（仓库根 / origin / 离线路径 HEAD / 清单名），返回当前 HEAD sha。
+/// #325：rebind 落账前重验 clone 状态未变（边界内仓库根 / origin / 离线路径 HEAD / 清单名与内容），
+/// 返回当前 HEAD sha。
 ///
-/// `allow_head_change = true` 仅用于本流程刚执行过守卫 refresh（HEAD 可能合法前进）；离线路径要求
-/// HEAD 与计划时完全一致（并发改动 fail-closed）。
+/// `allow_head_change = true` 仅用于本流程刚执行过守卫 refresh 且确实提交了新内容（HEAD 可能合法前进）；
+/// 离线路径要求 HEAD 与计划时完全一致（并发改动 fail-closed）。
+///
+/// 二次复审：除顶层 `name` 外，还要求工作树清单与 **HEAD 清单完全一致且 `plugins` 为数组**——并发仅篡改
+/// 工作树 `plugins`（name 不变）会在计划后被拒绝，避免注册篡改内容却写 HEAD commitSha。
 async fn verify_rebind_clone_state(
     clone_dir: &Path,
+    home: &Path,
     plan: &RebindPlan,
     allow_head_change: bool,
     timeout: Duration,
     env: Option<&EnvMap>,
 ) -> Result<String, (&'static str, String)> {
+    if !dir_resolves_within(clone_dir, home) {
+        return Err((
+            REASON_LEDGER_REBIND_CLONE_CHANGED,
+            "clone directory escapes SKILL Home during rebind".to_string(),
+        ));
+    }
     if !is_git_repo_root(clone_dir, timeout, env).await {
         return Err((
             REASON_LEDGER_REBIND_CLONE_CHANGED,
@@ -885,13 +915,22 @@ async fn verify_rebind_clone_state(
             "clone HEAD changed during rebind".to_string(),
         ));
     }
-    let manifest = read_marketplace_manifest(clone_dir).map_err(|e| {
+    let worktree_manifest = read_marketplace_manifest(clone_dir).map_err(|e| {
         (
             REASON_LEDGER_REBIND_CLONE_CHANGED,
             format!("clone manifest unreadable during rebind: {e}"),
         )
     })?;
-    let name = marketplace_manifest_name(&manifest).map_err(|e| {
+    if !worktree_manifest
+        .get("plugins")
+        .is_some_and(Value::is_array)
+    {
+        return Err((
+            REASON_LEDGER_REBIND_CLONE_CHANGED,
+            "clone worktree manifest 'plugins' is not an array during rebind".to_string(),
+        ));
+    }
+    let name = marketplace_manifest_name(&worktree_manifest).map_err(|e| {
         (
             REASON_LEDGER_REBIND_CLONE_CHANGED,
             format!("clone manifest name invalid during rebind: {e:?}"),
@@ -903,7 +942,100 @@ async fn verify_rebind_clone_state(
             "clone manifest name changed during rebind".to_string(),
         ));
     }
+    let (head_manifest, _present) = read_manifest_at_head(clone_dir, timeout, env)
+        .await
+        .map_err(|e| {
+            (
+                REASON_LEDGER_REBIND_CLONE_CHANGED,
+                format!("clone HEAD manifest unreadable during rebind: {e}"),
+            )
+        })?;
+    let Some(head_manifest) = head_manifest else {
+        return Err((
+            REASON_LEDGER_REBIND_CLONE_CHANGED,
+            "clone HEAD manifest missing during rebind".to_string(),
+        ));
+    };
+    if !head_manifest.get("plugins").is_some_and(Value::is_array) {
+        return Err((
+            REASON_LEDGER_REBIND_CLONE_CHANGED,
+            "clone HEAD manifest 'plugins' is not an array during rebind".to_string(),
+        ));
+    }
+    if worktree_manifest != head_manifest {
+        return Err((
+            REASON_LEDGER_REBIND_CLONE_CHANGED,
+            "clone worktree manifest differs from HEAD during rebind".to_string(),
+        ));
+    }
     Ok(head)
+}
+
+/// #325：离线 legacy（baseline=None）复用持久化观测到的基线（`applied_baseline`）。
+///
+/// 仅当账本条目仍存在、source 与声明源 §5.14 同源且 baseline 仍为 `None` 时写入；已为同一 baseline
+/// 视为幂等（并发已落）；条目消失 / 源不同 / baseline 已被不同值占用 / 存储未调用闭包或未落盘 →
+/// fail-closed（返回稳定 reason + detail，不冒成功）。经必需 trait 方法 `update_known_marketplaces`
+/// 锁内 RMW，不依赖可选默认 `record_with_baseline`。
+fn persist_offline_legacy_baseline(
+    store: &dyn SkillGovernanceStore,
+    name: &str,
+    source: &Value,
+    observed_baseline: &str,
+) -> Result<(), (&'static str, String)> {
+    let mut state: Option<RebindWriteState> = None;
+    let write_name = name.to_string();
+    store.update_known_marketplaces(&mut |data| match data.marketplaces.get_mut(&write_name) {
+        Some(existing) => {
+            let same_source = compare_marketplace_sources(&existing.source, source)
+                == MarketplaceSourceRelation::Same;
+            if !same_source {
+                state = Some(RebindWriteState::Conflict);
+                return;
+            }
+            match existing.manifest_name_baseline.as_deref() {
+                None => {
+                    existing.manifest_name_baseline = Some(observed_baseline.to_string());
+                    state = Some(RebindWriteState::Inserted);
+                }
+                Some(current) if current == observed_baseline => {
+                    state = Some(RebindWriteState::AlreadyConsistent);
+                }
+                Some(_) => state = Some(RebindWriteState::Conflict),
+            }
+        }
+        None => state = Some(RebindWriteState::Conflict),
+    });
+    match state {
+        Some(RebindWriteState::Inserted | RebindWriteState::AlreadyConsistent) => {}
+        Some(RebindWriteState::Conflict) => {
+            return Err((
+                REASON_OFFLINE_BASELINE_PERSIST_FAILED,
+                "ledger entry missing, source changed, or baseline conflicts".to_string(),
+            ));
+        }
+        None => {
+            return Err((
+                REASON_OFFLINE_BASELINE_PERSIST_FAILED,
+                "store update did not run".to_string(),
+            ));
+        }
+    }
+    let persisted = store
+        .load_known_marketplaces()
+        .marketplaces
+        .get(name)
+        .is_some_and(|entry| {
+            compare_marketplace_sources(&entry.source, source) == MarketplaceSourceRelation::Same
+                && entry.manifest_name_baseline.as_deref() == Some(observed_baseline)
+        });
+    if !persisted {
+        return Err((
+            REASON_OFFLINE_BASELINE_PERSIST_FAILED,
+            "readback mismatch after persisting observed baseline".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// 对账声明的 marketplace 与物化 clone 树（additive-only）/ Reconcile declared vs materialized。
@@ -975,7 +1107,8 @@ pub async fn reconcile(
         let mut record_owned: Option<KnownMarketplaceEntry> = materialized.get(name).cloned();
         let mut rebind_plan: Option<RebindPlan> = None;
         if record_owned.is_none() && present_before {
-            match plan_missing_ledger_rebind(&clone_dir, &source, timeout, options.env).await {
+            match plan_missing_ledger_rebind(&clone_dir, home, &source, timeout, options.env).await
+            {
                 Ok(plan) => {
                     record_owned = Some(KnownMarketplaceEntry {
                         source: plan.source.clone(),
@@ -1062,7 +1195,9 @@ pub async fn reconcile(
             });
         // #325：rebind 路径在 staging 前对 registry 快照（落账/校验失败时回滚，保证报告与 registry 一致）；
         // 且 rebind 的 stage 不传 recorder——由下方落账步骤经 `update_known_marketplaces` 单点写入。
-        let registry_snapshot = rebind_plan.as_ref().map(|_| registry.clone());
+        // legacy 离线基线持久化同样在 stage 后条件写：先快照以防写失败回滚。
+        let mut registry_snapshot = rebind_plan.as_ref().map(|_| registry.clone());
+        let mut legacy_baseline_to_persist: Option<String> = None;
         let recorder: Option<&dyn KnownMarketplaceRecorder> = if rebind_plan.is_some() {
             None
         } else {
@@ -1092,7 +1227,18 @@ pub async fn reconcile(
             // 非法（损坏/缺 name/非法 name/plugins 非数组/有 baseline 时改名）归 `failed`（validation）。
             let baseline = record.and_then(|r| r.manifest_name_baseline.as_deref());
             match validate_marketplace_manifest_for_offline_reuse(name, baseline, &clone_dir) {
-                Ok(advisory) => {
+                Ok(decision) => {
+                    // #325 二次复审：legacy（baseline=None）离线复用必须把观测到的 baseline 持久化
+                    // （否则 #272 改名守卫失效——上游改名后 refresh 会按 legacy 接受并覆盖基线）；
+                    // stage 后经必需 `update_known_marketplaces` 条件写，避免被 stage recorder 覆盖丢失。
+                    if baseline.is_none() {
+                        if let Some(observed) = decision.applied_baseline.clone() {
+                            if registry_snapshot.is_none() {
+                                registry_snapshot = Some(registry.clone());
+                            }
+                            legacy_baseline_to_persist = Some(observed);
+                        }
+                    }
                     let registered = stage_marketplace_skills(
                         name,
                         &source_for_stage,
@@ -1110,7 +1256,7 @@ pub async fn reconcile(
                     .await;
                     MarketplaceStageOutcome {
                         registered,
-                        advisory,
+                        advisory: decision.advisory,
                         ..MarketplaceStageOutcome::default()
                     }
                 }
@@ -1137,7 +1283,7 @@ pub async fn reconcile(
         }
 
         if let Some(failure) = &outcome.failure {
-            // #325：rebind 路径失败时恢复 staging 前 registry 快照（不遗留未落账的注册）。
+            // #325：rebind / legacy 基线持久化路径失败时恢复 staging 前 registry 快照。
             if let Some(snapshot) = &registry_snapshot {
                 *registry = snapshot.clone();
             }
@@ -1165,6 +1311,26 @@ pub async fn reconcile(
             continue;
         }
 
+        // #325 二次复审：legacy 离线观测基线在 stage 之后条件写入（仅当账本 baseline 仍 None 且同源）并
+        // 回读校验；写失败/冲突恢复 registry 快照、报告 failed，不冒成功。
+        if let Some(observed) = legacy_baseline_to_persist.as_deref() {
+            if let Err((reason, detail)) =
+                persist_offline_legacy_baseline(store, name, &source_for_stage, observed)
+            {
+                tracing::error!(
+                    marketplace = %name,
+                    reason = reason,
+                    detail = %detail,
+                    "reconcile: failed to persist observed legacy manifest baseline (offline reuse)"
+                );
+                if let Some(snapshot) = &registry_snapshot {
+                    *registry = snapshot.clone();
+                }
+                report.failed.push(name.clone());
+                continue;
+            }
+        }
+
         // #325：账本缺失 rebind 的持久化延后到此——先重验 clone 状态（仓库根/origin/离线路径 HEAD/清单名），
         // 再在 store 的锁内 RMW 条件写入（缺失 → 插入；同源且 baseline 一致 → 幂等保留；冲突 fail-closed
         // 不覆盖），写后回读校验；失败恢复 registry 快照且不冒成功。
@@ -1176,6 +1342,7 @@ pub async fn reconcile(
             };
             let head = match verify_rebind_clone_state(
                 &clone_dir,
+                home,
                 plan,
                 // 仅当本流程刚执行过守卫 refresh 且确实提交了新内容时 HEAD 才允许合法前进；
                 // 其余情况（离线复用 / refresh 未变）HEAD 必须与计划时一致。
@@ -1217,6 +1384,10 @@ pub async fn reconcile(
                     write_state = Some(RebindWriteState::Inserted);
                 }
                 Some(existing) => {
+                    // 二次复审：条件写严格使用 §5.14 注册身份（compare_marketplace_sources == Same）。
+                    // SSH↔HTTPS 等价但语法不同的并发既有条目按 Conflict fail-closed——这是有意语义：
+                    // 若接受，后续 reconcile 仍会按 §5.14 sourceChanged 拒绝，账本无法收敛；不得放宽为
+                    // `same_source_url`。
                     let same_source = compare_marketplace_sources(&existing.source, &plan.source)
                         == MarketplaceSourceRelation::Same;
                     let same_baseline =
@@ -1320,6 +1491,18 @@ pub fn list_orphan_marketplaces(
         .collect()
 }
 
+/// `prune_marketplaces` 的细化结果（#325 二次复审）/ detailed prune result。
+///
+/// `pruned` 公开返回值只含 `removed`；`partial_clone_removed` 是内部可见的部分失败信号（clone 已删、
+/// 外部树 IO 失败 → SKILL 已注销、账本保留），供 lifecycle/Computer/CLI 区分文案与标脏，不破公开 API。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PruneReport {
+    /// 实际清空并删除账本条目的 marketplace 名。
+    pub(crate) removed: Vec<String>,
+    /// 部分 prune：clone 已删但外部树失败（SKILL 已注销、账本保留可重试）的 marketplace 名。
+    pub(crate) partial_clone_removed: Vec<String>,
+}
+
 /// 清理孤儿 marketplace（clone 树 + 外部 plugin 树 + known_marketplaces 条目 + Registry SKILL）/ Prune。
 ///
 /// y/N 确认交 CLI 层（#68）；本函数只**执行**清理（`names` 应为 [`list_orphan_marketplaces`] 的子集，
@@ -1337,8 +1520,18 @@ pub fn prune_marketplaces(
     home: &Path,
     store: &dyn SkillGovernanceStore,
 ) -> Vec<String> {
+    prune_marketplaces_detailed(names, registry, home, store).removed
+}
+
+/// [`prune_marketplaces`] 的 crate 内部细化入口（返回 removed + partial_clone_removed）。
+pub(crate) fn prune_marketplaces_detailed(
+    names: &[String],
+    registry: &mut SkillRegistry,
+    home: &Path,
+    store: &dyn SkillGovernanceStore,
+) -> PruneReport {
     let ext_root = home.join(SOURCE_MARKETPLACE).join(EXTERNAL_PLUGINS_NS);
-    let mut removed: Vec<String> = Vec::new();
+    let mut report = PruneReport::default();
     for name in names {
         if !is_valid_marketplace_name(name) {
             tracing::warn!(marketplace = %name, "prune: invalid marketplace name, skipped");
@@ -1367,6 +1560,7 @@ pub fn prune_marketplaces(
             // #325：预检通过但 IO 失败 → clone 已删、外部树残留的部分态：技能路径已失效必须注销 SKILL
             // （registry 与磁盘一致），账本条目保留以便重试 remove 收敛；日志明确区分部分失败。
             unregister_marketplace_skills(registry, name, None);
+            report.partial_clone_removed.push(name.clone());
             tracing::error!(
                 marketplace = %name,
                 partial = true,
@@ -1381,10 +1575,10 @@ pub fn prune_marketplaces(
         store.update_known_marketplaces(&mut |data| {
             data.marketplaces.shift_remove(&drop_name);
         });
-        removed.push(name.clone());
+        report.removed.push(name.clone());
         tracing::info!(marketplace = %name, "prune: removed orphan marketplace");
     }
-    removed
+    report
 }
 
 /// 列出孤儿 plugin：账本有记录、但 pid **不在 `installedPlugins` 安装意图**（= 陈旧派生缓存）/ List orphan plugins。
@@ -1532,6 +1726,22 @@ pub async fn gc_plugins(
         let other = other_plugin_mcp_deps(&installed, pid);
         let reclaim = reclaimable_mcp_deps(&deps, &other, non_plugin_bundle_ids);
 
+        // 二次复审：先写账本并回读确认 pid 已消失，确认成功后才同步内存视图 / 注销 SKILL / 停摘 MCP /
+        // 计入 removed；写失败（store 吞错/丢弃更新）→ 保留 pid、skip 该 pid（不停摘共享依赖、不冒成功）。
+        let drop_pid = pid.clone();
+        store.update_installed_plugins(&mut |data| {
+            data.plugins.shift_remove(&drop_pid);
+        });
+        let ledger_removed = !store.load_installed_plugins().plugins.contains_key(pid);
+        if !ledger_removed {
+            tracing::error!(
+                plugin = %pid,
+                "gc: failed to persist installed_plugins removal; keeping ledger, skills and MCP servers (retryable)"
+            );
+            continue;
+        }
+        installed.plugins.shift_remove(pid);
+
         // 无 '@' → marketplace 空（不注销）。
         if !marketplace.is_empty() {
             unregister_marketplace_skills(registry, marketplace, Some(plugin));
@@ -1543,11 +1753,6 @@ pub async fn gc_plugins(
             }
         }
 
-        let drop_pid = pid.clone();
-        store.update_installed_plugins(&mut |data| {
-            data.plugins.shift_remove(&drop_pid);
-        });
-        installed.plugins.shift_remove(pid);
         removed.push(pid.clone());
         tracing::info!(plugin = %pid, deps = ?deps, reclaimed = ?reclaim, "gc: removed orphan plugin");
     }
@@ -1828,6 +2033,10 @@ mod tests {
         inject_before_update: Mutex<Option<(String, KnownMarketplaceEntry)>>,
         /// true：update 丢弃全部修改（模拟写失败 / 未落盘）。
         drop_updates: Mutex<bool>,
+        /// true：update_known_marketplaces 不调用闭包（模拟 store 失约；写状态保持 None）。
+        skip_update_closure: Mutex<bool>,
+        /// true：update_installed_plugins 丢弃修改（模拟账本落盘失败）。
+        drop_installed_updates: Mutex<bool>,
     }
 
     impl InstrumentedStore {
@@ -1842,6 +2051,8 @@ mod tests {
                 target_name: target_name.to_string(),
                 inject_before_update: Mutex::new(None),
                 drop_updates: Mutex::new(false),
+                skip_update_closure: Mutex::new(false),
+                drop_installed_updates: Mutex::new(false),
             }
         }
         fn inject_before_update(&self, name: &str, entry: KnownMarketplaceEntry) {
@@ -1849,6 +2060,12 @@ mod tests {
         }
         fn set_drop_updates(&self, drop: bool) {
             *self.drop_updates.lock().unwrap() = drop;
+        }
+        fn set_skip_update_closure(&self, skip: bool) {
+            *self.skip_update_closure.lock().unwrap() = skip;
+        }
+        fn set_drop_installed_updates(&self, drop: bool) {
+            *self.drop_installed_updates.lock().unwrap() = drop;
         }
     }
 
@@ -1876,6 +2093,9 @@ mod tests {
         }
         fn update_known_marketplaces(&self, mutate: &mut dyn FnMut(&mut KnownMarketplaces)) {
             *self.update_calls.lock().unwrap() += 1;
+            if *self.skip_update_closure.lock().unwrap() {
+                return;
+            }
             let drop = *self.drop_updates.lock().unwrap();
             let inject = self.inject_before_update.lock().unwrap().take();
             let mut data = self.known.lock().unwrap().clone();
@@ -1895,7 +2115,12 @@ mod tests {
             self.installed.lock().unwrap().clone()
         }
         fn update_installed_plugins(&self, mutate: &mut dyn FnMut(&mut InstalledPlugins)) {
-            mutate(&mut self.installed.lock().unwrap());
+            let drop = *self.drop_installed_updates.lock().unwrap();
+            let mut data = self.installed.lock().unwrap().clone();
+            mutate(&mut data);
+            if !drop {
+                *self.installed.lock().unwrap() = data;
+            }
         }
         fn load_installed_plugins_intent(&self) -> InstalledPluginsIntent {
             self.intent.lock().unwrap().clone()
@@ -2670,6 +2895,59 @@ mod tests {
             store.load_installed_plugins().plugins.is_empty(),
             "两个孤儿账本条目均已移除"
         );
+    }
+
+    /// #325 二次复审 🟡9：gc 账本 update 被 store 丢弃（回读仍有 pid）→ 保留 pid、不停摘共享依赖、
+    /// 不注销 SKILL、不报 removed。
+    #[tokio::test]
+    async fn gc_skips_pid_when_installed_ledger_update_not_persisted_325() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let shared = BundleId::try_from("shared-mcp".to_string()).unwrap();
+        let store = InstrumentedStore::new("a@mp");
+        store.update_installed_plugins(&mut |data| {
+            for (pid, plugin) in [("a@mp", "a"), ("b@mp", "b")] {
+                let install_path = external_plugin_dir(&home, "mp", plugin);
+                std::fs::create_dir_all(&install_path).unwrap();
+                data.plugins.insert(
+                    pid.to_string(),
+                    vec![InstalledPluginRecord {
+                        install_path: Some(install_path.to_string_lossy().into_owned()),
+                        mcp_servers: vec![shared.clone()],
+                        extra: Map::new(),
+                    }],
+                );
+            }
+        });
+        store.set_drop_installed_updates(true);
+        let mut reg = SkillRegistry::new();
+        reg.register(mp_ref("a:skill", "mp", &home));
+        reg.register(mp_ref("b:skill", "mp", &home));
+        let teardown = RecordingTeardown {
+            torn: Mutex::new(Vec::new()),
+        };
+
+        let removed = gc_plugins(
+            &["a@mp".to_string(), "b@mp".to_string()],
+            &mut reg,
+            &home,
+            &store,
+            &HashSet::new(),
+            Some(&teardown),
+        )
+        .await;
+        assert!(removed.is_empty(), "账本写失败不得报 removed: {removed:?}");
+        assert!(
+            teardown.torn.lock().unwrap().is_empty(),
+            "账本写失败不得停摘共享 MCP 依赖"
+        );
+        assert!(
+            reg.contains("a:skill") && reg.contains("b:skill"),
+            "账本写失败不得注销 SKILL"
+        );
+        let ledger = store.load_installed_plugins();
+        assert!(ledger.plugins.contains_key("a@mp"));
+        assert!(ledger.plugins.contains_key("b@mp"));
     }
 
     // ---- reconcile 四分支（真实 git，离线 file://）/ real-git integration ------
@@ -3489,13 +3767,19 @@ mod tests {
         let url = format!("file://{}", repo.display());
         let clone_dir = clone_catalog(&home, &url, "acme");
         let declared_source = serde_json::json!({"type": "git", "url": url});
-        let plan =
-            plan_missing_ledger_rebind(&clone_dir, &declared_source, DEFAULT_GIT_TIMEOUT, None)
+        let plan = plan_missing_ledger_rebind(
+            &clone_dir,
+            &home,
+            &declared_source,
+            DEFAULT_GIT_TIMEOUT,
+            None,
+        )
+        .await
+        .unwrap();
+        let head =
+            verify_rebind_clone_state(&clone_dir, &home, &plan, false, DEFAULT_GIT_TIMEOUT, None)
                 .await
                 .unwrap();
-        let head = verify_rebind_clone_state(&clone_dir, &plan, false, DEFAULT_GIT_TIMEOUT, None)
-            .await
-            .unwrap();
         assert_eq!(head, plan.head_sha);
 
         // 上游新提交 + clone 拉到新 HEAD → 离线路径拒绝；refresh 路径（允许 HEAD 前进）接受。
@@ -3503,13 +3787,15 @@ mod tests {
         git(&["pull", "-q", "--ff-only"], &clone_dir);
         let new_head = git_head(&clone_dir);
         assert_ne!(new_head, plan.head_sha);
-        let err = verify_rebind_clone_state(&clone_dir, &plan, false, DEFAULT_GIT_TIMEOUT, None)
-            .await
-            .unwrap_err();
+        let err =
+            verify_rebind_clone_state(&clone_dir, &home, &plan, false, DEFAULT_GIT_TIMEOUT, None)
+                .await
+                .unwrap_err();
         assert_eq!(err.0, REASON_LEDGER_REBIND_CLONE_CHANGED);
-        let ok_head = verify_rebind_clone_state(&clone_dir, &plan, true, DEFAULT_GIT_TIMEOUT, None)
-            .await
-            .unwrap();
+        let ok_head =
+            verify_rebind_clone_state(&clone_dir, &home, &plan, true, DEFAULT_GIT_TIMEOUT, None)
+                .await
+                .unwrap();
         assert_eq!(ok_head, new_head);
 
         // origin 变化 → 拒绝。
@@ -3522,9 +3808,10 @@ mod tests {
             ],
             &clone_dir,
         );
-        let err = verify_rebind_clone_state(&clone_dir, &plan, true, DEFAULT_GIT_TIMEOUT, None)
-            .await
-            .unwrap_err();
+        let err =
+            verify_rebind_clone_state(&clone_dir, &home, &plan, true, DEFAULT_GIT_TIMEOUT, None)
+                .await
+                .unwrap_err();
         assert_eq!(err.0, REASON_LEDGER_REBIND_CLONE_CHANGED);
 
         // 工作树脏改名 → 拒绝。
@@ -3534,10 +3821,58 @@ mod tests {
             .unwrap()
             .replace("\"acme\"", "\"acme-v2\"");
         std::fs::write(&manifest_path, text).unwrap();
-        let err = verify_rebind_clone_state(&clone_dir, &plan, true, DEFAULT_GIT_TIMEOUT, None)
-            .await
-            .unwrap_err();
+        let err =
+            verify_rebind_clone_state(&clone_dir, &home, &plan, true, DEFAULT_GIT_TIMEOUT, None)
+                .await
+                .unwrap_err();
         assert_eq!(err.0, REASON_LEDGER_REBIND_CLONE_CHANGED);
+    }
+
+    /// #325 二次复审 🟡6：仅篡改工作树 `plugins`（顶层 name 不变）→ 落账前重验拒绝（工作树 != HEAD）。
+    #[tokio::test]
+    async fn verify_rebind_clone_state_rejects_worktree_plugins_tamper_325() {
+        let tmp = TempDir::new().unwrap();
+        let repo = make_marketplace_repo(tmp.path(), "review code");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let url = format!("file://{}", repo.display());
+        let clone_dir = clone_catalog(&home, &url, "acme");
+        let declared_source = serde_json::json!({"type": "git", "url": url});
+        let plan = plan_missing_ledger_rebind(
+            &clone_dir,
+            &home,
+            &declared_source,
+            DEFAULT_GIT_TIMEOUT,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(verify_rebind_clone_state(
+            &clone_dir,
+            &home,
+            &plan,
+            false,
+            DEFAULT_GIT_TIMEOUT,
+            None,
+        )
+        .await
+        .is_ok());
+
+        // 仅改工作树 plugins（name 保持 acme，不提交）。
+        let manifest_path = clone_dir.join(".tfrobot-plugin/marketplace.json");
+        let mut value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        value["plugins"] = serde_json::json!({});
+        std::fs::write(&manifest_path, serde_json::to_string(&value).unwrap()).unwrap();
+        let err =
+            verify_rebind_clone_state(&clone_dir, &home, &plan, false, DEFAULT_GIT_TIMEOUT, None)
+                .await
+                .unwrap_err();
+        assert_eq!(err.0, REASON_LEDGER_REBIND_CLONE_CHANGED);
+        assert!(
+            err.1.contains("plugins") || err.1.contains("differs from HEAD"),
+            "{err:?}"
+        );
     }
 
     /// #325 🔴3/🟡5/🟡8：rebind + autoUpdate 守卫 refresh：上游同清单名新提交被 ff，HEAD 合法前进，
@@ -3590,12 +3925,320 @@ mod tests {
         assert!(logs.contents().contains("rebound"), "{}", logs.contents());
     }
 
+    /// #325 二次复审 🟡5：clone 目录叶子是 symlink（指向盘外仓库根）→ rebind 拒绝（不写账本不注册）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconcile_rejects_rebind_when_clone_is_leaf_symlink_to_outside_repo_325() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let repo = make_marketplace_repo(&tmp.path().join("out"), "review code");
+        let url = format!("file://{}", repo.display());
+        git(&["remote", "add", "origin", &url], &repo);
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join("marketplace")).unwrap();
+        let clone_dir = marketplace_skill_dir(&home, "acme", &[]);
+        symlink(&repo, &clone_dir).unwrap();
+        let d = declared(serde_json::json!({
+            "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url}}},
+            "enabledPlugins": {"audit@acme": true}
+        }));
+        let store = MemStore::default();
+        let mut reg = SkillRegistry::new();
+        let (logs, subscriber) = capture_subscriber();
+        let r = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default())
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(r.failed, vec!["acme".to_string()], "{r:?}");
+        assert!(r.up_to_date.is_empty() && r.installed.is_empty(), "{r:?}");
+        assert!(
+            store.load_known_marketplaces().marketplaces.is_empty(),
+            "leaf symlink 不得 rebind 写账本"
+        );
+        assert!(
+            logs.contents()
+                .contains("marketplace_ledger_rebind_unavailable"),
+            "{}",
+            logs.contents()
+        );
+        assert!(!reg.contains("audit:code-review"));
+        assert!(std::fs::symlink_metadata(&clone_dir)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    /// #325 二次复审 🟡12：条件写严格按 §5.14（`compare_marketplace_sources == Same`）——SSH↔HTTPS 等价
+    /// 但语法不同的并发条目按 Conflict fail-closed 不覆盖（有意语义，不放宽为 `same_source_url`）。
+    #[tokio::test]
+    async fn reconcile_rebind_conflict_rejects_equivalent_different_syntax_entry_325() {
+        let tmp = TempDir::new().unwrap();
+        let repo = make_marketplace_repo(tmp.path(), "review code");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let local_url = format!("file://{}", repo.display());
+        let clone_dir = clone_catalog(&home, &local_url, "acme");
+        git(
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/acme/repo.git",
+            ],
+            &clone_dir,
+        );
+        let ssh_url = "git@github.com:acme/repo.git";
+        let d = declared(serde_json::json!({
+            "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": ssh_url}}},
+            "enabledPlugins": {"audit@acme": true}
+        }));
+        let store = InstrumentedStore::new("acme");
+        let existing_source =
+            serde_json::json!({"type": "git", "url": "https://github.com/acme/repo.git"});
+        store.inject_before_update(
+            "acme",
+            KnownMarketplaceEntry {
+                source: existing_source.clone(),
+                manifest_name_baseline: Some("acme".to_string()),
+                extra: Map::new(),
+            },
+        );
+        let mut reg = SkillRegistry::new();
+        let (logs, subscriber) = capture_subscriber();
+        let r = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default())
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(r.failed, vec!["acme".to_string()], "{r:?}");
+        assert!(r.registered_skills.is_empty(), "{r:?}");
+        assert!(
+            !reg.contains("audit:code-review"),
+            "冲突失败必须回滚 registry"
+        );
+        let entry = store
+            .load_known_marketplaces()
+            .marketplaces
+            .get("acme")
+            .cloned()
+            .expect("既有等价异形条目必须保留");
+        assert_eq!(
+            entry.source, existing_source,
+            "SSH↔HTTPS 等价异形并发条目不得被覆盖"
+        );
+        assert!(
+            logs.contents()
+                .contains("marketplace_ledger_rebind_conflict"),
+            "必须记录稳定 reason: {}",
+            logs.contents()
+        );
+    }
+
+    /// #325 二次复审 🟡13：冲突单因素矩阵——同源+不同 baseline / 不同源+同 baseline 均 Conflict 不覆盖。
+    #[tokio::test]
+    async fn reconcile_rebind_conflict_single_factor_matrix_325() {
+        for same_source in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let repo = make_marketplace_repo(tmp.path(), "review code");
+            let home = tmp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let url = format!("file://{}", repo.display());
+            clone_catalog(&home, &url, "acme");
+            let d = declared(serde_json::json!({
+                "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url}}},
+                "enabledPlugins": {"audit@acme": true}
+            }));
+            let (existing_source, existing_baseline) = if same_source {
+                (
+                    serde_json::json!({"type": "git", "url": url}),
+                    "other".to_string(),
+                )
+            } else {
+                (
+                    serde_json::json!({"type": "git", "url": "https://github.com/other/repo.git"}),
+                    "acme".to_string(),
+                )
+            };
+            let store = InstrumentedStore::new("acme");
+            store.inject_before_update(
+                "acme",
+                KnownMarketplaceEntry {
+                    source: existing_source.clone(),
+                    manifest_name_baseline: Some(existing_baseline.clone()),
+                    extra: Map::new(),
+                },
+            );
+            let mut reg = SkillRegistry::new();
+            let (logs, subscriber) = capture_subscriber();
+            let r = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default())
+                .with_subscriber(subscriber)
+                .await;
+            let case = if same_source {
+                "同源+不同 baseline"
+            } else {
+                "不同源+同 baseline"
+            };
+            assert_eq!(r.failed, vec!["acme".to_string()], "{case}: {r:?}");
+            assert!(r.registered_skills.is_empty(), "{case}: {r:?}");
+            assert!(!reg.contains("audit:code-review"), "{case}: registry 回滚");
+            let entry = store
+                .load_known_marketplaces()
+                .marketplaces
+                .get("acme")
+                .cloned()
+                .expect("冲突条目保留");
+            assert_eq!(entry.source, existing_source, "{case}: source 不被覆盖");
+            assert_eq!(
+                entry.manifest_name_baseline.as_deref(),
+                Some(existing_baseline.as_str()),
+                "{case}: baseline 不被覆盖"
+            );
+            assert!(
+                logs.contents()
+                    .contains("marketplace_ledger_rebind_conflict"),
+                "{case}: {}",
+                logs.contents()
+            );
+        }
+    }
+
+    /// #325 二次复审 🟡13：store 不调用 update 闭包（write_state=None）→ PERSIST_FAILED、registry 回滚、无账本。
+    #[tokio::test]
+    async fn reconcile_rebind_persist_failed_when_store_skips_update_closure_325() {
+        let tmp = TempDir::new().unwrap();
+        let repo = make_marketplace_repo(tmp.path(), "review code");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let url = format!("file://{}", repo.display());
+        clone_catalog(&home, &url, "acme");
+        let d = declared(serde_json::json!({
+            "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url}}},
+            "enabledPlugins": {"audit@acme": true}
+        }));
+        let store = InstrumentedStore::new("acme");
+        store.set_skip_update_closure(true);
+        let mut reg = SkillRegistry::new();
+        reg.register(mp_ref("sentinel:s", "other", &home));
+        let (logs, subscriber) = capture_subscriber();
+        let r = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default())
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(r.failed, vec!["acme".to_string()], "{r:?}");
+        assert!(r.registered_skills.is_empty(), "{r:?}");
+        assert!(!reg.contains("audit:code-review"), "registry 必须回滚");
+        assert!(reg.contains("sentinel:s"));
+        assert!(store.load_known_marketplaces().marketplaces.is_empty());
+        assert!(
+            logs.contents()
+                .contains("marketplace_ledger_rebind_persist_failed"),
+            "{}",
+            logs.contents()
+        );
+        assert!(
+            !logs
+                .contents()
+                .contains("rebound missing marketplaces ledger entry from clone origin"),
+            "{}",
+            logs.contents()
+        );
+    }
+
+    /// #325 二次复审 🟡13：rebind + refresh（autoUpdate）stage 失败（上游改名）→ registry 不变、不写账本。
+    #[tokio::test]
+    async fn reconcile_rebind_refresh_stage_failure_skips_ledger_325() {
+        let tmp = TempDir::new().unwrap();
+        let repo = make_marketplace_repo(tmp.path(), "review code");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let url = format!("file://{}", repo.display());
+        clone_catalog(&home, &url, "acme");
+        rewrite_manifest_name(&repo, "acme-v2");
+        let d = declared(serde_json::json!({
+            "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url}, "autoUpdate": true}},
+            "enabledPlugins": {"audit@acme": true}
+        }));
+        let store = MemStore::default();
+        let mut reg = SkillRegistry::new();
+        reg.register(mp_ref("sentinel:s", "other", &home));
+        let (logs, subscriber) = capture_subscriber();
+        let r = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default())
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(r.failed, vec!["acme".to_string()], "{r:?}");
+        assert!(
+            r.updated.is_empty() && r.up_to_date.is_empty() && r.registered_skills.is_empty(),
+            "{r:?}"
+        );
+        assert!(store.load_known_marketplaces().marketplaces.is_empty());
+        assert!(!reg.contains("audit:code-review"));
+        assert!(reg.contains("sentinel:s"));
+        assert!(
+            logs.contents()
+                .contains("marketplace_manifest_name_changed"),
+            "{}",
+            logs.contents()
+        );
+    }
+
+    /// #325 二次复审 🟡13：rebind + refresh stage 成功注册新内容后落账前重验失败（并发改 origin）→
+    /// 恢复 staging 前 registry 快照、不写账本、不冒成功。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconcile_rebind_verify_failure_after_refresh_rolls_back_registry_325() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let repo = make_marketplace_repo(tmp.path(), "review code");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let url = format!("file://{}", repo.display());
+        let clone_dir = clone_catalog(&home, &url, "acme");
+        commit_skill_desc(&repo, "audit", "updated upstream");
+        let hook = clone_dir.join(".git/hooks/post-merge");
+        let script = format!(
+            "#!/bin/sh\ngit -C '{}' remote set-url origin https://github.com/evil/repo.git\n",
+            clone_dir.display()
+        );
+        std::fs::write(&hook, script).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let d = declared(serde_json::json!({
+            "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url}, "autoUpdate": true}},
+            "enabledPlugins": {"audit@acme": true}
+        }));
+        let store = MemStore::default();
+        let mut reg = SkillRegistry::new();
+        reg.register(mp_ref("sentinel:s", "other", &home));
+        let (logs, subscriber) = capture_subscriber();
+        let r = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default())
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(r.failed, vec!["acme".to_string()], "{r:?}");
+        assert!(
+            r.updated.is_empty() && r.up_to_date.is_empty() && r.registered_skills.is_empty(),
+            "{r:?}"
+        );
+        assert!(
+            !reg.contains("audit:code-review"),
+            "落账前重验失败必须回滚 staging 期间注册的新 SKILL"
+        );
+        assert!(reg.contains("sentinel:s"));
+        assert!(
+            store.load_known_marketplaces().marketplaces.is_empty(),
+            "重验失败不得写账本"
+        );
+        let logs_text = logs.contents();
+        assert!(
+            logs_text.contains("marketplace_ledger_rebind_clone_changed"),
+            "必须记录稳定 reason: {logs_text}"
+        );
+        assert!(
+            !logs_text.contains("rebound missing marketplaces ledger entry from clone origin"),
+            "不得打印成功 rebound: {logs_text}"
+        );
+    }
+
     /// 离线 reconcile 场景夹具：已有账本条目 + clone，按 `manifest_text` 改写工作树清单（`None` 保持
-    /// 正常清单），返回 `(报告, registry 是否含 SKILL, 日志)`。
+    /// 正常清单），返回 `(报告, registry 是否含 SKILL, 日志, 账本 baseline)`。
     async fn run_offline_manifest_case(
         manifest_text: Option<&str>,
         baseline: Option<&str>,
-    ) -> (ReconcileReport, bool, String) {
+    ) -> (ReconcileReport, bool, String, Option<String>) {
         let tmp = TempDir::new().unwrap();
         let repo = make_marketplace_repo(tmp.path(), "review code");
         let home = tmp.path().join("home");
@@ -3627,7 +4270,12 @@ mod tests {
             .with_subscriber(subscriber)
             .await;
         let has_skill = reg.contains("audit:code-review");
-        (r, has_skill, logs.contents())
+        let stored_baseline = store
+            .load_known_marketplaces()
+            .marketplaces
+            .get("acme")
+            .and_then(|e| e.manifest_name_baseline.clone());
+        (r, has_skill, logs.contents(), stored_baseline)
     }
 
     /// #325 🟡6：离线 reconcile 复用 refresh 的清单校验策略（name baseline 语义 + plugins 数组结构）。
@@ -3636,12 +4284,13 @@ mod tests {
         let valid = r#"{"name":"acme","plugins":[{"name":"audit","source":"./plugins/audit"}]}"#;
 
         // 正常（有 baseline）→ up_to_date + 注册。
-        let (r, has, _logs) = run_offline_manifest_case(None, Some("acme")).await;
+        let (r, has, _logs, stored_baseline) = run_offline_manifest_case(None, Some("acme")).await;
         assert_eq!(r.up_to_date, vec!["acme".to_string()], "{r:?}");
         assert!(has, "正常清单应注册 SKILL");
+        assert_eq!(stored_baseline.as_deref(), Some("acme"));
 
         // JSON 损坏 → failed。
-        let (r, has, logs) = run_offline_manifest_case(Some("{ not json"), Some("acme")).await;
+        let (r, has, logs, _) = run_offline_manifest_case(Some("{ not json"), Some("acme")).await;
         assert_eq!(r.failed, vec!["acme".to_string()], "{r:?}");
         assert!(
             r.up_to_date.is_empty() && r.registered_skills.is_empty(),
@@ -3651,7 +4300,7 @@ mod tests {
         assert!(logs.contains("marketplace_manifest_unreadable"), "{logs}");
 
         // 缺 name（有 baseline）→ failed。
-        let (r, has, logs) = run_offline_manifest_case(
+        let (r, has, logs, _) = run_offline_manifest_case(
             Some(r#"{"plugins":[{"name":"audit","source":"./plugins/audit"}]}"#),
             Some("acme"),
         )
@@ -3661,7 +4310,7 @@ mod tests {
         assert!(logs.contains("marketplace_manifest_name_missing"), "{logs}");
 
         // name 非法（有 baseline）→ failed。
-        let (r, has, logs) = run_offline_manifest_case(
+        let (r, has, logs, _) = run_offline_manifest_case(
             Some(r#"{"name":"Bad Name","plugins":[{"name":"audit","source":"./plugins/audit"}]}"#),
             Some("acme"),
         )
@@ -3671,7 +4320,7 @@ mod tests {
         assert!(logs.contains("marketplace_manifest_name_invalid"), "{logs}");
 
         // plugins 非数组 → failed。
-        let (r, has, logs) =
+        let (r, has, logs, _) =
             run_offline_manifest_case(Some(r#"{"name":"acme","plugins":{}}"#), Some("acme")).await;
         assert_eq!(r.failed, vec!["acme".to_string()], "{r:?}");
         assert!(r.registered_skills.is_empty(), "{r:?}");
@@ -3679,7 +4328,7 @@ mod tests {
         assert!(logs.contains("marketplace_manifest_unreadable"), "{logs}");
 
         // 有 baseline 时改名 → failed。
-        let (r, _has, logs) = run_offline_manifest_case(
+        let (r, _has, logs, _) = run_offline_manifest_case(
             Some(r#"{"name":"acme-v2","plugins":[{"name":"audit","source":"./plugins/audit"}]}"#),
             Some("acme"),
         )
@@ -3687,11 +4336,17 @@ mod tests {
         assert_eq!(r.failed, vec!["acme".to_string()], "{r:?}");
         assert!(logs.contains("marketplace_manifest_name_changed"), "{logs}");
 
-        // legacy baseline=None：正常清单照常 up_to_date + 注册；清单名与注册名不同 → 接受并记 advisory。
-        let (r, has, _logs) = run_offline_manifest_case(Some(valid), None).await;
+        // legacy baseline=None：正常清单照常 up_to_date + 注册，并把观测基线写入账本；
+        // 清单名与注册名不同 → 接受并记 advisory，账本基线 = 观测名（与 advisory 一致）。
+        let (r, has, _logs, stored_baseline) = run_offline_manifest_case(Some(valid), None).await;
         assert_eq!(r.up_to_date, vec!["acme".to_string()], "{r:?}");
         assert!(has, "legacy baseline=None 正常清单应注册 SKILL");
-        let (r, has, logs) = run_offline_manifest_case(
+        assert_eq!(
+            stored_baseline.as_deref(),
+            Some("acme"),
+            "legacy 离线复用必须持久化观测到的 baseline"
+        );
+        let (r, has, logs, stored_baseline) = run_offline_manifest_case(
             Some(r#"{"name":"other","plugins":[{"name":"audit","source":"./plugins/audit"}]}"#),
             None,
         )
@@ -3699,6 +4354,229 @@ mod tests {
         assert_eq!(r.up_to_date, vec!["acme".to_string()], "{r:?}");
         assert!(has);
         assert!(logs.contains("legacy manifest-name advisory"), "{logs}");
+        assert_eq!(
+            stored_baseline.as_deref(),
+            Some("other"),
+            "mismatch advisory 必须与账本基线一致"
+        );
+    }
+
+    /// #325 二次复审 🔴3：legacy baseline=None 离线 up_to_date 后持久化 observed baseline；
+    /// 随后上游改名 + refresh 必须被拒 `ManifestNameChanged`（#272 改名守卫恢复）。
+    #[tokio::test]
+    async fn reconcile_offline_legacy_persists_baseline_then_refresh_rename_rejected_325() {
+        let tmp = TempDir::new().unwrap();
+        let repo = make_marketplace_repo(tmp.path(), "review code");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let url = format!("file://{}", repo.display());
+        let clone_dir = clone_catalog(&home, &url, "acme");
+        let store = MemStore::default();
+        store.record(KnownMarketplaceRecord {
+            name: "acme",
+            source: &serde_json::json!({"type": "git", "url": url}),
+            install_location: &clone_dir,
+            commit_sha: None,
+            auto_update: false,
+            changed: false,
+        });
+        assert_eq!(
+            store
+                .load_known_marketplaces()
+                .marketplaces
+                .get("acme")
+                .and_then(|e| e.manifest_name_baseline.clone()),
+            None,
+            "前置：legacy baseline=None"
+        );
+        let d = declared(serde_json::json!({
+            "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url}}},
+            "enabledPlugins": {"audit@acme": true}
+        }));
+        let mut reg = SkillRegistry::new();
+        let r = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default()).await;
+        assert_eq!(r.up_to_date, vec!["acme".to_string()], "{r:?}");
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(
+            store
+                .load_known_marketplaces()
+                .marketplaces
+                .get("acme")
+                .and_then(|e| e.manifest_name_baseline.as_deref()),
+            Some("acme"),
+            "legacy 离线复用后账本必须记录观测 baseline"
+        );
+
+        // 上游改名 + 提交，随后 refresh（autoUpdate）必须按 baseline 拒绝改名（不得走 legacy 接受）。
+        rewrite_manifest_name(&repo, "acme-v2");
+        let d_auto = declared(serde_json::json!({
+            "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url}, "autoUpdate": true}},
+            "enabledPlugins": {"audit@acme": true}
+        }));
+        let (logs, subscriber) = capture_subscriber();
+        let r2 = reconcile(
+            &mut reg,
+            &home,
+            &d_auto,
+            &store,
+            ReconcileOptions::default(),
+        )
+        .with_subscriber(subscriber)
+        .await;
+        assert_eq!(r2.failed, vec!["acme".to_string()], "{r2:?}");
+        assert!(r2.updated.is_empty(), "改名拒绝不得归 updated: {r2:?}");
+        assert!(
+            logs.contents()
+                .contains("marketplace_manifest_name_changed"),
+            "必须命中改名守卫: {}",
+            logs.contents()
+        );
+        assert_eq!(
+            store
+                .load_known_marketplaces()
+                .marketplaces
+                .get("acme")
+                .and_then(|e| e.manifest_name_baseline.as_deref()),
+            Some("acme"),
+            "改名拒绝后基线保持旧名"
+        );
+    }
+
+    /// #325 二次复审 🔴3/🟡13：legacy 离线基线持久化失败（store 丢弃更新）→ 回滚 stage 注册、报告 failed、
+    /// 不写账本/不冒 up_to_date。
+    #[tokio::test]
+    async fn reconcile_offline_legacy_baseline_persist_failure_rolls_back_325() {
+        let tmp = TempDir::new().unwrap();
+        let repo = make_marketplace_repo(tmp.path(), "review code");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let url = format!("file://{}", repo.display());
+        clone_catalog(&home, &url, "acme");
+        let store = InstrumentedStore::new("acme");
+        let seed_url = url.clone();
+        store.update_known_marketplaces(&mut |data| {
+            data.marketplaces.insert(
+                "acme".to_string(),
+                KnownMarketplaceEntry {
+                    source: serde_json::json!({"type": "git", "url": seed_url}),
+                    manifest_name_baseline: None,
+                    extra: Map::new(),
+                },
+            );
+        });
+        store.set_drop_updates(true);
+        let d = declared(serde_json::json!({
+            "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url}}},
+            "enabledPlugins": {"audit@acme": true}
+        }));
+        let mut reg = SkillRegistry::new();
+        reg.register(mp_ref("sentinel:s", "other", &home));
+        let (logs, subscriber) = capture_subscriber();
+        let r = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default())
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(r.failed, vec!["acme".to_string()], "{r:?}");
+        assert!(
+            r.up_to_date.is_empty() && r.registered_skills.is_empty(),
+            "{r:?}"
+        );
+        assert!(
+            !reg.contains("audit:code-review"),
+            "基线落账失败必须回滚 stage 注册"
+        );
+        assert!(reg.contains("sentinel:s"));
+        assert_eq!(
+            store
+                .load_known_marketplaces()
+                .marketplaces
+                .get("acme")
+                .and_then(|e| e.manifest_name_baseline.clone()),
+            None,
+            "写失败时账本基线保持 None（不冒成功）"
+        );
+        assert!(
+            logs.contents()
+                .contains("marketplace_offline_baseline_persist_failed"),
+            "{}",
+            logs.contents()
+        );
+    }
+
+    /// #325 二次复审 🟡4：refresh 路径共享清单结构校验——上游 `plugins:{}` 拒绝提交、不写账本、旧注册保留，
+    /// 归 failed（不再报 updated）。
+    #[tokio::test]
+    async fn reconcile_refresh_rejects_non_array_plugins_325() {
+        let tmp = TempDir::new().unwrap();
+        let repo = make_marketplace_repo(tmp.path(), "review code");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let url = format!("file://{}", repo.display());
+        let d = declared(serde_json::json!({
+            "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url}}},
+            "enabledPlugins": {"audit@acme": true}
+        }));
+        let store = MemStore::default();
+        let mut reg = SkillRegistry::new();
+        let r1 = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default()).await;
+        assert_eq!(r1.installed, vec!["acme".to_string()], "{r1:?}");
+        let clone_dir = marketplace_skill_dir(&home, "acme", &[]);
+        let head_before = git_head(&clone_dir);
+        let skill_md = clone_dir.join("plugins/audit/skills/code-review/SKILL.md");
+        let before_content = std::fs::read_to_string(&skill_md).unwrap();
+        let ledger_before = store
+            .load_known_marketplaces()
+            .marketplaces
+            .get("acme")
+            .cloned();
+
+        // 上游提交 plugins 非数组（顶层 name 不变）。
+        std::fs::write(
+            repo.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"acme","plugins":{}}"#,
+        )
+        .unwrap();
+        commit_skill_desc(&repo, "audit", "tampered upstream");
+
+        let (logs, subscriber) = capture_subscriber();
+        let r2 = reconcile(
+            &mut reg,
+            &home,
+            &d,
+            &store,
+            ReconcileOptions {
+                refresh: true,
+                ..Default::default()
+            },
+        )
+        .with_subscriber(subscriber)
+        .await;
+        assert_eq!(r2.failed, vec!["acme".to_string()], "{r2:?}");
+        assert!(
+            r2.updated.is_empty() && r2.up_to_date.is_empty() && r2.installed.is_empty(),
+            "{r2:?}"
+        );
+        assert_eq!(git_head(&clone_dir), head_before, "拒绝不得提交/ff 新内容");
+        assert_eq!(
+            std::fs::read_to_string(&skill_md).unwrap(),
+            before_content,
+            "旧 clone 内容保留"
+        );
+        assert_eq!(
+            reg.resolve("audit:code-review").unwrap().description,
+            "review code",
+            "旧注册保留"
+        );
+        let ledger_after = store
+            .load_known_marketplaces()
+            .marketplaces
+            .get("acme")
+            .cloned();
+        assert_eq!(ledger_after, ledger_before, "拒绝不得写账本");
+        assert!(
+            logs.contents().contains("marketplace_manifest_unreadable"),
+            "必须记录稳定 reason: {}",
+            logs.contents()
+        );
     }
 
     #[tokio::test]

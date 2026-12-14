@@ -912,7 +912,16 @@ async fn git_clone_plugin(
 ///
 /// #325：git 的父级仓库发现会让 `git -C <非仓库目录>` 解析到父仓库（origin/HEAD 属于父仓库）；
 /// 所有读取 clone origin / HEAD sha 的调用必须先证明目录本身是仓库根。
+///
+/// 额外约束（二次复审）：先 `symlink_metadata(dir)` 拒绝**叶子 symlink**（祖先 symlink 如
+/// `/tmp → /private/tmp` 合法，经 canonicalize 对齐）；裸仓库没有工作树（`--show-toplevel` 失败）→ `false`。
 pub(crate) async fn is_git_repo_root(dir: &Path, timeout: Duration, env: Option<&EnvMap>) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
     let Ok(real_dir) = std::fs::canonicalize(dir) else {
         return false;
     };
@@ -933,6 +942,31 @@ pub(crate) async fn is_git_repo_root(dir: &Path, timeout: Duration, env: Option<
     std::fs::canonicalize(top)
         .ok()
         .is_some_and(|real_top| real_top == real_dir)
+}
+
+/// `dir` 解析后必须仍等于 `root` 下的同名词法相对路径（拒绝中间路径段 symlink 逃逸）。
+///
+/// `root` 自身或其祖先可为 symlink（如 `/tmp` → `/private/tmp`），只有 `root` 之下的路径段不允许
+/// 经 symlink 解析到 `root` 外；叶子 symlink 与非法 rel（`..` / 根 / 空）一律拒绝。
+pub(crate) fn dir_resolves_within(dir: &Path, root: &Path) -> bool {
+    let Ok(rel) = dir.strip_prefix(root) else {
+        return false;
+    };
+    let mut has_normal = false;
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(_) => has_normal = true,
+            _ => return false,
+        }
+    }
+    if !has_normal {
+        return false;
+    }
+    let (Ok(real_dir), Ok(real_root)) = (std::fs::canonicalize(dir), std::fs::canonicalize(root))
+    else {
+        return false;
+    };
+    real_dir == real_root.join(rel)
 }
 
 /// `<clone>/origin` remote URL（失败 / 非仓库根 → `None`）/ the clone's origin remote URL。
@@ -1630,14 +1664,17 @@ fn manifest_name_check(manifest: &Map<String, Value>) -> ManifestName {
 
 /// 清单名策略裁决结果 / Result of applying the manifest-name policy.
 #[derive(Debug, Clone, Default)]
-struct PolicyDecision {
+pub(crate) struct PolicyDecision {
     /// 本次应写入/保留的基线（`None` = 不写，保留既有）。
-    applied_baseline: Option<String>,
+    pub(crate) applied_baseline: Option<String>,
     /// 可展示的 legacy advisory（类别 + 文案）。
-    advisory: Option<(ManifestAdvisory, String)>,
+    pub(crate) advisory: Option<(ManifestAdvisory, String)>,
 }
 
-/// 裁决来料清单名（`baseline = None` 即 legacy；**不改动任何内容**）/ Apply the manifest-name policy.
+/// 裁决来料清单（`baseline = None` 即 legacy；**不改动任何内容**）/ Apply the manifest policy.
+///
+/// #325：结构校验（`plugins` 必须为数组，缺失/非数组 → `ManifestUnreadable`）与顶层 name 策略统一在
+/// 此处执行——refresh / offline / rebind 共用同一口径；`incoming = None`（缺失/不可读清单）沿用既有分支语义。
 fn apply_manifest_policy(
     registered: &str,
     baseline: Option<&str>,
@@ -1665,6 +1702,9 @@ fn apply_manifest_policy(
             }),
         };
     };
+    if !manifest.get("plugins").is_some_and(Value::is_array) {
+        return Err(MarketplaceStageError::ManifestUnreadable);
+    }
     match manifest_name_check(manifest) {
         ManifestName::Name(name) => match baseline {
             Some(base) if name != base => Err(MarketplaceStageError::ManifestNameChanged {
@@ -1720,21 +1760,18 @@ fn apply_manifest_policy(
 
 /// #325：离线复用既有 clone 前的清单校验（与 refresh 路径同一策略）。
 ///
-/// 复用 [`apply_manifest_policy`] 的 baseline 语义（有 baseline 时改名/缺失/非法拒绝；legacy
-/// `baseline = None` 接受并返回 advisory），并追加 `plugins` 必须为数组的结构校验；清单缺失/损坏
-/// 一律 `ManifestUnreadable`（离线复用没有上游来料可自愈，不得报健康）。
+/// 复用 [`apply_manifest_policy`]（结构校验 `plugins` 数组 + baseline 语义；legacy `baseline = None`
+/// 接受 name 缺失/非法/改名并返回 advisory），返回完整 [`PolicyDecision`]（含 `applied_baseline`，
+/// 供 reconciler 持久化 legacy 观测基线）；清单缺失/损坏一律 `ManifestUnreadable`（离线复用没有上游
+/// 来料可自愈，不得报健康）。
 pub(crate) fn validate_marketplace_manifest_for_offline_reuse(
     registered: &str,
     baseline: Option<&str>,
     clone_dir: &Path,
-) -> Result<Option<(ManifestAdvisory, String)>, MarketplaceStageError> {
+) -> Result<PolicyDecision, MarketplaceStageError> {
     let manifest = read_marketplace_manifest(clone_dir)
         .map_err(|_| MarketplaceStageError::ManifestUnreadable)?;
-    let decision = apply_manifest_policy(registered, baseline, Some(&manifest), true)?;
-    if !manifest.get("plugins").is_some_and(Value::is_array) {
-        return Err(MarketplaceStageError::ManifestUnreadable);
-    }
-    Ok(decision.advisory)
+    apply_manifest_policy(registered, baseline, Some(&manifest), true)
 }
 
 /// 工作目录唯一 id（进程 + 纳秒 + 进程内序号）/ unique work-dir id.
@@ -2017,6 +2054,13 @@ async fn fetch_incoming_manifest(
     timeout: Duration,
     env: Option<&EnvMap>,
 ) -> Result<(Option<Map<String, Value>>, bool, Option<String>), SkillStagingError> {
+    // #325：禁止对非仓库根目录执行 fetch（否则 git 会沿父目录改写父仓库 FETCH_HEAD/objects）。
+    if !is_git_repo_root(clone_dir, timeout, env).await {
+        return Err(SkillStagingError::new(format!(
+            "not a git repository root: {}",
+            clone_dir.display()
+        )));
+    }
     let dir = clone_dir.to_string_lossy().into_owned();
     let shallow = run_git(
         &["-C", &dir, "rev-parse", "--is-shallow-repository"],
@@ -2117,6 +2161,13 @@ async fn fast_forward_to(
     timeout: Duration,
     env: Option<&EnvMap>,
 ) -> Result<(), SkillStagingError> {
+    // #325：禁止对非仓库根目录执行 merge --ff-only（否则会改动父仓库）。
+    if !is_git_repo_root(clone_dir, timeout, env).await {
+        return Err(SkillStagingError::new(format!(
+            "not a git repository root: {}",
+            clone_dir.display()
+        )));
+    }
     let dir = clone_dir.to_string_lossy().into_owned();
     run_git(&["-C", &dir, "merge", "--ff-only", sha], timeout, env)
         .await
@@ -2176,6 +2227,30 @@ pub(crate) async fn refresh_marketplace_working_copy(
     let clone_dir = marketplace_skill_dir(home, name, &[]);
 
     if clone_dir.exists() {
+        // #325 二次复审：解析后逃逸 SKILL Home（叶子或中间段 symlink）→ fail-closed，不对盘外仓库执行
+        // 任何 fetch/merge。
+        if !dir_resolves_within(&clone_dir, home) {
+            tracing::error!(
+                marketplace = name,
+                "existing marketplace clone escapes SKILL Home; refusing refresh"
+            );
+            return Err(MarketplaceStageError::WorkDirIo {
+                marketplace: name.to_string(),
+            });
+        }
+        // #325：非仓库根目录（如 skill home 位于用户 git 仓库内、clone 目录是普通目录）禁止执行
+        // fetch/merge——git 会沿父目录发现父仓库并改写其 FETCH_HEAD / refs / 工作树；直接走 staged
+        // clone 自愈（校验后原子 swap 替换脏/非法目录），不触碰父仓库。
+        if !is_git_repo_root(&clone_dir, timeout, env).await {
+            tracing::warn!(
+                marketplace = name,
+                "existing marketplace clone is not a git repository root; refreshing via staged clone"
+            );
+            return refresh_working_copy_via_staged_clone(
+                name, source, home, baseline, timeout, env,
+            )
+            .await;
+        }
         let head = git_head_sha(&clone_dir, timeout, env).await;
         // #267 审查 🟡：物化读取的是**工作树**清单，须校验；但本地不合法不应判死刑——先看上游来料：
         //   - 来料合法而本地不合法（脏改名 / 损坏 / 缺失）→ staged clone 强制替换工作树（自愈）；
@@ -4159,5 +4234,153 @@ mod tests {
             "legacy same-commit 的 baseline 必须来自 HEAD，而不是本地脏工作树"
         );
         copy.discard_trash();
+    }
+
+    /// #325 二次复审 🔴2：clone 目录是普通目录（非 git 仓库根）且 skill home 位于父 git 仓库内时，
+    /// refresh 不得对 clone_dir 跑 fetch/merge（否则 git 沿父目录改写父仓库 FETCH_HEAD/refs/工作树）；
+    /// 走 staged clone 自愈并保持父仓库 HEAD/refs/FETCH_HEAD/跟踪文件不变。
+    #[tokio::test]
+    async fn refresh_non_repo_root_clone_inside_parent_repo_heals_without_touching_parent_325() {
+        let tmp = TempDir::new().unwrap();
+        let upstream = tmp.path().join("upstream");
+        build_named_repo(&upstream, "acme");
+        let upstream_url = format!("file://{}", upstream.display());
+
+        // 父仓库：用户 git 仓库，含自己的提交、跟踪文件、origin=上游。
+        let parent = tmp.path().join("parent");
+        fs::create_dir_all(parent.join(".tfrobot-plugin")).unwrap();
+        fs::write(parent.join("marker.txt"), "parent-marker").unwrap();
+        fs::write(
+            parent.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"parent-root","plugins":[]}"#,
+        )
+        .unwrap();
+        git(&["init", "-q"], &parent);
+        git(&["add", "-A"], &parent);
+        git(&["commit", "-qm", "parent init"], &parent);
+        git(&["remote", "add", "origin", &upstream_url], &parent);
+        let parent_head_before = rev_parse(&parent, "HEAD");
+        let parent_head_file = fs::read(parent.join(".git/HEAD")).unwrap();
+        let parent_packed_refs_before = fs::read_to_string(parent.join(".git/packed-refs")).ok();
+        let parent_fetch_before = fs::read(parent.join(".git/FETCH_HEAD")).ok();
+        let parent_marker_before = fs::read(parent.join("marker.txt")).unwrap();
+        let parent_manifest_before =
+            fs::read(parent.join(".tfrobot-plugin/marketplace.json")).unwrap();
+
+        // skill home 在父仓库内；clone 是普通目录（非 git 仓库根，含合法清单）。
+        let home = parent.join("home");
+        let clone = marketplace_skill_dir(&home, "acme", &[]);
+        fs::create_dir_all(clone.join(".tfrobot-plugin")).unwrap();
+        fs::write(
+            clone.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"acme","plugins":[]}"#,
+        )
+        .unwrap();
+        let source = serde_json::json!({"type": "git", "url": upstream_url});
+
+        let copy = refresh_marketplace_working_copy(
+            "acme",
+            &source,
+            &home,
+            Some("acme"),
+            Duration::from_secs(30),
+            None,
+        )
+        .await
+        .expect("非仓库根 clone 应走 staged clone 自愈");
+        copy.discard_trash();
+
+        // 父仓库完全未动。
+        assert_eq!(rev_parse(&parent, "HEAD"), parent_head_before);
+        assert_eq!(
+            fs::read(parent.join(".git/HEAD")).unwrap(),
+            parent_head_file
+        );
+        assert_eq!(
+            fs::read_to_string(parent.join(".git/packed-refs")).ok(),
+            parent_packed_refs_before
+        );
+        assert_eq!(
+            fs::read(parent.join(".git/FETCH_HEAD")).ok(),
+            parent_fetch_before,
+            "父仓库 FETCH_HEAD 不得被改写"
+        );
+        assert_eq!(
+            fs::read(parent.join("marker.txt")).unwrap(),
+            parent_marker_before,
+            "父仓库跟踪工作树不得被改写"
+        );
+        assert_eq!(
+            fs::read(parent.join(".tfrobot-plugin/marketplace.json")).unwrap(),
+            parent_manifest_before
+        );
+        // clone 被安全替换为自愈后的仓库根。
+        assert!(is_git_repo_root(&clone, Duration::from_secs(30), None).await);
+        assert!(clone.join(".git").exists());
+        assert_eq!(copy.dir, clone);
+        assert!(copy.changed);
+    }
+
+    /// #325 二次复审 🟡5：`is_git_repo_root` / `dir_resolves_within`——worktree 根 true、子目录 false、
+    /// bare false、叶子 symlink 拒绝、祖先 symlink 合法、中间段 symlink 逃逸拒绝。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_repo_root_guard_leaf_symlink_bare_and_symlinked_ancestor_325() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        build_named_repo(&repo, "acme");
+        let timeout = Duration::from_secs(30);
+        assert!(
+            is_git_repo_root(&repo, timeout, None).await,
+            "worktree 根应为 true"
+        );
+        assert!(
+            !is_git_repo_root(&repo.join(".tfrobot-plugin"), timeout, None).await,
+            "子目录非仓库根应为 false"
+        );
+        let bare = tmp.path().join("bare.git");
+        git(
+            &["init", "--bare", "-q", bare.to_str().unwrap()],
+            tmp.path(),
+        );
+        assert!(
+            !is_git_repo_root(&bare, timeout, None).await,
+            "bare 仓库无工作树应为 false"
+        );
+        let leaf_link = tmp.path().join("leaf-link");
+        symlink(&repo, &leaf_link).unwrap();
+        assert!(
+            !is_git_repo_root(&leaf_link, timeout, None).await,
+            "叶子 symlink 指向仓库根必须拒绝"
+        );
+
+        // 祖先 symlink（类似 /tmp → /private/tmp）合法。
+        let real = tmp.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        let nested = real.join("repo");
+        build_named_repo(&nested, "acme");
+        let alias = tmp.path().join("alias");
+        symlink(&real, &alias).unwrap();
+        assert!(
+            is_git_repo_root(&alias.join("repo"), timeout, None).await,
+            "祖先 symlink 应合法"
+        );
+
+        // 中间段 symlink 逃逸边界校验。
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("acme")).unwrap();
+        symlink(&outside, root.join("mp")).unwrap();
+        assert!(
+            !dir_resolves_within(&root.join("mp/acme"), &root),
+            "中间段 symlink 逃逸必须拒绝"
+        );
+        assert!(dir_resolves_within(&repo, tmp.path()), "正常目录在边界内");
+        assert!(
+            !dir_resolves_within(&leaf_link, tmp.path()),
+            "叶子 symlink 逃逸必须拒绝"
+        );
     }
 }
