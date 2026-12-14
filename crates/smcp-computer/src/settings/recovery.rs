@@ -402,6 +402,7 @@ pub async fn recover_marketplace_skills(
                 plugin_filter: Some(plugin_names),
                 auto_update,
                 refresh: false,
+                allow_unguarded_refresh: false,
                 timeout: None,
                 env,
                 recorder: None,

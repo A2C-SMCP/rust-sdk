@@ -925,7 +925,11 @@ pub(crate) async fn git_remote_origin(
 }
 
 /// `git rev-parse HEAD`（失败 → `None`）/ HEAD sha, `None` on failure。
-async fn git_head_sha(dest: &Path, timeout: Duration, env: Option<&EnvMap>) -> Option<String> {
+pub(crate) async fn git_head_sha(
+    dest: &Path,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Option<String> {
     let dest_s = dest.to_string_lossy().into_owned();
     match run_git(&["-C", &dest_s, "rev-parse", "HEAD"], timeout, env).await {
         Ok(out) => {
@@ -1261,6 +1265,12 @@ pub struct MarketplaceStageOptions<'a> {
     pub auto_update: bool,
     /// `true` → 已存在 catalog 走 pull、独立 plugin 重 clone（sha-pin 例外）/ refresh mode。
     pub refresh: bool,
+    /// #325：显式允许低层 `refresh=true` 的原地 `git pull`（绕过 §5.14 来料清单名校验）。
+    ///
+    /// 默认 `false`：clone 已存在且 `refresh=true` 时 [`stage_marketplace_skills`] 拒绝执行（ERROR +
+    /// 返回空），强制管理路径改走 `refresh_marketplace_working_copy` / `refresh_marketplace_clone`
+    /// 守卫原语。仅测试夹具与非管理底层复用应置 `true`。
+    pub allow_unguarded_refresh: bool,
     /// 单次 git 操作超时（`None` → [`DEFAULT_GIT_TIMEOUT`]）/ per-op timeout。
     pub timeout: Option<Duration>,
     /// git 子进程环境（`None` → 进程环境）/ git env。
@@ -1274,12 +1284,14 @@ pub struct MarketplaceStageOptions<'a> {
 /// 失败降级铁律：clone/pull/解析/物化失败 → 记 ERROR、该源 / 该 plugin 不入 Registry、**不** panic、**不**阻断其余。
 /// 返回本次成功注册 / 刷新的 SKILL name 列表。
 ///
-/// # ⚠️ 低层原语（#267 审查 🟡6）
+/// # ⚠️ 低层原语（#267 审查 🟡6 / #325 强制守卫）
 /// `refresh = true` 时本函数走**原地 `git pull`**，**不**执行 §5.14 来料清单名预校验。管理入口
 /// （`marketplace refresh` / `reconcile` / `install_plugin{refresh:true}`）MUST NOT 直接以
 /// `refresh=true` 调用本函数——它们必须经 `refresh_marketplace_working_copy` / `refresh_marketplace_clone`
-/// 的守卫路径（fetch → 清单校验 → ff / staged swap）。本函数保留 `refresh=true` 仅用于测试夹具与
-/// 非管理场景的底层复用；直接使用会绕过改名守卫。
+/// 的守卫路径（fetch → 清单校验 → ff / staged swap）。
+///
+/// #325 起守卫**强制**：clone 已存在且 `refresh=true` 时必须显式设置
+/// [`MarketplaceStageOptions::allow_unguarded_refresh`]，否则拒绝执行（ERROR + 返回空，不 pull）。
 pub async fn stage_marketplace_skills(
     name: &str,
     source: &Value,
@@ -1311,6 +1323,15 @@ pub async fn stage_marketplace_skills(
     let mut changed = false;
     let clone_result = if clone_dir.exists() {
         if options.refresh {
+            if !options.allow_unguarded_refresh {
+                // #325：强制守卫——原地 pull 绕过 §5.14 来料清单名校验，必须显式 opt-in。
+                tracing::error!(
+                    marketplace = %name,
+                    "stage_marketplace_skills: refresh=true on existing clone requires \
+                     allow_unguarded_refresh opt-in (use the guarded refresh path instead)"
+                );
+                return Vec::new();
+            }
             changed = true;
             git_refresh_marketplace(&clone_dir, &url, timeout, env).await
         } else {

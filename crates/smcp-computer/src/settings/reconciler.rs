@@ -78,9 +78,9 @@ use crate::skills::sources::{
     compare_marketplace_sources, marketplace_clone_url, MarketplaceSourceRelation,
 };
 use crate::skills::staging::{
-    external_plugin_dir, refresh_marketplace_clone, stage_marketplace_skills,
-    KnownMarketplaceRecorder, MarketplaceStageOptions, MarketplaceStageOutcome,
-    DEFAULT_GIT_TIMEOUT, EXTERNAL_PLUGINS_NS,
+    external_plugin_dir, git_head_sha, git_remote_origin, refresh_marketplace_clone,
+    stage_marketplace_skills, KnownMarketplaceRecord, KnownMarketplaceRecorder,
+    MarketplaceStageOptions, MarketplaceStageOutcome, DEFAULT_GIT_TIMEOUT, EXTERNAL_PLUGINS_NS,
 };
 
 // ===========================================================================
@@ -392,17 +392,20 @@ fn enabled_plugin_names_for(marketplace: &str, declared: &Map<String, Value>) ->
 // ===========================================================================
 /// 仅当 `path`（**解析符号链接后**）位于 SKILL Home 内才递归删除 / rmtree only within SKILL Home。
 ///
-/// `path` 不存在 → no-op；越界 → 记 ERROR + 拒删（不抛）。删除失败 → 记 WARN（不阻断后续清理）。
+/// `path` 不存在 → no-op（返回 `true`）；越界 → ERROR + 拒删（`false`）；删除失败 → WARN（`false`）。
+///
+/// #325：返回 `bool`（`true` = 路径已不存在/删除成功；`false` = 越界/符号链接逃逸/IO 失败），
+/// 供 [`prune_marketplaces`] 在删除失败时**保留账本条目**（原实现吞错导致账本与磁盘脱节）。
 ///
 /// 安全 / Security：先 `canonicalize` **双侧**再做包含判定（解析符号链接），故 Home 内指向盘外的 symlink
 /// （如 `installPath` 落点被植入 `home/.../evil -> /etc`）会被解析到盘外 → 拒删。这对齐 Python
 /// `_safe_rmtree` 的 `resolve()` 语义与本仓库 [`sandbox`](crate::skills::sandbox) 的「符号链接逃逸」防御纵深
 /// ——与纯词法的 [`is_within`]（只折叠 `..`、不解析 symlink）不同。canonicalize 双侧同时消解 macOS
 /// `/var`→`/private/var` 等前缀分叉；已 `exists` 故几乎不失败，失败时词法兜底。
-pub(crate) fn safe_rmtree(path: &Path, home: &Path) {
+pub(crate) fn safe_rmtree(path: &Path, home: &Path) -> bool {
     // 不存在 → no-op（先短路：避免对缺失路径误报越界 + 无谓 ERROR，且符号链接需经 exists 跟随解析）。
     if !path.exists() {
-        return;
+        return true;
     }
     let real_path = std::fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path));
     let real_home = std::fs::canonicalize(home).unwrap_or_else(|_| normalize_lexical(home));
@@ -412,10 +415,14 @@ pub(crate) fn safe_rmtree(path: &Path, home: &Path) {
             home = %home.display(),
             "reconcile: refusing to remove path outside SKILL Home"
         );
-        return;
+        return false;
     }
-    if let Err(e) = std::fs::remove_dir_all(path) {
-        tracing::warn!(path = %path.display(), error = %e, "reconcile: failed to remove");
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "reconcile: failed to remove");
+            false
+        }
     }
 }
 
@@ -467,8 +474,7 @@ pub(crate) fn remove_plugin_install_path(
         );
         return false;
     }
-    safe_rmtree(&external_plugin_dir(home, marketplace, plugin), home);
-    true
+    safe_rmtree(&external_plugin_dir(home, marketplace, plugin), home)
 }
 
 /// 从 Registry 注销某 marketplace（可选限定单 plugin）的 SKILL / Unregister a marketplace's SKILLs。
@@ -516,6 +522,12 @@ const REASON_SOURCE_UNUSABLE: &str = "marketplace_source_unusable";
 /// 账本+clone 均缺失时仍存在 `installedPlugins` 意图引用（§5.14 remove/re-add 守卫）/ dangling refs。
 pub(crate) const REASON_DANGLING_REFERENCES: &str = "marketplace_dangling_references";
 
+/// 账本缺失 + clone 存在时，clone 的 `origin` 与声明源无法证明同源（#325 rebind fail-closed）。
+const REASON_LEDGER_REBIND_SOURCE_MISMATCH: &str = "marketplace_ledger_rebind_source_mismatch";
+
+/// 账本缺失 + clone 存在时，clone 的 `origin` 不可读（非 git 目录 / git 失败；#325 fail-closed）。
+const REASON_LEDGER_REBIND_UNAVAILABLE: &str = "marketplace_ledger_rebind_unavailable";
+
 /// marketplace source Value → 安全展示值（日志/诊断边界）。
 ///
 /// 只取 `url` 子字段并经 [`git_url_for_display`] 脱敏（userinfo / query / fragment 一律移除）；
@@ -552,6 +564,64 @@ pub(crate) fn marketplace_source_rejection(
     } else {
         None
     }
+}
+
+/// #325：账本缺失但 clone 存在时，以 clone 的实际 `origin` 为权威**显式 rebind** 账本条目。
+///
+/// 仅当声明源与 clone origin 可证明同源（[`compare_marketplace_sources`] == `Same`）才写账本；
+/// origin 不可读或与声明源不一致 → 返回 `Err((稳定 reason, 细节))`，调用方 fail-closed
+/// （不 stage、不写账本、不动 clone/registry）。不触发 fetch/pull。
+async fn rebind_missing_ledger(
+    name: &str,
+    clone_dir: &Path,
+    declared_source: &Value,
+    store: &dyn SkillGovernanceStore,
+    auto_update: bool,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Result<KnownMarketplaceEntry, (&'static str, String)> {
+    let Some(origin) = git_remote_origin(clone_dir, timeout, env).await else {
+        return Err((
+            REASON_LEDGER_REBIND_UNAVAILABLE,
+            "clone origin is unreadable".to_string(),
+        ));
+    };
+    let mut normalized = Map::new();
+    normalized.insert("type".to_string(), Value::String("git".to_string()));
+    normalized.insert("url".to_string(), Value::String(origin));
+    let clone_source = Value::Object(normalized);
+    if let Some(reason) = marketplace_source_rejection(&clone_source, declared_source) {
+        return Err((
+            REASON_LEDGER_REBIND_SOURCE_MISMATCH,
+            format!(
+                "{reason}: clone_origin={} declared={}",
+                source_for_log(&clone_source),
+                source_for_log(declared_source)
+            ),
+        ));
+    }
+    let commit_sha = git_head_sha(clone_dir, timeout, env).await;
+    let install_location = normalize_lexical(clone_dir);
+    store.as_recorder().record_with_baseline(
+        KnownMarketplaceRecord {
+            name,
+            source: &clone_source,
+            install_location: &install_location,
+            commit_sha: commit_sha.as_deref(),
+            auto_update,
+            changed: false,
+        },
+        None,
+    );
+    tracing::info!(
+        marketplace = %name,
+        origin = %source_for_log(&clone_source),
+        "reconcile: rebound missing marketplaces ledger entry from clone origin"
+    );
+    Ok(KnownMarketplaceEntry {
+        source: clone_source,
+        ..KnownMarketplaceEntry::default()
+    })
 }
 
 /// 对账声明的 marketplace 与物化 clone 树（additive-only）/ Reconcile declared vs materialized。
@@ -601,11 +671,50 @@ pub async fn reconcile(
     for (name, decl) in &declared_mps {
         let source = decl.get("source").cloned().unwrap_or(Value::Null);
 
+        let clone_dir = marketplace_skill_dir(home, name, &[]);
+        let present_before = clone_dir.exists();
+        let auto_update = decl
+            .get("autoUpdate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let plugin_filter = enabled_plugin_names_for(name, declared);
+
+        // #325：账本缺失但 clone 存在 → 以 clone 实际 `origin` 为权威显式 rebind（不按声明源静默
+        // 重写）；声明源与 clone origin 不可证明同源 / origin 不可读 → fail-closed（不 stage、不写账本）。
+        let mut record_owned: Option<KnownMarketplaceEntry> = materialized.get(name).cloned();
+        if record_owned.is_none() && present_before {
+            match rebind_missing_ledger(
+                name,
+                &clone_dir,
+                &source,
+                store,
+                auto_update,
+                timeout,
+                options.env,
+            )
+            .await
+            {
+                Ok(entry) => record_owned = Some(entry),
+                Err((reason, detail)) => {
+                    tracing::error!(
+                        marketplace = %name,
+                        reason = reason,
+                        detail = %detail,
+                        declared_source = %source_for_log(&source),
+                        "reconcile: rejected marketplace ledger rebind \
+                         (missing ledger with existing clone; must prove clone origin equals declared source)"
+                    );
+                    report.failed.push(name.clone());
+                    continue;
+                }
+            }
+        }
+        let record = record_owned.as_ref();
+
         // §5.14 / #294：一名一源；声明面换源 MUST 拒绝（validation），MUST NOT 静默覆盖/替换。
         // 守卫在任何 unregister / rmtree / stage / pull 之前；旧注册、旧物化内容与旧能力保持 active。
         // 同源判定与 #272 注册面统一为 `compare_marketplace_sources`；reason 保持 #294 安全语义
         // （见 [`marketplace_source_rejection`]）。
-        let record = materialized.get(name);
         if let Some(reason) = record.and_then(|r| marketplace_source_rejection(&r.source, &source))
         {
             let registered = record.map_or(Value::Null, |r| r.source.clone());
@@ -620,14 +729,7 @@ pub async fn reconcile(
             continue;
         }
 
-        let clone_dir = marketplace_skill_dir(home, name, &[]);
-        let present_before = clone_dir.exists();
-        let auto_update = decl
-            .get("autoUpdate")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let do_refresh = auto_update || options.refresh;
-        let plugin_filter = enabled_plugin_names_for(name, declared);
 
         // #267 / §5.14 remove/re-add 守卫：账本+clone 均缺失（= re-add / 新注册语义）时，若
         // `installedPlugins` 安装意图仍指向该名，MUST 拒绝——否则既有引用会按名称静默重绑到新 source。
@@ -698,6 +800,7 @@ pub async fn reconcile(
                     plugin_filter: Some(&plugin_filter),
                     auto_update,
                     refresh: false,
+                    allow_unguarded_refresh: false,
                     timeout: Some(timeout),
                     env: options.env,
                     recorder: Some(store.as_recorder()),
@@ -786,6 +889,10 @@ pub fn list_orphan_marketplaces(
 /// y/N 确认交 CLI 层（#68）；本函数只**执行**清理（`names` 应为 [`list_orphan_marketplaces`] 的子集，
 /// 经用户确认后传入）。非法名跳过；删除越界守卫见 `safe_rmtree`。**不**触碰 `installed_plugins.json`
 /// （plugin 账本归 [`gc_plugins`]）。返回实际清理的 marketplace 名列表。
+///
+/// #325：clone / 外部树任一未能真正删除（越界/符号链接逃逸/IO 失败）→ **保留** `known_marketplaces`
+/// 条目且**不**注销 SKILL、不计入返回列表（对齐 python `prune_marketplaces`；避免账本/registry 与残留
+/// 磁盘树脱节，重试 remove 可收敛）。SKILL 注销在清空成功之后。
 pub fn prune_marketplaces(
     names: &[String],
     registry: &mut SkillRegistry,
@@ -799,9 +906,19 @@ pub fn prune_marketplaces(
             tracing::warn!(marketplace = %name, "prune: invalid marketplace name, skipped");
             continue;
         }
+        let clone_removed = safe_rmtree(&marketplace_skill_dir(home, name, &[]), home);
+        let ext_removed = safe_rmtree(&ext_root.join(name), home);
+        if !(clone_removed && ext_removed) {
+            // #325：任一删除失败 → 保留账本条目与 Registry（对齐 python），不报告已清理。
+            tracing::error!(
+                marketplace = %name,
+                clone_removed,
+                ext_removed,
+                "prune: marketplace tree removal failed; keeping known_marketplaces entry and skills"
+            );
+            continue;
+        }
         unregister_marketplace_skills(registry, name, None);
-        safe_rmtree(&marketplace_skill_dir(home, name, &[]), home);
-        safe_rmtree(&ext_root.join(name), home);
 
         let drop_name = name.clone();
         store.update_known_marketplaces(&mut |data| {
@@ -1325,12 +1442,12 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("f"), b"x").unwrap();
         // outside 不在 home 内 → 拒删，目录仍在。
-        safe_rmtree(&outside, &home);
+        assert!(!safe_rmtree(&outside, &home), "盘外路径必须返回 false");
         assert!(outside.exists(), "盘外目录不应被删");
 
         let inside = home.join("marketplace").join("acme");
         std::fs::create_dir_all(&inside).unwrap();
-        safe_rmtree(&inside, &home);
+        assert!(safe_rmtree(&inside, &home), "home 内目录应被删");
         assert!(!inside.exists(), "home 内目录应被删");
     }
 
@@ -1484,6 +1601,49 @@ mod tests {
             .load_known_marketplaces()
             .marketplaces
             .contains_key("acme"));
+    }
+
+    /// #325：删除失败（符号链接逃逸被拒删）→ 保留账本条目、不报告已清理。
+    #[cfg(unix)]
+    #[test]
+    fn prune_keeps_ledger_when_delete_fails() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"x").unwrap();
+        let mp_root = home.join("marketplace");
+        std::fs::create_dir_all(&mp_root).unwrap();
+        let clone_dir = marketplace_skill_dir(&home, "acme", &[]);
+        symlink(&outside, &clone_dir).unwrap();
+
+        let store = MemStore::default();
+        store.record(KnownMarketplaceRecord {
+            name: "acme",
+            source: &serde_json::json!({"type": "git", "url": "u"}),
+            install_location: &clone_dir,
+            commit_sha: None,
+            auto_update: false,
+            changed: false,
+        });
+        let mut reg = SkillRegistry::new();
+        reg.register(mp_ref("p:s", "acme", &home));
+
+        let removed = prune_marketplaces(&["acme".to_string()], &mut reg, &home, &store);
+        assert!(removed.is_empty(), "删除失败不得报告已清理: {removed:?}");
+        assert!(
+            store
+                .load_known_marketplaces()
+                .marketplaces
+                .contains_key("acme"),
+            "删除失败必须保留账本条目"
+        );
+        assert!(
+            reg.contains("p:s"),
+            "删除失败不得注销 SKILL（对齐 python：清空成功后才注销）"
+        );
+        assert!(outside.join("keep").exists(), "盘外目标不得被删");
     }
 
     // ---- 孤儿 plugin：list + gc（含 bundled MCP teardown）---------------------
@@ -1718,6 +1878,119 @@ mod tests {
         assert_eq!(r2.up_to_date, vec!["acme".to_string()]);
         assert!(r2.installed.is_empty() && r2.updated.is_empty());
         assert_eq!(r2.registered_skills, vec!["audit:code-review".to_string()]);
+    }
+
+    /// #325：账本缺失 + clone 存在 → 以 clone 实际 `origin` 为权威显式 rebind（不是按声明源静默重写）。
+    #[tokio::test]
+    async fn reconcile_rebinds_missing_ledger_from_clone_origin() {
+        let tmp = TempDir::new().unwrap();
+        let repo = make_marketplace_repo(tmp.path(), "review code");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let url = format!("file://{}", repo.display());
+        let clone_dir = marketplace_skill_dir(&home, "acme", &[]);
+        std::fs::create_dir_all(clone_dir.parent().unwrap()).unwrap();
+        git(&["clone", "-q", &url, clone_dir.to_str().unwrap()], &home);
+        let head_before = git_head(&clone_dir);
+        let d = declared(serde_json::json!({
+            "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url}}},
+            "enabledPlugins": {"audit@acme": true}
+        }));
+        let store = MemStore::default();
+        let mut reg = SkillRegistry::new();
+        let (logs, subscriber) = capture_subscriber();
+        let r = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default())
+            .with_subscriber(subscriber)
+            .await;
+
+        assert_eq!(r.up_to_date, vec!["acme".to_string()], "{r:?}");
+        assert!(r.failed.is_empty(), "{r:?}");
+        let known = store.load_known_marketplaces();
+        let entry = known
+            .marketplaces
+            .get("acme")
+            .expect("rebind 必须显式写入账本条目");
+        assert_eq!(
+            entry.source,
+            serde_json::json!({"type": "git", "url": url}),
+            "账本源必须来自 clone origin"
+        );
+        assert!(reg.contains("audit:code-review"));
+        assert_eq!(
+            git_head(&clone_dir),
+            head_before,
+            "rebind 不得 fetch/改写既有 clone"
+        );
+        assert!(
+            logs.contents().contains("rebound"),
+            "rebind 必须有显式诊断: {}",
+            logs.contents()
+        );
+    }
+
+    /// #325：账本缺失 + clone 存在，但声明源与 clone origin 不一致 → fail-closed（不 staging、不写账本）。
+    #[tokio::test]
+    async fn reconcile_rejects_rebind_when_declared_source_differs() {
+        let tmp = TempDir::new().unwrap();
+        let repo_a = make_marketplace_repo(&tmp.path().join("a"), "from A");
+        let repo_b = make_marketplace_repo(&tmp.path().join("b"), "from B");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let url_a = format!("file://{}", repo_a.display());
+        let url_b = format!("file://{}", repo_b.display());
+        let clone_dir = marketplace_skill_dir(&home, "acme", &[]);
+        std::fs::create_dir_all(clone_dir.parent().unwrap()).unwrap();
+        git(&["clone", "-q", &url_a, clone_dir.to_str().unwrap()], &home);
+        std::fs::write(clone_dir.join("SENTINEL-CLONE"), b"keep").unwrap();
+        let d = declared(serde_json::json!({
+            "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url_b}}},
+            "enabledPlugins": {"audit@acme": true}
+        }));
+        let store = MemStore::default();
+        let mut reg = SkillRegistry::new();
+
+        let r = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default()).await;
+        assert_eq!(r.failed, vec!["acme".to_string()], "{r:?}");
+        assert!(
+            r.installed.is_empty() && r.updated.is_empty() && r.up_to_date.is_empty(),
+            "拒绝不得落入其它桶: {r:?}"
+        );
+        assert!(
+            store.load_known_marketplaces().marketplaces.is_empty(),
+            "声明源与 clone origin 不一致时不得写账本"
+        );
+        assert!(!reg.contains("audit:code-review"));
+        assert!(
+            clone_dir.join("SENTINEL-CLONE").exists(),
+            "不得触碰既有 clone"
+        );
+    }
+
+    /// #325：账本缺失 + clone 存在但 origin 不可读（非 git 目录）→ fail-closed，不得按声明源重写账本。
+    #[tokio::test]
+    async fn reconcile_rejects_rebind_when_clone_origin_unreadable() {
+        let tmp = TempDir::new().unwrap();
+        let repo = make_marketplace_repo(tmp.path(), "review code");
+        let home = tmp.path().join("home");
+        let clone_dir = marketplace_skill_dir(&home, "acme", &[]);
+        std::fs::create_dir_all(&clone_dir).unwrap();
+        std::fs::write(clone_dir.join("NOT-A-GIT-REPO"), b"x").unwrap();
+        let url = format!("file://{}", repo.display());
+        let d = declared(serde_json::json!({
+            "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url}}},
+            "enabledPlugins": {"audit@acme": true}
+        }));
+        let store = MemStore::default();
+        let mut reg = SkillRegistry::new();
+
+        let r = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default()).await;
+        assert_eq!(r.failed, vec!["acme".to_string()], "{r:?}");
+        assert!(
+            store.load_known_marketplaces().marketplaces.is_empty(),
+            "origin 不可读时不得写账本"
+        );
+        assert!(!reg.contains("audit:code-review"));
+        assert!(clone_dir.exists(), "不得触碰既有目录");
     }
 
     #[tokio::test]
@@ -2886,7 +3159,7 @@ mod tests {
         let evil = mp.join("evil");
         symlink(&outside, &evil).unwrap();
 
-        safe_rmtree(&evil, &home);
+        assert!(!safe_rmtree(&evil, &home), "符号链接逃逸必须返回 false");
         assert!(outside.join("keep").exists(), "符号链接逃逸目标不应被删");
         assert!(outside.exists());
     }

@@ -3541,6 +3541,7 @@ mod tests {
             &home,
             MarketplaceStageOptions {
                 refresh: true,
+                allow_unguarded_refresh: true,
                 env: Some(&env),
                 ..Default::default()
             },
@@ -3558,6 +3559,43 @@ mod tests {
         assert!(
             !skills.iter().any(|s| s.starts_with("audit:")),
             "缺失子树不应注册技能: {skills:?}"
+        );
+    }
+
+    /// #325：低层 `refresh=true` 在 clone 已存在时必须显式 opt-in；否则拒绝原地 pull。
+    #[tokio::test]
+    async fn stage_refresh_without_optin_refuses_in_place_pull_325() {
+        let tmp = TempDir::new().unwrap();
+        let (home, env, source) = setup_installed_catalog(&tmp, false).await;
+        let catalog = home.join("marketplace/acme");
+        let head_before = git_head(&catalog);
+        let src_repo = tmp.path().join("repo");
+        fs::write(src_repo.join("UPSTREAM_CHANGELOG.md"), "advance\n").unwrap();
+        git(&["add", "-A"], &src_repo);
+        git(&["commit", "-qm", "upstream advance"], &src_repo);
+        assert_ne!(head_before, git_head(&src_repo), "夹具应制造上游新提交");
+
+        let mut reg = SkillRegistry::new();
+        let skills = stage_marketplace_skills(
+            "acme",
+            &source,
+            &mut reg,
+            &home,
+            MarketplaceStageOptions {
+                refresh: true,
+                env: Some(&env),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            skills.is_empty(),
+            "无 opt-in 的 refresh=true 必须被拒绝: {skills:?}"
+        );
+        assert_eq!(
+            git_head(&catalog),
+            head_before,
+            "守卫拒绝后不得执行原地 git pull"
         );
     }
 
@@ -3739,6 +3777,7 @@ mod tests {
             &home,
             MarketplaceStageOptions {
                 refresh: true,
+                allow_unguarded_refresh: true,
                 ..Default::default()
             },
         )
@@ -4738,6 +4777,7 @@ mod tests {
             &home,
             MarketplaceStageOptions {
                 refresh: true,
+                allow_unguarded_refresh: true,
                 ..Default::default()
             },
         )
