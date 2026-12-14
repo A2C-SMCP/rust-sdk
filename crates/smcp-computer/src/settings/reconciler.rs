@@ -1533,6 +1533,7 @@ pub async fn reconcile(
                         failure: staged.failure,
                         failure_class: staged.failure_class,
                         advisory: decision.advisory,
+                        applied_baseline: decision.applied_baseline,
                         commit_sha: staged.commit_sha,
                     }
                 }

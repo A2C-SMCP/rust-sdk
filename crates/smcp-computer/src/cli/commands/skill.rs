@@ -31,9 +31,9 @@ use crate::settings::store::{
     installed_marketplace_order_from_installed, load_installed_plugins_intent,
     load_known_marketplaces,
 };
+use crate::skills::staging::{stage_marketplace_offline_or_clone_guarded, DEFAULT_GIT_TIMEOUT};
 use crate::skills::{
-    stage_marketplace_skills, stage_user_skills, MarketplaceStageOptions, SkillRegistry,
-    SOURCE_MARKETPLACE, SOURCE_MCP, SOURCE_USER,
+    stage_user_skills, SkillRegistry, SOURCE_MARKETPLACE, SOURCE_MCP, SOURCE_USER,
 };
 
 /// 取 `A2CSkillRef.source` 的来源段（`marketplace:<mp>` → `marketplace`）/ source-kind segment。
@@ -246,21 +246,30 @@ pub(crate) async fn rebuild_registry_with_context(
             .get("autoUpdate")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        stage_marketplace_skills(
+        // #326 五轮：已存在 clone 离线校验复用；缺失/不合法走 guarded refresh_marketplace_clone
+        // （baseline/清单名校验 + staged swap），绝不走 unguarded 直 clone。失败回滚/诊断可见。
+        let snapshot = registry.clone();
+        let outcome = stage_marketplace_offline_or_clone_guarded(
             name,
             &rec.source,
+            rec.manifest_name_baseline.as_deref(),
+            auto_update,
             &mut registry,
             home,
-            MarketplaceStageOptions {
-                plugin_filter: Some(&filter),
-                auto_update,
-                refresh: false,
-                timeout: None,
-                env,
-                recorder: None,
-            },
+            &filter,
+            DEFAULT_GIT_TIMEOUT,
+            env,
+            None,
         )
         .await;
+        if let Some(failure) = &outcome.failure {
+            registry = snapshot;
+            diagnostics.push(format!("marketplace {name:?}: {failure}"));
+            continue;
+        }
+        if let Some((_, message)) = &outcome.advisory {
+            diagnostics.push(message.clone());
+        }
     }
     stage_user_skills(&mut registry, home);
     RebuiltRegistryContext {
@@ -274,6 +283,7 @@ pub(crate) async fn rebuild_registry_with_context(
 mod tests {
     use super::*;
     use crate::settings::store::{update_installed_plugins_intent, update_known_marketplaces};
+    use crate::skills::{stage_marketplace_skills, MarketplaceStageOptions};
     use smcp::A2CSkillRef;
 
     fn skill_ref(name: &str, source: &str) -> A2CSkillRef {
@@ -987,5 +997,72 @@ mod tests {
         assert!(registry.is_empty());
         assert_eq!(std::fs::read(&ledger_path).unwrap(), corrupt);
         assert!(!intent_path.exists());
+    }
+
+    /// #326 五轮：rebuild 缺失 catalog 分支必须走 guarded refresh（baseline 改名拒绝、零写/零注册），
+    /// 不得先 unguarded clone 绕过 ensure。
+    #[tokio::test]
+    async fn rebuild_registry_missing_catalog_guarded_rejects_manifest_rename_326() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let env = isolated_env(home);
+        let repo = home.join("repo");
+        let url = build_marketplace_repo_with_plugins(&repo, "acme", &[("beta", "b")]);
+        let manifest = repo.join(".tfrobot-plugin/marketplace.json");
+        let renamed = std::fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("\"acme\"", "\"acme-v2\"");
+        std::fs::write(&manifest, renamed).unwrap();
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "rename"], &repo);
+        update_known_marketplaces(
+            move |f| {
+                f.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::reconciler::KnownMarketplaceEntry {
+                        manifest_name_baseline: Some("acme".to_string()),
+                        source: json!({"type": "git", "url": url}),
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        update_installed_plugins_intent(
+            |f| {
+                f.account.installed_plugins.insert("beta@acme".to_string());
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        write_enabled_plugins(&env, &[("beta@acme", true)]);
+        let known_path = crate::settings::store::known_marketplaces_path(Some(home), Some(&env));
+        let intent_path =
+            crate::settings::store::installed_plugins_intent_path(Some(home), Some(&env));
+        let settings_path = crate::settings::scope::user_settings_path(Some(&env));
+        let known_before = std::fs::read(&known_path).unwrap();
+        let intent_before = std::fs::read(&intent_path).unwrap();
+        let settings_before = std::fs::read(&settings_path).unwrap();
+
+        let rebuilt = rebuild_registry_with_context(home, Some(&env), None, Some(home)).await;
+        assert!(rebuilt.registry.is_empty(), "改名拒绝不得注册任何技能");
+        assert!(
+            !home.join("marketplace/acme").exists(),
+            "改名拒绝不得留下 clone"
+        );
+        assert!(
+            rebuilt
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("manifest name changed")),
+            "须返回可见诊断: {:?}",
+            rebuilt.diagnostics
+        );
+        assert_eq!(std::fs::read(&known_path).unwrap(), known_before);
+        assert_eq!(std::fs::read(&intent_path).unwrap(), intent_before);
+        assert_eq!(std::fs::read(&settings_path).unwrap(), settings_before);
     }
 }

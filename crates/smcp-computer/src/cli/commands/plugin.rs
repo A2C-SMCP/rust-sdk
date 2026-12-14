@@ -722,9 +722,10 @@ pub(crate) fn plugin_info_with_enabled(
     EXIT_OK
 }
 
-/// #325 六次复审 🟡9：gc 严格预读（ledger + intent）——损坏状态返回用户错（已打印），不触发 loose
-/// recovery 的 `.corrupt` 备份/改名/空写。文件式 store 的 strict 读；CLI 一次性分发在迁移/registry 重建
-/// 之前先调用本函数，确保预读先于任何 loose 读取。
+/// #325 六次复审 🟡9 / #326 五轮：plugin 命令严格预读（ledger + intent + known）——损坏状态返回用户错
+/// （已打印），不触发 loose recovery 的 `.corrupt` 备份/改名/空写。文件式 store 的 strict 读；CLI 一次性
+/// 分发与 REPL `dispatch_plugin` 在迁移/registry 重建/handler 之前对所有 plugin 子命令调用本函数，
+/// 确保预读先于任何 loose 读取。
 pub(crate) fn plugin_gc_strict_preflight(
     home: &Path,
     env: Option<&EnvMap>,

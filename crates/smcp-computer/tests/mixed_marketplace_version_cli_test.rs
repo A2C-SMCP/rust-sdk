@@ -14,6 +14,11 @@ mod cli_binary;
 use cli_binary::{
     build_relative_source_repo_with_plugins, git, json_stdout, run_binary, run_binary_in_dir,
 };
+use smcp_computer::settings::store::{
+    installed_plugins_intent_path, known_marketplaces_path, update_installed_plugins_intent,
+    update_known_marketplaces,
+};
+use smcp_computer::settings::KnownMarketplaceEntry;
 
 fn assert_ok(output: &Output, what: &str) {
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -610,10 +615,33 @@ fn cli_skill_list_malformed_settings_diagnostics_326() {
         if args[0] == "skill" {
             assert!(skill_rows(&out).is_empty());
         }
+        if args[0] == "plugin" && args[1] == "list" {
+            assert!(
+                skill_rows(&out).is_empty(),
+                "{args:?}: corrupt settings 下 plugin list 输出空数组"
+            );
+        }
         if args[0] == "plugin" && args[1] == "info" {
             assert_eq!(json_stdout(&out)["enabled"], false);
         }
     }
+    // corrupt settings 下 skill info（可见技能为空）也须有且仅有一次诊断。
+    let out = run_binary(
+        home,
+        &skill_home,
+        &["skill", "info", "alpha:code-review", "--json"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "corrupt settings 下 skill 不可见应 unknown exit 1"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        settings_diagnostic_line_count(&stderr),
+        1,
+        "skill info corrupt JSON 诊断必须恰好出现一次; stderr={stderr}"
+    );
 }
 
 #[test]
@@ -1093,4 +1121,270 @@ fn cli_skill_list_corrupt_legacy_ledger_strict_reads_without_backup_or_marker_32
             .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
         "不得产生 .corrupt-*.bak 备份: {files:?}"
     );
+}
+
+#[test]
+fn cli_plugin_install_missing_catalog_baseline_rename_rejects_zero_write_326() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let skill_home = home.join("skill-home");
+    fs::create_dir_all(&skill_home).unwrap();
+    let repo = home.join("acme-src");
+    let url = build_relative_source_repo_with_plugins(
+        &repo,
+        "acme",
+        &[("alpha", "from alpha"), ("beta", "from beta")],
+    );
+    add_marketplace(home, &skill_home, &url, "acme");
+    let out = run_binary(
+        home,
+        &skill_home,
+        &["plugin", "install", "beta@acme", "--json"],
+    );
+    assert_ok(&out, "install beta@acme");
+    set_enabled_plugins(home, &[("beta@acme", true)]);
+
+    let known = known_marketplaces_path(Some(&skill_home), None);
+    let ledger = skill_home.join("installed_plugins.json");
+    let intent = installed_plugins_intent_path(Some(&skill_home), None);
+    let settings = home.join("xdg-config/a2c/settings.json");
+    let before: Vec<(std::path::PathBuf, Vec<u8>)> = [&known, &ledger, &intent, &settings]
+        .iter()
+        .map(|p| ((*p).clone(), fs::read(p).unwrap()))
+        .collect();
+
+    // 上游清单改名（baseline=acme 应拒绝）+ 本地 catalog 被删 + 已启用 sibling beta@acme。
+    let manifest = repo.join(".tfrobot-plugin/marketplace.json");
+    let renamed = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("\"acme\"", "\"acme-v2\"");
+    fs::write(&manifest, renamed).unwrap();
+    git(&["add", "-A"], &repo);
+    git(&["commit", "-qm", "rename"], &repo);
+    let catalog = skill_home.join("marketplace/acme");
+    fs::remove_dir_all(&catalog).unwrap();
+
+    let out = run_binary(
+        home,
+        &skill_home,
+        &["plugin", "install", "alpha@acme", "--json"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "baseline 改名必须拒绝: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = json_stdout(&out);
+    let msg = err["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("manifest name changed"),
+        "错误须暴露清单改名拒绝: {err}"
+    );
+    assert!(
+        !catalog.exists(),
+        "guarded clone 拒绝不得留下 unguarded clone/catalog"
+    );
+    for (p, b) in &before {
+        assert_eq!(&fs::read(p).unwrap(), b, "拒绝必须零写（{}）", p.display());
+    }
+    let staging = skill_home.join("marketplace/.staging");
+    assert!(
+        !staging.exists() || fs::read_dir(&staging).unwrap().next().is_none(),
+        "不得遗留 .staging"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_plugin_install_catalog_symlink_guard_rejects_zero_write_326() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let skill_home = home.join("skill-home");
+    fs::create_dir_all(&skill_home).unwrap();
+    let repo = home.join("acme-src");
+    let url = build_relative_source_repo_with_plugins(&repo, "acme", &[("alpha", "from alpha")]);
+    add_marketplace(home, &skill_home, &url, "acme");
+    let catalog = skill_home.join("marketplace/acme");
+    let outside = home.join("outside-acme");
+    fs::rename(&catalog, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &catalog).unwrap();
+    let outside_manifest = outside.join(".tfrobot-plugin/marketplace.json");
+    let outside_before = fs::read(&outside_manifest).unwrap();
+    let known = known_marketplaces_path(Some(&skill_home), None);
+    let intent = installed_plugins_intent_path(Some(&skill_home), None);
+    let known_before = fs::read(&known).unwrap();
+    let intent_before = fs::read(&intent).ok();
+
+    let out = run_binary(
+        home,
+        &skill_home,
+        &["plugin", "install", "alpha@acme", "--json"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "symlink catalog 必须拒绝: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = json_stdout(&out);
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("escapes SKILL Home or is symlink"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&outside_manifest).unwrap(), outside_before);
+    assert_eq!(fs::read(&known).unwrap(), known_before);
+    assert_eq!(fs::read(&intent).ok(), intent_before);
+    assert!(
+        !skill_home.join("installed_plugins.json").exists(),
+        "拒绝不得写账本"
+    );
+}
+
+#[test]
+fn cli_plugin_install_missing_catalog_offline_failure_visible_zero_write_326() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let skill_home = home.join("skill-home");
+    fs::create_dir_all(&skill_home).unwrap();
+    update_known_marketplaces(
+        |f| {
+            f.account.marketplaces.insert(
+                "acme".to_string(),
+                KnownMarketplaceEntry {
+                    manifest_name_baseline: Some("acme".to_string()),
+                    source: json!({"type": "git", "url": "file:///definitely/missing/t326-offline"}),
+                    extra: serde_json::Map::new(),
+                },
+            );
+        },
+        Some(&skill_home),
+        None,
+    )
+    .unwrap();
+    update_installed_plugins_intent(|_| {}, Some(&skill_home), None).unwrap();
+    let known = known_marketplaces_path(Some(&skill_home), None);
+    let intent = installed_plugins_intent_path(Some(&skill_home), None);
+    let known_before = fs::read(&known).unwrap();
+    let intent_before = fs::read(&intent).unwrap();
+
+    let out = run_binary(
+        home,
+        &skill_home,
+        &["plugin", "install", "alpha@acme", "--json"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "离线 clone 失败必须可见: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = json_stdout(&out);
+    let msg = err["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("catalog ensure failed") && msg.contains("clone/refresh failed"),
+        "离线失败错误须可见: {err}"
+    );
+    assert!(!skill_home.join("marketplace/acme").exists());
+    assert_eq!(fs::read(&known).unwrap(), known_before);
+    assert_eq!(fs::read(&intent).unwrap(), intent_before);
+    assert!(!skill_home.join("installed_plugins.json").exists());
+}
+
+#[test]
+fn cli_plugin_commands_corrupt_legacy_ledger_strict_then_retry_326() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let skill_home = home.join("skill-home");
+    fs::create_dir_all(&skill_home).unwrap();
+    let url = build_relative_source_repo_with_plugins(
+        &home.join("mp-a-src"),
+        "mp-a",
+        &[("alpha", "legacy content")],
+    );
+    add_marketplace(home, &skill_home, &url, "mp-a");
+    let ledger = skill_home.join("installed_plugins.json");
+    let intent = installed_plugins_intent_path(Some(&skill_home), None);
+    let _ = fs::remove_file(&intent);
+    let corrupt = b"{ definitely not valid json";
+    fs::write(&ledger, corrupt).unwrap();
+    let known = known_marketplaces_path(Some(&skill_home), None);
+    let known_before = fs::read(&known).unwrap();
+
+    for args in [
+        vec!["plugin", "list", "--json"],
+        vec!["plugin", "info", "alpha@mp-a", "--json"],
+        vec!["plugin", "install", "alpha@mp-a", "--json"],
+        vec!["plugin", "enable", "alpha@mp-a", "--json"],
+        vec!["plugin", "disable", "alpha@mp-a", "--json"],
+        vec!["plugin", "uninstall", "alpha@mp-a", "--json"],
+        vec!["plugin", "gc", "--json"],
+    ] {
+        let out = run_binary(home, &skill_home, &args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?} 损坏 legacy 账本应统一用户错退出: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = json_stdout(&out);
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("installed_plugins.json strictly"),
+            "{args:?}: {err}"
+        );
+        assert_eq!(
+            fs::read(&ledger).unwrap(),
+            corrupt,
+            "{args:?}: 损坏 legacy 账本必须逐字节不变"
+        );
+        assert!(!intent.exists(), "{args:?}: 不得写空 intent 标记");
+        assert_eq!(fs::read(&known).unwrap(), known_before, "{args:?}");
+        let names: Vec<String> = fs::read_dir(&skill_home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+            "{args:?}: 不得产生 .corrupt-*.bak 备份: {names:?}"
+        );
+    }
+
+    // 修复 legacy 账本后重试：plugin/skill 命令可正常迁移并展示 legacy 插件。
+    let legacy = json!({
+        "version": 1,
+        "plugins": {
+            "alpha@mp-a": [{
+                "installPath": skill_home.join("marketplace/mp-a/plugins/alpha").display().to_string(),
+                "mcpServers": [],
+                "scope": "user"
+            }]
+        }
+    });
+    fs::write(&ledger, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+    let out = run_binary(home, &skill_home, &["plugin", "list", "--json"]);
+    assert_ok(&out, "plugin list retry after ledger fixed");
+    let rows = skill_rows(&out);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["id"], "alpha@mp-a", "{rows:?}");
+    assert_eq!(rows[0]["enabled"], true, "{rows:?}");
+    assert!(intent.exists(), "修复后重试迁移须落 intent");
+
+    let out = run_binary(home, &skill_home, &["skill", "list", "--json"]);
+    assert_ok(&out, "skill list after retry migration");
+    let rows = skill_rows(&out);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["name"], "alpha:code-review", "{rows:?}");
 }

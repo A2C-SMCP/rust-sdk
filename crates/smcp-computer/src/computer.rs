@@ -3223,25 +3223,39 @@ impl<S: Session> Computer<S> {
         // （降级：迁移失败不阻断 boot，下次 boot 重试）。#121：settings 写目标经 **本实例** `config_env` 解析
         // （与紧随其后的 `reconcile_governance` 读**同源**）——注入实例上下文时，enabledPlugins 迁移写**本实例**
         // User settings，**绝不**误写宿主 `~/.config/.../settings.json`（守 #121 不变量：未注入 → None → ambient）。
-        if let Err(e) = crate::settings::installer::migrate_ledger_to_intent_once(
+        let migration_ok = match crate::settings::installer::migrate_ledger_to_intent_once(
             &self.skill_home(),
             self.config_env(),
         ) {
-            warn!(error = %e, "governance boot: v0.3.0 ledger→intent migration failed (non-blocking)");
-        }
-        // #139：丢弃旧格式 `bundledMcpServers`（display-name 数组）——每条发 WARN、不做 name→id 映射；依赖集
-        // 由紧随其后的 `reconcile_governance` 从 installedPlugins 意图重建。非幂等风险：无（无旧键 → 0 且不写盘）。
-        let discarded = crate::settings::installer::discard_legacy_bundled_mcp_servers(
-            &self.skill_home(),
-            self.config_env(),
-        );
-        if discarded > 0 {
-            info!(
-                records = discarded,
-                "governance boot: discarded legacy 'bundledMcpServers' ledger fields (#139); rebuilding from intent"
+            Ok(_) => true,
+            Err(e) => {
+                warn!(error = %e, "governance boot: v0.3.0 ledger→intent migration failed (non-blocking)");
+                false
+            }
+        };
+        let recovery = if migration_ok {
+            // #139：丢弃旧格式 `bundledMcpServers`（display-name 数组）——每条发 WARN、不做 name→id 映射；依赖集
+            // 由紧随其后的 `reconcile_governance` 从 installedPlugins 意图重建。非幂等风险：无（无旧键 → 0 且不写盘）。
+            let discarded = crate::settings::installer::discard_legacy_bundled_mcp_servers(
+                &self.skill_home(),
+                self.config_env(),
             );
-        }
-        let recovery = self.reconcile_governance(None, None).await;
+            if discarded > 0 {
+                info!(
+                    records = discarded,
+                    "governance boot: discarded legacy 'bundledMcpServers' ledger fields (#139); rebuilding from intent"
+                );
+            }
+            self.reconcile_governance(None, None).await
+        } else {
+            // #326 五轮：迁移失败（如损坏/不可写 legacy 账本）后不得继续 loose 读账本（legacy cleanup /
+            // recovery 会改名备份或写空 intent，永久跳过迁移）。跳过本轮治理恢复，保持盘上字节不变；
+            // 下次启动（修复/可写后）重试迁移。
+            warn!(
+                "governance boot: skipping legacy ledger cleanup and governance recovery after migration failure (non-blocking; ledger left untouched for retry)"
+            );
+            crate::settings::recovery::GovernanceRecoveryReport::default()
+        };
         if !recovery.restored_plugins.is_empty()
             || !recovery.failed_marketplaces.is_empty()
             || !recovery.marketplace_source_conflicts.is_empty()
@@ -15271,5 +15285,70 @@ mod tests {
             "零副作用锁失败不得标脏"
         );
         assert_eq!(computer3.config_revision(), rev3, "零副作用锁失败不得广播");
+    }
+
+    /// #326 五轮：boot_up 严格迁移失败（损坏 legacy 账本）后不得继续 loose 读账本（legacy cleanup /
+    /// recovery 会改名 `.corrupt-*.bak` 或写空 intent 标记）；账本逐字节不变、无备份、无空 intent，
+    /// 修复后下次 boot 可重试迁移。
+    #[tokio::test]
+    async fn boot_up_corrupt_legacy_ledger_left_untouched_and_retryable_326() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("skill-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ledger = crate::settings::store::installed_plugins_path(Some(&home), None);
+        let intent = crate::settings::store::installed_plugins_intent_path(Some(&home), None);
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&ledger, corrupt).unwrap();
+        let computer = Computer::new(
+            "c326boot",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_blob_cache_root(tmp.path().join("blob"))
+        .with_config_dir(tmp.path().join("config"))
+        .with_config_env(EnvMap::new());
+        computer.boot_up().await.unwrap();
+        assert_eq!(
+            std::fs::read(&ledger).unwrap(),
+            corrupt,
+            "损坏 legacy 账本必须逐字节不变（不得 loose 改名/备份）"
+        );
+        assert!(!intent.exists(), "迁移失败不得写空 intent 标记");
+        let names: Vec<String> = std::fs::read_dir(&home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+            "不得产生 .corrupt-*.bak 备份: {names:?}"
+        );
+        computer.shutdown().await.unwrap();
+
+        // 修复账本后下次 boot 重试迁移成功（空账本落空 intent 标记）。
+        let valid_empty = b"{\"version\":1,\"plugins\":{}}";
+        std::fs::write(&ledger, valid_empty).unwrap();
+        let computer2 = Computer::new(
+            "c326boot2",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_blob_cache_root(tmp.path().join("blob2"))
+        .with_config_dir(tmp.path().join("config2"))
+        .with_config_env(EnvMap::new());
+        computer2.boot_up().await.unwrap();
+        assert!(intent.exists(), "修复账本后重试迁移应落 intent 标记");
+        assert_eq!(std::fs::read(&ledger).unwrap(), valid_empty);
+        computer2.shutdown().await.unwrap();
     }
 }

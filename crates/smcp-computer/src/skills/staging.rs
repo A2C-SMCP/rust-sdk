@@ -1522,6 +1522,7 @@ pub(crate) async fn locate_plugin_root(
         timeout,
         env,
         &mut tx,
+        true,
     )
     .await;
     match &result {
@@ -1598,6 +1599,7 @@ pub(crate) async fn locate_plugin_root_tx(
     timeout: Duration,
     env: Option<&EnvMap>,
     tx: &mut ExternalPluginTx,
+    allow_network_clone: bool,
 ) -> Result<(PathBuf, Option<String>), SkillStagingError> {
     // #325 五次复审 🔴4：catalog 路径先过共享边界守卫（catalog 自身/中间段 symlink/逃逸 → fail-closed，
     // 在任何读清单/plugin root 之前）。
@@ -1662,6 +1664,11 @@ pub(crate) async fn locate_plugin_root_tx(
                 .await
             {
                 Some(head) => Some(head),
+                None if !allow_network_clone => {
+                    return Err(SkillStagingError::new(
+                        "external plugin tree missing or unusable; offline mode does not clone",
+                    ));
+                }
                 None => {
                     // #325 七次复审 🔴1：外部树替换纳入事务——先把旧目录移入 guarded 备份（不存在则记新建），
                     // 全部 plugin 成功后由外层 commit 丢弃备份；失败由调用方 rollback 还原/删除。
@@ -1765,6 +1772,7 @@ async fn stage_one_plugin(
         timeout,
         env,
         tx,
+        true,
     )
     .await?;
     let plugin_manifest = read_plugin_metadata_checked(&plugin_root).map_err(|e| {
@@ -2319,6 +2327,8 @@ pub(crate) struct MarketplaceStageOutcome {
     pub failure_class: Option<MarketplaceFailureClass>,
     /// 成功路径的 legacy advisory（类别 + 已可安全展示的文案）。
     pub advisory: Option<(ManifestAdvisory, String)>,
+    /// 本次校验/物化绑定的清单名 baseline（`None` = 不写/保留既有；供调用方决定是否 pin）/#326。
+    pub applied_baseline: Option<String>,
     /// 本次校验/物化绑定的 commit sha（ff=validated sha / swap=after_sha / 同 commit=当前 HEAD；
     /// 供 rebind 落账前重验「当前 HEAD 仍是本次提交的 commit」，拒绝并发 HEAD 前进）。
     pub commit_sha: Option<String>,
@@ -4077,6 +4087,7 @@ pub(crate) async fn refresh_marketplace_clone(
         let failure_class = staged.failure_class;
         let advisory = copy.advisory.clone();
         let commit_sha = copy.commit_sha.clone();
+        let applied_baseline = copy.applied_baseline.clone();
         // #325 六次复审 🔴5：物化失败必须回滚工作副本（swap 还原旧树 / ff reset HEAD）并恢复
         // registry 快照；不得先 discard_trash 删除旧 clone。
         if let Err(rollback_err) = copy.rollback(timeout, env).await {
@@ -4093,11 +4104,13 @@ pub(crate) async fn refresh_marketplace_clone(
             failure: Some(failure),
             failure_class,
             advisory,
+            applied_baseline,
             commit_sha,
         };
     }
     let advisory = copy.advisory.clone();
     let commit_sha = copy.commit_sha.clone();
+    let applied_baseline = copy.applied_baseline.clone();
     let changed = copy.changed;
     copy.discard_trash();
     MarketplaceStageOutcome {
@@ -4106,8 +4119,99 @@ pub(crate) async fn refresh_marketplace_clone(
         failure: None,
         failure_class: None,
         advisory,
+        applied_baseline,
         commit_sha,
     }
+}
+
+/// #326 五轮：rebuild/recovery 的 marketplace stage 统一入口——**已存在 clone 走离线校验复用；
+/// 缺失（或离线校验不合法/非 git root）走 guarded [`refresh_marketplace_clone`]**（baseline/§5.14 清单名
+/// 校验 + staged swap；绝不走 unguarded `stage_marketplace_skills` 的直 clone）。失败结构化返回，registry
+/// 由调用方/refresh 恢复快照；不注册任何内容前失败。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stage_marketplace_offline_or_clone_guarded(
+    name: &str,
+    source: &Value,
+    baseline: Option<&str>,
+    auto_update: bool,
+    registry: &mut SkillRegistry,
+    home: &Path,
+    plugin_filter: &HashSet<String>,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+    recorder: Option<&dyn KnownMarketplaceRecorder>,
+) -> MarketplaceStageOutcome {
+    let clone_dir = marketplace_skill_dir(home, name, &[]);
+    if clone_dir.exists() {
+        // 既有 clone：离线清单/baseline + git 根校验；不合法 fail-closed（不触网、不改写），
+        // 只有缺失 clone 才走 guarded refresh_marketplace_clone（#326 五轮）。
+        let decision =
+            match validate_marketplace_manifest_for_offline_reuse(name, baseline, &clone_dir, home)
+            {
+                Ok(decision) => decision,
+                Err(failure) => {
+                    tracing::error!(
+                        marketplace = name,
+                        error = %failure,
+                        "offline marketplace reuse rejected (manifest/baseline/path); fail-closed"
+                    );
+                    return MarketplaceStageOutcome {
+                        failure: Some(failure),
+                        ..MarketplaceStageOutcome::default()
+                    };
+                }
+            };
+        if !is_git_repo_root(&clone_dir, timeout, env).await {
+            tracing::error!(
+                marketplace = name,
+                "existing marketplace catalog is not a git repository root; fail-closed"
+            );
+            return MarketplaceStageOutcome {
+                failure: Some(MarketplaceStageError::WorkDirIo {
+                    marketplace: name.to_string(),
+                }),
+                ..MarketplaceStageOutcome::default()
+            };
+        }
+        let staged = stage_marketplace_skills_checked(
+            name,
+            source,
+            registry,
+            home,
+            MarketplaceStageOptions {
+                plugin_filter: Some(plugin_filter),
+                auto_update,
+                refresh: false,
+                timeout: Some(timeout),
+                env,
+                recorder,
+            },
+        )
+        .await;
+        return MarketplaceStageOutcome {
+            registered: staged.registered,
+            changed: false,
+            failure: staged.failure,
+            failure_class: staged.failure_class,
+            advisory: decision.advisory,
+            applied_baseline: decision.applied_baseline,
+            commit_sha: staged.commit_sha,
+        };
+    }
+    refresh_marketplace_clone(
+        name,
+        source,
+        registry,
+        home,
+        baseline,
+        auto_update,
+        timeout,
+        env,
+        recorder,
+        Some(plugin_filter),
+        false,
+    )
+    .await
 }
 
 // ===========================================================================

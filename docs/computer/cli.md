@@ -526,3 +526,15 @@ marketplace migrate --rollback <timestamp>            # 按备份回滚
   - 不写空 intent 标记（损坏 legacy 账本也不会被 loose 改名 `.corrupt-*.bak`），下次读取会**重试**；
   - 失败期间没有权威 intent，已装集合视为空（`skill list/plugin list` 暂不展示 legacy 插件）；
   - 修复账本或恢复可写后再次读取即可成功迁移并恢复展示。
+- 所有 `plugin` 子命令（list/info/install/enable/disable/uninstall/gc）与 REPL plugin 命令在任何
+  loose 账本读取之前先做 strict 预读：损坏 legacy `installed_plugins.json` / intent / known 统一
+  用户错退出（exit 1），账本逐字节不变、不产生 `.corrupt-*.bak`、不写空 intent 标记；修复后重试即可迁移。
+- `plugin install` / `plugin enable` 的目标 marketplace catalog 缺失或已有目录的离线清单/baseline/git 根
+  校验不合法时，经 guarded `refresh_marketplace_clone` 修复/物化（可能触网 clone/fetch、受 git 超时约束）：
+  baseline 清单改名、路径 symlink/逃逸、未添加 marketplace 或离线 clone 失败均 fail-closed、错误可见、
+  零账本/known 写入；已有合法 clone 离线复用不触网。
+- legacy（`manifestNameBaseline` 缺失）注册在 ensure/离线复用中遇到清单改名按 legacy advisory 记录 WARN，
+  **不隐式持久化 baseline**（需要钉住请显式 `marketplace refresh` 或 `install --refresh`）。
+- 账本重建（boot recovery 的 `materialize_plugin_record` / `rematerialize_missing_ledger_records`）严格离线：
+  只复用既有 catalog 与外部 plugin 树并做离线清单/baseline 校验；缺失/损坏 fail-fast 记入降级，
+  **不 clone/fetch、不触网、不阻塞启动**。

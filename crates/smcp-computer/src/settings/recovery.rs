@@ -9,7 +9,7 @@
 *       Non-CLI governance boot recovery (rebuild within-boundary derived state from ledgers).
 */
 
-//! 治理启动恢复核心（**非 CLI**、ledger 驱动、additive、离线优先、enabled 门控）/ governance boot recovery。
+//! 治理启动恢复核心（**非 CLI**、ledger 驱动、additive、离线复用/严格离线、enabled 门控）/ governance boot recovery。
 //!
 //! 协议依据 / Protocol: a2c-smcp-protocol §9.x（plugin 生命周期）/ §10.x（marketplace 物化）；父 epic #93
 //! 三层划分（配置根=构造期固定不可变；治理账本 + 派生注册表=边界内可变）。子任务 #95：补齐一条**目前不
@@ -42,7 +42,10 @@
 //!    → 不复活。（#94 enable-rollback **窄残窗**：回写 false 也失败 → 账本残留 `true` → 据账本视其为启用重挂，
 //!    与持久化态一致，属可容忍降级，见 [`installer`](crate::settings::installer) enable 回滚注释。）
 //! 2. **additive-only**：只增不删（不 prune/gc 孤儿——那是 §7.3 显式入口）。重复调用幂等。
-//! 3. **离线优先**：`refresh = false` → 已存在 clone 树**复用、不触网**；clone 树缺失才尝试 clone。
+//! 3. **离线复用 / 严格离线（#326 五轮）**：阶段一已存在 clone 树经离线清单/baseline 校验后复用、**不触网**；clone
+//!    树缺失（或离线校验不合法）才经 **guarded** `refresh_marketplace_clone` 尝试 clone/fetch（每
+//!    marketplace 一次，baseline/§5.14 清单名校验；失败降级）。阶段一·五账本重建**严格离线**：仅复用既有
+//!    catalog/外部 plugin 树，缺失/损坏 fail-fast，**不触网、不阻塞启动**。
 //! 4. **降级铁律**（§7.2）：marketplace 源不可达 / clone 树缺失且 clone 失败 → 该 marketplace 入
 //!    `failed_marketplaces` + WARN，**不**阻断恢复其余、**不**抛。
 //!
@@ -73,14 +76,13 @@ use crate::settings::schema::{
 };
 use crate::settings::scope::EnvMap;
 use crate::settings::store::{
-    load_installed_plugins, load_installed_plugins_intent, load_known_marketplaces,
+    load_installed_plugins_intent, load_installed_plugins_strict, load_known_marketplaces,
 };
 use crate::skills::home::marketplace_skill_dir;
 use crate::skills::manifest::load_bundled_servers;
 use crate::skills::registry::SkillRegistry;
 use crate::skills::staging::{
-    dir_resolves_within, stage_marketplace_skills_checked, MarketplaceStageOptions,
-    DEFAULT_GIT_TIMEOUT,
+    dir_resolves_within, stage_marketplace_offline_or_clone_guarded, DEFAULT_GIT_TIMEOUT,
 };
 use crate::skills::{compare_marketplace_sources, MarketplaceSourceRelation};
 
@@ -297,11 +299,12 @@ pub fn plugin_enabled_origin(
 // ===========================================================================
 // 阶段一：marketplace skills 重挂 / Phase 1: restage marketplace skills
 // ===========================================================================
-/// 从 ledger 重挂**已装且启用**的 marketplace plugin skills（additive、离线优先、降级）/ Restage skills。
+/// 从 ledger 重挂**已装且启用**的 marketplace plugin skills（additive、离线复用优先、降级）/ Restage skills。
 ///
-/// 读 `installed_plugins.json`（哪些 plugin 已装）+ `known_marketplaces.json`（marketplace git 源）；按
-/// marketplace 分组启用 plugin，逐 marketplace 经 [`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills)（`refresh = false`、
-/// `plugin_filter = 启用 plugin 名`、`recorder = None` 不改账本）重挂。enabled 门控见模块文档。
+/// 读 `installedPlugins` 意图 + `known_marketplaces.json`（marketplace git 源）；按 marketplace 分组启用
+/// plugin，逐 marketplace 经 `stage_marketplace_offline_or_clone_guarded`（已有 clone 离线校验复用、
+/// 缺失/不合法走 guarded `refresh_marketplace_clone`；`plugin_filter = 启用 plugin 名`、`recorder = None`）
+/// 重挂。enabled 门控见模块文档。
 ///
 /// **声明面换源检测（#295，§5.14）**：`declared` 中的 `extraKnownMarketplaces` 与 `known_marketplaces`
 /// 的注册 source 比对；给已注册名换源者**拒绝声明变更**、记入
@@ -396,19 +399,19 @@ pub async fn recover_marketplace_skills(
             .unwrap_or(false);
 
         let snapshot = registry.clone();
-        let staged = stage_marketplace_skills_checked(
+        // #326 五轮：已有 clone 离线校验复用；缺失/不合法走 guarded refresh_marketplace_clone（baseline/
+        // 清单名校验 + staged swap），绝不走 unguarded 直 clone。
+        let staged = stage_marketplace_offline_or_clone_guarded(
             marketplace,
             &record.source,
+            record.manifest_name_baseline.as_deref(),
+            auto_update,
             registry,
             home,
-            MarketplaceStageOptions {
-                plugin_filter: Some(plugin_names),
-                auto_update,
-                refresh: false,
-                timeout: None,
-                env,
-                recorder: None,
-            },
+            plugin_names,
+            DEFAULT_GIT_TIMEOUT,
+            env,
+            None,
         )
         .await;
         // #325 五次复审 🟡7：stage 守卫拒绝 / clone 失败 / 清单不可读必须 fail-closed——不得把空
@@ -422,6 +425,14 @@ pub async fn recover_marketplace_skills(
             );
             report.failed_marketplaces.push(marketplace.clone());
             continue;
+        }
+        if let Some((kind, message)) = &staged.advisory {
+            tracing::warn!(
+                marketplace = %marketplace,
+                advisory = ?kind,
+                message = %message,
+                "recover: legacy manifest-name advisory"
+            );
         }
         let names = staged.registered;
 
@@ -483,7 +494,17 @@ pub fn collect_enabled_bundled_servers(
 ) -> Vec<BundledServerRecord> {
     // 权威 install-set = `installedPlugins` 意图；账本仅供 installPath / bundled 细节。
     let intent = load_installed_plugins_intent(Some(home), env).account;
-    let installed = load_installed_plugins(Some(home), env).account;
+    // #326 五轮：严格只读——损坏账本不得被 loose 改名；降级空集。
+    let installed = match load_installed_plugins_strict(Some(home), env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "recover: installed_plugins.json strict read failed; skipping bundled server collection"
+            );
+            return Vec::new();
+        }
+    };
     let mut seen: HashSet<BundleId> = HashSet::new();
     let mut out: Vec<BundledServerRecord> = Vec::new();
 
@@ -561,8 +582,9 @@ pub fn collect_enabled_bundled_servers(
 /// **降级铁律**（§7.2）：单个 plugin 重物化失败（源不可达 / manifest 畸形）→ 记入
 /// [`failed_rematerialize`](GovernanceRecoveryReport::failed_rematerialize) + WARN，**不 panic、不阻断其余**。
 ///
-/// **无锁、离线优先**：不持任何 Registry / manager 锁；`materialize_plugin_record` 内 `refresh=false` 复用既有
-/// clone（catalog 通常已由 phase 1 clone）。编排方（[`Computer::reconcile_governance`](crate::computer::Computer::reconcile_governance)）
+/// **无锁、严格离线（#326 五轮）**：不持任何 Registry / manager 锁；`materialize_plugin_record` 仅复用既有
+/// catalog/外部 plugin 树并做离线清单/baseline 校验，**不 clone/fetch、不触网**；缺失/损坏 fail-fast 记入
+/// `failed_rematerialize`（不逐 pid 阻塞启动）。编排方（[`Computer::reconcile_governance`](crate::computer::Computer::reconcile_governance)）
 /// 在 phase 1 释放 skill 写锁后、phase 2 之前调用（断开 ABBA）。
 pub async fn rematerialize_missing_ledger_records(
     home: &Path,
@@ -572,9 +594,18 @@ pub async fn rematerialize_missing_ledger_records(
     report: &mut GovernanceRecoveryReport,
 ) {
     // 权威 install-set = `installedPlugins` 意图；单次账本快照供「已有记录」判定（逐 pid 只写自身、pid 唯一 →
-    // 快照跨迭代无 staleness）。
+    // 快照跨迭代无 staleness）。#326 五轮：账本严格只读——损坏不算「无记录」，也不得 loose 改名/空写。
     let intent = load_installed_plugins_intent(Some(home), env).account;
-    let installed = load_installed_plugins(Some(home), env).account;
+    let installed = match load_installed_plugins_strict(Some(home), env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "recover: installed_plugins.json strict read failed; skipping ledger rematerialization"
+            );
+            return;
+        }
+    };
 
     for pid in &intent.installed_plugins {
         // 仅合法 marketplace plugin 恢复归属（非法 key / 本地-only 跳过，与 collect/recover 同构）。
@@ -595,7 +626,7 @@ pub async fn rematerialize_missing_ledger_records(
         if has_usable_record {
             continue;
         }
-        // 从意图重物化派生缓存（离线优先；失败降级、不阻断其余）。
+        // 从意图重物化派生缓存（严格离线复用既有树；不触网；失败降级、不阻断其余）。
         match materialize_plugin_record(pid, home, env, DEFAULT_GIT_TIMEOUT).await {
             Ok(_) => {
                 tracing::info!(plugin = %pid, "recover: rebuilt ledger record from installedPlugins intent (§63)");
@@ -618,6 +649,7 @@ mod tests {
     use crate::settings::installer::{install_plugin, InstallOptions};
     use crate::settings::store::update_known_marketplaces;
     use crate::skills::staging::stage_marketplace_skills as stage;
+    use crate::skills::MarketplaceStageOptions;
     use serde_json::json;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -976,7 +1008,7 @@ mod tests {
         assert_eq!(servers[0].marketplace, "acme");
     }
 
-    // ---- §63 降级：catalog 从未 clone（前置早退）→ failed_rematerialize、不 panic、不阻断（#104）----
+    // ---- §63 降级：catalog 从未 clone（严格离线 fail-fast，不 clone/不触网）→ failed_rematerialize、不 panic、不阻断（#104/#326）----
     #[tokio::test]
     async fn rematerialize_degrades_when_catalog_missing() {
         let tmp = TempDir::new().unwrap();
@@ -1016,7 +1048,7 @@ mod tests {
         assert!(collect_enabled_bundled_servers(&home, None, &declared).is_empty());
     }
 
-    // ---- §63 降级：catalog 在但 plugin 根缺失（locate 期失败，非前置早退）→ failed_rematerialize（#104）----
+    // ---- §63 降级：catalog 在但 plugin 根缺失（locate 期失败，非缺失 catalog 前置）→ failed_rematerialize（#104）----
     #[tokio::test]
     async fn rematerialize_degrades_when_plugin_root_missing() {
         let tmp = TempDir::new().unwrap();
@@ -1069,7 +1101,7 @@ mod tests {
             "disabled plugin 的账本记录 MUST 重建（物化 ≠ 激活）"
         );
         assert!(report.failed_rematerialize.is_empty());
-        let installed = load_installed_plugins(Some(&home), None).account;
+        let installed = crate::settings::store::load_installed_plugins(Some(&home), None).account;
         assert!(
             installed.plugins.contains_key("audit@acme"),
             "重建后账本含该 pid（可查询/可 enable）"
@@ -2042,5 +2074,125 @@ mod tests {
         );
         assert!(fresh.all_refs().is_empty(), "不得注册盘外 SKILL");
         assert!(outside.join("acme").exists(), "盘外 clone 不得被改动");
+    }
+
+    // ── #326 五轮：recovery guarded clone / 严格离线账本重建 ───────────────────────────────────
+    #[tokio::test]
+    async fn recover_rejects_missing_catalog_guarded_clone_on_manifest_rename_326() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let source = build_source_repo(&repo);
+        let manifest = repo.join(".tfrobot-plugin/marketplace.json");
+        let renamed = fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("\"acme\"", "\"acme-v2\"");
+        fs::write(&manifest, renamed).unwrap();
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "rename"], &repo);
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let src = source.clone();
+        update_known_marketplaces(
+            move |file| {
+                file.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::reconciler::KnownMarketplaceEntry {
+                        manifest_name_baseline: Some("acme".to_string()),
+                        source: src,
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        let known_path = crate::settings::store::known_marketplaces_path(Some(&home), None);
+        let known_before = fs::read(&known_path).unwrap();
+        seed_intent(&home, &["audit@acme"]);
+        let declared = declared_enabled(&["audit@acme"]);
+        let mut reg = SkillRegistry::new();
+        let report = recover_marketplace_skills(&mut reg, &home, None, &declared).await;
+        assert_eq!(
+            report.failed_marketplaces,
+            vec!["acme".to_string()],
+            "baseline 改名必须拒绝（而非 unguarded clone 后恢复）"
+        );
+        assert!(report.restored_plugins.is_empty());
+        assert!(report.restored_skills.is_empty());
+        assert!(reg.is_empty());
+        assert!(
+            !home.join("marketplace/acme").exists(),
+            "改名拒绝不得留下 clone"
+        );
+        assert_eq!(fs::read(&known_path).unwrap(), known_before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rematerialize_offline_never_invokes_git_or_blocks_326() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let fakebin = tmp.path().join("fakebin");
+        fs::create_dir_all(&fakebin).unwrap();
+        let git_shim = fakebin.join("git");
+        fs::write(
+            &git_shim,
+            "#!/bin/sh\necho \"$@\" >> \"$GIT_CALL_LOG\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&git_shim, fs::Permissions::from_mode(0o755)).unwrap();
+        let git_log = tmp.path().join("git.log");
+        let env: EnvMap = [
+            (
+                "PATH".to_string(),
+                format!(
+                    "{}:{}",
+                    fakebin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            ),
+            (
+                "GIT_CALL_LOG".to_string(),
+                git_log.to_string_lossy().into_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        update_known_marketplaces(
+            |file| {
+                file.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::reconciler::KnownMarketplaceEntry {
+                        manifest_name_baseline: Some("acme".to_string()),
+                        source: json!({"type": "git", "url": "ssh://example.invalid/repo"}),
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(&home),
+            Some(&env),
+        )
+        .unwrap();
+        seed_intent(&home, &["audit@acme", "lint@acme"]);
+        // 全部未 enabled（含 disabled）：仍重建账本缓存，但严格离线不得触网/调用 git。
+        let declared = Map::new();
+        let mut report = GovernanceRecoveryReport::default();
+        rematerialize_missing_ledger_records(&home, Some(&env), &declared, &mut report).await;
+        let failed: std::collections::HashSet<_> =
+            report.failed_rematerialize.iter().cloned().collect();
+        assert_eq!(
+            failed,
+            ["audit@acme".to_string(), "lint@acme".to_string()]
+                .into_iter()
+                .collect(),
+            "缺失 catalog → 对所有 pid（含 disabled）快速降级"
+        );
+        assert!(report.rematerialized_plugins.is_empty());
+        assert!(!git_log.exists(), "严格离线账本重建不得调用 git（不触网）");
+        assert!(!home.join("marketplace/acme").exists());
+        assert!(!crate::settings::store::installed_plugins_path(Some(&home), Some(&env)).exists());
     }
 }

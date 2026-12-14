@@ -36,29 +36,7 @@ fn build_git_catalog(repo: &Path, name: &str) -> String {
         &repo.join(".tfrobot-plugin/marketplace.json"),
         &serde_json::to_string(&json!({"name": name, "plugins": []})).unwrap(),
     );
-    for args in [
-        &["init", "-q"][..],
-        &["add", "-A"][..],
-        &["commit", "-qm", "init"][..],
-    ] {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(repo)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("HOME", repo)
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@t")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t")
-            .output()
-            .expect("git available");
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    git_init_commit(repo);
     format!("file://{}", repo.display())
 }
 
@@ -88,7 +66,34 @@ fn config_of(td: &TempDir) -> std::path::PathBuf {
     td.path().join("config")
 }
 
+fn git_init_commit(repo: &Path) {
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"][..],
+        &["commit", "-qm", "init"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", repo)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .expect("git available");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 /// 写一个 marketplace catalog（`<dir>/.tfrobot-plugin/marketplace.json`，列出 plugin 名）。
+/// #326 五轮：同时初始化 git 仓库根（共享 ensure 离线校验要求合法 clone 根）。
 fn seed_catalog(dir: &Path, plugin_names: &[&str]) {
     let plugins: Vec<Value> = plugin_names.iter().map(|n| json!({ "name": n })).collect();
     // 清单顶层 name 取 catalog 目录名（`<home>/marketplace/<name>` 的同名口径）。
@@ -100,6 +105,7 @@ fn seed_catalog(dir: &Path, plugin_names: &[&str]) {
         &dir.join(".tfrobot-plugin").join("marketplace.json"),
         &serde_json::to_string(&json!({ "name": marketplace, "plugins": plugins })).unwrap(),
     );
+    git_init_commit(dir);
 }
 
 fn ledger_record(

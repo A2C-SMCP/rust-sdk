@@ -521,12 +521,20 @@ async fn dispatch_marketplace(action: MarketplaceCmd, root: &RootState) -> i32 {
 
 async fn dispatch_plugin(action: PluginCmd, root: &RootState) -> i32 {
     let home = skill_home();
-    // #325 六次复审 🟡9：one-shot `gc` 严格预读必须先于迁移 / registry 重建（二者 loose 读取损坏账本
-    // 会改名备份/写空 intent，使后续 gc 误判空账本成功）。损坏 → 用户错退出；其余状态照常继续。
-    if let PluginCmd::Gc { json } = &action {
-        if let Err(code) = commands::plugin::plugin_gc_strict_preflight(&home, None, *json) {
-            return code;
-        }
+    // #325 六次复审 🟡9 / #326 五轮：所有 plugin 子命令（list/info/install/enable/disable/uninstall/gc）
+    // 在迁移 / registry 重建 / handler 任何 loose 账本读取之前先做 strict 预读——损坏 legacy 账本
+    // 绝不改名 `.corrupt-*.bak`、不写空 intent 标记；统一用户错退出码/错误文案。
+    let json_output = match &action {
+        PluginCmd::Install { json, .. }
+        | PluginCmd::Uninstall { json, .. }
+        | PluginCmd::Enable { json, .. }
+        | PluginCmd::Disable { json, .. }
+        | PluginCmd::List { json, .. }
+        | PluginCmd::Info { json, .. }
+        | PluginCmd::Gc { json } => *json,
+    };
+    if let Err(code) = commands::plugin::plugin_gc_strict_preflight(&home, None, json_output) {
+        return code;
     }
     // #98：project/local scope 锚定进程 cwd（`Computer` 不再持有 workspace）。
     let cwd = std::env::current_dir().ok();

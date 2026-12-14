@@ -249,6 +249,13 @@ pub async fn dispatch_plugin<S: Session>(comp: &Computer<S>, parts: &[&str]) {
     let pos = positionals(&args);
     let home = comp.skill_home();
     let reg_arc = comp.skill_registry_arc();
+    // #326 五轮：所有 REPL plugin 子命令统一消费注入实例的 config_env（list/info/gc 已用；install/
+    // uninstall/enable/disable 与 non_plugin 同源，避免 user-scope 写入落到 ambient HOME/XDG）。
+    let env = comp.config_env();
+    // #326 五轮：与 CLI 同款 strict 预读——损坏 legacy 账本不得经 handler loose 读取改名。
+    if super::commands::plugin::plugin_gc_strict_preflight(&home, env, json).is_err() {
+        return;
+    }
     // #98：project/local scope 锚定进程 cwd（`Computer` 不再持有 workspace）。
     let cwd = std::env::current_dir().ok();
     // #326：REPL plugin list/info 与 skill/plugin CLI 一致消费 `--settings` flag 层（构造期已归一）。
@@ -277,7 +284,7 @@ pub async fn dispatch_plugin<S: Session>(comp: &Computer<S>, parts: &[&str]) {
             let code = plugin_install(
                 &mut registry,
                 &home,
-                None,
+                env,
                 id,
                 PluginInstallOptions {
                     scope: &scope,
@@ -302,12 +309,12 @@ pub async fn dispatch_plugin<S: Session>(comp: &Computer<S>, parts: &[&str]) {
             let hooks = CliMcpHooks::new(comp, None, None).await;
             // #139：回收判据数据源（durable + flag + embed 的 `origin != plugin` 全集）——传空集会连坐
             // 用户/宿主自有 server。
-            let non_plugin = comp.non_plugin_declared_bundle_ids(&home, None);
+            let non_plugin = comp.non_plugin_declared_bundle_ids(&home, env);
             let mut registry = reg_arc.write().await;
             let (_code, changed) = plugin_uninstall_with_changes(
                 &mut registry,
                 &home,
-                None,
+                env,
                 id,
                 has_flag(&args, "--keep-servers"),
                 &non_plugin,
@@ -333,17 +340,17 @@ pub async fn dispatch_plugin<S: Session>(comp: &Computer<S>, parts: &[&str]) {
             let hooks = CliMcpHooks::new(comp, Some(plugin), Some(marketplace)).await;
             // #286：写后失败对本次新挂做 §4.9.1-2 三档判定的「非用户声明」集（同 disable）——
             // MUST 在取 registry 写锁前由 Computer 供给。
-            let non_plugin = comp.non_plugin_declared_bundle_ids(&home, None);
+            let non_plugin = comp.non_plugin_declared_bundle_ids(&home, env);
             // #286 🟡4：运行期五层 settings（含 flag/policy）provider 供失败诊断（pre∧post 合并视图），
-            // 并以**操作锚点**（cwd / 记录 projectPath）解析 project/local 层。
+            // 并以**操作锚点**（cwd / 记录 projectPath）解析 project/local 层；env 与实例同源。
             let resolved_settings =
-                |anchor: Option<&str>| comp.resolved_runtime_settings_at(None, anchor);
+                |anchor: Option<&str>| comp.resolved_runtime_settings_at(env, anchor);
             let project_path_hint = cwd.as_deref().and_then(Path::to_str);
             let mut registry = reg_arc.write().await;
             let code = plugin_enable_with_paths(
                 &mut registry,
                 &home,
-                None,
+                env,
                 id,
                 project_path_hint,
                 project_path_hint,
@@ -365,12 +372,12 @@ pub async fn dispatch_plugin<S: Session>(comp: &Computer<S>, parts: &[&str]) {
             };
             let hooks = CliMcpHooks::new(comp, None, None).await;
             // #139：回收判据数据源（同 uninstall）——传空集会连坐用户/宿主自有 server。
-            let non_plugin = comp.non_plugin_declared_bundle_ids(&home, None);
+            let non_plugin = comp.non_plugin_declared_bundle_ids(&home, env);
             let mut registry = reg_arc.write().await;
             let code = plugin_disable(
                 &mut registry,
                 &home,
-                None,
+                env,
                 id,
                 &non_plugin,
                 Some(&hooks),
@@ -386,7 +393,7 @@ pub async fn dispatch_plugin<S: Session>(comp: &Computer<S>, parts: &[&str]) {
             // #326 复审：与 gc 同源——注入实例的 config_env（否则 flag 路径与用户层/环境层混用 ambient HOME）。
             plugin_list_with_settings(
                 &home,
-                comp.config_env(),
+                env,
                 cwd.as_deref(),
                 flag_settings_path,
                 has_flag(&args, "--available"),
@@ -398,24 +405,12 @@ pub async fn dispatch_plugin<S: Session>(comp: &Computer<S>, parts: &[&str]) {
                 msg_warn("usage: plugin info <plugin>@<marketplace>");
                 return;
             };
-            plugin_info_with_settings(
-                &home,
-                comp.config_env(),
-                id,
-                cwd.as_deref(),
-                flag_settings_path,
-                json,
-            );
+            plugin_info_with_settings(&home, env, id, cwd.as_deref(), flag_settings_path, json);
         }
         "gc" => {
             let confirm = ReplConfirm;
             let teardown = ReplTeardown { comp };
-            let env = comp.config_env();
-            // #325 七次复审 🔴4：严格预读（installed_plugins + intent + known_marketplaces）必须先于任何
-            // 可能触发 loose 读取/恢复的路径；Err 已打印用户错，零改写零清理。
-            if super::commands::plugin::plugin_gc_strict_preflight(&home, env, json).is_err() {
-                return;
-            }
+            // #325 七次复审 🔴4 / #326 五轮：严格预读已在 dispatch 入口统一执行（Err 零改写零清理）。
             // #139：回收判据数据源（同 uninstall）——传空集会连坐用户/宿主自有 server；实现直接走
             // resolve_mcp_config，不触达 home 账本/snapshot。
             let non_plugin = comp.non_plugin_declared_bundle_ids(&home, env);
@@ -1124,5 +1119,62 @@ mod tests {
             .unwrap(),
             known_before
         );
+    }
+
+    /// #326 五轮：REPL plugin 子命令在 handler loose 读取前严格预读损坏 legacy 账本——字节不变、
+    /// 无 `.corrupt`/空 intent、不标脏。
+    #[tokio::test]
+    async fn repl_plugin_corrupt_legacy_ledger_preflight_no_loose_read_326() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ledger = crate::settings::store::installed_plugins_path(Some(&home), None);
+        let intent = crate::settings::store::installed_plugins_intent_path(Some(&home), None);
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&ledger, corrupt).unwrap();
+        let xdg = tmp.path().join("xdg");
+        std::fs::create_dir_all(&xdg).unwrap();
+        let env: crate::settings::scope::EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            xdg.to_string_lossy().into_owned(),
+        ))
+        .collect();
+        let comp = Computer::new(
+            "c326replcorrupt",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_config_env(env)
+        .with_blob_cache_root(tmp.path().join("blob"));
+        for args in [
+            vec!["plugin", "list", "--json"],
+            vec!["plugin", "install", "alpha@acme", "--json"],
+            vec!["plugin", "enable", "alpha@acme", "--json"],
+            vec!["plugin", "uninstall", "alpha@acme", "--json"],
+        ] {
+            dispatch_plugin(&comp, &args).await;
+        }
+        assert_eq!(
+            std::fs::read(&ledger).unwrap(),
+            corrupt,
+            "损坏 legacy 账本不得被 loose 改名/改写"
+        );
+        assert!(!intent.exists(), "预读失败不得写空 intent 标记");
+        let names: Vec<String> = std::fs::read_dir(&home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+            "{names:?}"
+        );
+        assert!(!comp.skill_settlement_pending());
     }
 }

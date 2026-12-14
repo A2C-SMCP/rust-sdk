@@ -19,7 +19,7 @@ use smcp_computer::settings::{InstalledPluginRecord, KnownMarketplaceEntry};
 
 #[path = "common/cli_binary.rs"]
 mod cli_binary;
-use cli_binary::{build_relative_source_repo, json_stdout, run_binary};
+use cli_binary::{build_relative_source_repo, git, json_stdout, run_binary};
 
 fn seed_intent(skill_home: &Path, pids: &[&str]) {
     let pids: Vec<String> = pids.iter().map(|s| s.to_string()).collect();
@@ -102,18 +102,28 @@ fn write_server(root: &Path, command: &str) {
     .unwrap();
 }
 
-/// 为「只验证 enable 预检失败」的夹具提供已知 marketplace 与存在的 catalog 目录：
-/// 共享 ensure 检查 catalog 存在即 no-op（不再要求这些外部 installPath 夹具真的克隆源）。
+/// 为「只验证 enable 预检失败」的夹具提供已知 marketplace 与**离线合法**的 git catalog clone：
+/// 共享 ensure 需通过离线清单/baseline + git 根校验才复用（不触网、不要求这些外部 installPath 夹具
+/// 真的克隆源）。
 fn seed_existing_marketplace_catalog(skill_home: &Path, name: &str) {
-    fs::create_dir_all(skill_home.join("marketplace").join(name)).unwrap();
+    let catalog = skill_home.join("marketplace").join(name);
+    fs::create_dir_all(catalog.join(".tfrobot-plugin")).unwrap();
+    fs::write(
+        catalog.join(".tfrobot-plugin/marketplace.json"),
+        json!({"name": name, "plugins": []}).to_string(),
+    )
+    .unwrap();
+    git(&["init", "-q"], &catalog);
+    git(&["add", "-A"], &catalog);
+    git(&["commit", "-qm", "init"], &catalog);
     let source = json!({"type": "git", "url": "file:///unused-by-preflight-fixture"});
     let name = name.to_string();
     update_known_marketplaces(
         move |f| {
             f.account.marketplaces.insert(
-                name,
+                name.clone(),
                 KnownMarketplaceEntry {
-                    manifest_name_baseline: None,
+                    manifest_name_baseline: Some(name),
                     source,
                     extra: Map::new(),
                 },
