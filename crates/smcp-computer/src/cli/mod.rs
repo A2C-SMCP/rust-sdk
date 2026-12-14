@@ -39,7 +39,7 @@ use commands::plugin::{
     plugin_uninstall, PluginInstallOptions,
 };
 use commands::settings::{settings_edit, settings_get, settings_set, settings_show};
-use commands::skill::{rebuild_registry, skill_info, skill_list};
+use commands::skill::{rebuild_registry_with_context, skill_info, skill_list};
 use commands::CommandHandler;
 use progress::clone_spinner;
 
@@ -344,7 +344,7 @@ async fn dispatch(mut args: Args) -> i32 {
         Some(Commands::Marketplace { action }) => dispatch_marketplace(action, &root).await,
         Some(Commands::Plugin { action }) => dispatch_plugin(action, &root).await,
         Some(Commands::Settings { action }) => dispatch_settings(action, &root),
-        Some(Commands::Skill { action }) => dispatch_skill(action).await,
+        Some(Commands::Skill { action }) => dispatch_skill(action, &root).await,
         Some(Commands::Identity { action }) => dispatch_identity(action).await,
         Some(Commands::Run { mcp_config }) => run_repl(&args, &root, mcp_config).await,
         None => run_repl(&args, &root, None).await,
@@ -438,7 +438,11 @@ async fn dispatch_marketplace(action: MarketplaceCmd, root: &RootState) -> i32 {
         other => other,
     };
     migrate_governance_once(&home);
-    let mut registry = rebuild_registry(&home, None).await;
+    let flag_settings_path = normalize_root_flag_path(root);
+    let cwd = std::env::current_dir().ok();
+    let mut registry =
+        rebuild_registry_with_context(&home, None, flag_settings_path.as_deref(), cwd.as_deref())
+            .await;
     match action {
         MarketplaceCmd::Add {
             git_url,
@@ -449,7 +453,6 @@ async fn dispatch_marketplace(action: MarketplaceCmd, root: &RootState) -> i32 {
             json,
         } => {
             // #267：一次性 marketplace add 的引用守卫同样消费 `--settings` flag 层（归一失败 → 无 flag 层）。
-            let flag_settings_path = normalize_root_flag_path(root);
             let _spinner = clone_spinner("Cloning marketplace...", !json && !no_clone);
             marketplace_add(
                 &mut registry,
@@ -527,9 +530,12 @@ async fn dispatch_plugin(action: PluginCmd, root: &RootState) -> i32 {
         }
     }
     migrate_governance_once(&home);
-    let mut registry = rebuild_registry(&home, None).await;
     // #98：project/local scope 锚定进程 cwd（`Computer` 不再持有 workspace）。
     let cwd = std::env::current_dir().ok();
+    let flag_settings_path = normalize_root_flag_path(root);
+    let mut registry =
+        rebuild_registry_with_context(&home, None, flag_settings_path.as_deref(), cwd.as_deref())
+            .await;
     match action {
         PluginCmd::Install {
             id,
@@ -583,7 +589,6 @@ async fn dispatch_plugin(action: PluginCmd, root: &RootState) -> i32 {
             // 缺省回退进程 cwd（installer 内同源）。诊断 provider 复用 CLI 的 flag-aware 五层解析，
             // 覆盖 `--settings` flag 层（一次性子命令没有 Computer 实例，policy 走 ambient 解析）。
             let cwd = cwd.as_deref().and_then(std::path::Path::to_str);
-            let flag_settings_path = normalize_root_flag_path(root);
             let provider = |anchor: Option<&str>| {
                 commands::resolved_settings(
                     anchor.map(std::path::Path::new),
@@ -693,9 +698,16 @@ fn dispatch_settings(action: SettingsCmd, root: &RootState) -> i32 {
     }
 }
 
-async fn dispatch_skill(action: SkillCmd) -> i32 {
+async fn dispatch_skill(action: SkillCmd, root: &RootState) -> i32 {
     let home = skill_home();
-    let registry = rebuild_registry(&home, None).await;
+    // #326：一次性 skill list/info 必须先跑 v0.3.0 账本→intent 迁移（其它 dispatch 已对齐），否则
+    // 未迁移 home（仅 installed_plugins.json 无 intent/enabledPlugins）过滤集为空、全部技能消失。
+    migrate_governance_once(&home);
+    let cwd = std::env::current_dir().ok();
+    let flag_settings_path = normalize_root_flag_path(root);
+    let registry =
+        rebuild_registry_with_context(&home, None, flag_settings_path.as_deref(), cwd.as_deref())
+            .await;
     match action {
         SkillCmd::List { source, json } => skill_list(&registry, source.as_deref(), json),
         SkillCmd::Info { name, json } => skill_info(&registry, &name, json),

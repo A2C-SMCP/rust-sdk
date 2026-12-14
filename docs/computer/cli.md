@@ -485,9 +485,11 @@ a2c> notify update
 ### 10.5 `plugin install --version` 语义（账本-only）
 
 `plugin install <plugin>@<mp> --version <V>` **只写入账本** `installed_plugins.json` 派生记录的 `version`
-字段（及 JSON 输出），**不锁定、不切换、不改变** marketplace/plugin 源内容：materialize 始终使用当前
-catalog/plugin 源。需要固定内容时，请在 marketplace 源仓库侧固定 commit/ref（或 plugin source 显式使用
-`sha`）。CLI 当前没有内容锁定参数；这是 v0.5.1 起既有契约，本版本在 CLI `--help` 与文档中显式化。
+字段（经 `plugin info <plugin>@<mp> --json` 的 `records[*].version` 可见；`plugin install --json` 保持既有
+`{installed, scope, bundledMcpServers}` 形状、不含 `version` 字段），**不锁定、不切换、不改变**
+marketplace/plugin 源内容：materialize 始终使用当前 catalog/plugin 源。需要固定内容时，请在 marketplace
+源仓库侧固定 commit/ref（或 plugin source 显式使用 `sha`）。CLI 当前没有内容锁定参数；这是 v0.5.1 起既有
+契约，本版本在 CLI `--help` 与文档中显式化。
 
 ## 11. Marketplace 注册名迁移（#289）
 

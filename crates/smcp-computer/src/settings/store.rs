@@ -65,7 +65,7 @@ use crate::settings::reconciler::{
     InstalledPlugins, InstalledPluginsIntent, KnownMarketplaceEntry, KnownMarketplaces,
     SkillGovernanceStore,
 };
-use crate::settings::schema::is_valid_enabled_plugin_key;
+use crate::settings::schema::{is_valid_enabled_plugin_key, split_enabled_plugin_key};
 use crate::settings::scope::EnvMap;
 use crate::skills::home::resolve_skill_home;
 use crate::skills::staging::{KnownMarketplaceRecord, KnownMarketplaceRecorder};
@@ -1084,12 +1084,23 @@ fn update_installed_plugins_intent_locked(
 /// 用于 CLI 离线重建 / refresh-all 的 **staging 排序**：已装 plugin 的源必须先于「仅添加」的源注册，
 /// 否则跨 marketplace 同名 SKILL 的「先到者胜」会被字母序的 catalog 载入顺序错误仲裁。
 pub fn installed_marketplace_order(home: Option<&Path>, env: Option<&EnvMap>) -> Vec<String> {
-    let mut order: Vec<String> = Vec::new();
-    for pid in &load_installed_plugins_intent(home, env)
+    let installed = load_installed_plugins_intent(home, env)
         .account
-        .installed_plugins
-    {
-        if let Some((_, marketplace)) = pid.split_once('@') {
+        .installed_plugins;
+    installed_marketplace_order_from_installed(&installed)
+}
+
+/// 从已加载的 `installedPlugins` 保序集合推导 marketplace 优先级（单次快照，不再二次读文件）/
+/// derive marketplace priority from an already-loaded ordered install-intent set.
+///
+/// #326：与 `rebuild_registry` 的 plugin_filter 使用**同一份** installed 快照，避免并发下 priority 与
+/// filter 来自不同快照；key 解析复用 `split_enabled_plugin_key` 合法性校验。
+pub fn installed_marketplace_order_from_installed(
+    installed: &indexmap::IndexSet<String>,
+) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    for pid in installed {
+        if let Some((_, marketplace)) = split_enabled_plugin_key(pid) {
             if !order.iter().any(|m| m == marketplace) {
                 order.push(marketplace.to_string());
             }

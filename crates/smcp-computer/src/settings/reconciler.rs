@@ -465,20 +465,11 @@ pub(crate) fn intent_reference_ids(
 /// `enabledPlugins` key 形如 `<plugin>@<mp>`；返回去掉 `@<mp>` 后缀的 `<plugin>` 集合，作
 /// [`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills) 的 plugin_filter（缺启用项 → 空集 → 仅 clone catalog、不注册 SKILL）。
 fn enabled_plugin_names_for(marketplace: &str, declared: &Map<String, Value>) -> HashSet<String> {
-    let Some(Value::Object(raw)) = declared.get("enabledPlugins") else {
-        return HashSet::new();
+    let enabled = match declared.get("enabledPlugins") {
+        Some(Value::Object(map)) => Some(map),
+        _ => None,
     };
-    let suffix = format!("@{marketplace}");
-    let mut names: HashSet<String> = HashSet::new();
-    for (key, enabled) in raw {
-        if matches!(enabled, Value::Bool(true))
-            && is_valid_enabled_plugin_key(key)
-            && key.ends_with(&suffix)
-        {
-            names.insert(key[..key.len() - suffix.len()].to_string());
-        }
-    }
-    names
+    crate::settings::schema::enabled_plugin_names_for_marketplace(marketplace, enabled)
 }
 
 // ===========================================================================

@@ -26,11 +26,13 @@
 //!   2. [`TRUSTED_SCOPE_ONLY_FIELDS`]：审批门 **enable 方向**判据；出现在 **project** scope → 过滤 + 记错
 //!      （杜绝**不受信 scope 自我批准**，#143 / 协议 `mcp-approval-gate-alignment.md` §2.1）。
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
+use indexmap::IndexSet;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use url::Url;
 
 use smcp::utils::path_norm::{native_platform, normalize_path, PathPlatform};
@@ -309,6 +311,62 @@ pub fn is_valid_enabled_plugin_key(key: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// 拆分合法 `<plugin>@<marketplace>` key → `(plugin, marketplace)`；非法 → `None`。
+///
+/// #326：plugin id 解析单一权威（复用 [`is_valid_enabled_plugin_key`]），skill/plugin/reconciler
+/// 统一经此解析，避免各自 `split_once('@')` / `strip_suffix('@mp')` 漂移。
+pub(crate) fn split_enabled_plugin_key(key: &str) -> Option<(&str, &str)> {
+    if !is_valid_enabled_plugin_key(key) {
+        return None;
+    }
+    key.split_once('@')
+}
+
+/// 合并 `enabledPlugins` map 是否显式启用某合法 plugin id（absent / false / 非法 key → false）。
+pub(crate) fn is_plugin_enabled_in(
+    enabled_plugins: Option<&Map<String, Value>>,
+    plugin_id: &str,
+) -> bool {
+    split_enabled_plugin_key(plugin_id).is_some()
+        && enabled_plugins
+            .and_then(|map| map.get(plugin_id))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+/// 某 marketplace 下 `enabledPlugins == true` 的 plugin 名集（合法 key + 归属校验）。
+pub(crate) fn enabled_plugin_names_for_marketplace(
+    marketplace: &str,
+    enabled_plugins: Option<&Map<String, Value>>,
+) -> HashSet<String> {
+    let Some(map) = enabled_plugins else {
+        return HashSet::new();
+    };
+    map.iter()
+        .filter(|(_, value)| matches!(value, Value::Bool(true)))
+        .filter_map(|(key, _)| split_enabled_plugin_key(key))
+        .filter(|(_, mp)| *mp == marketplace)
+        .map(|(plugin, _)| plugin.to_string())
+        .collect()
+}
+
+/// 某 marketplace 下 `installedPlugins` 意图 ∧ `enabledPlugins == true` 的 plugin 名集。
+pub(crate) fn installed_enabled_plugin_names_for_marketplace(
+    marketplace: &str,
+    installed: &IndexSet<String>,
+    enabled_plugins: Option<&Map<String, Value>>,
+) -> HashSet<String> {
+    let Some(map) = enabled_plugins else {
+        return HashSet::new();
+    };
+    installed
+        .iter()
+        .filter(|pid| split_enabled_plugin_key(pid).is_some_and(|(_, mp)| mp == marketplace))
+        .filter(|pid| map.get(pid.as_str()).and_then(Value::as_bool) == Some(true))
+        .filter_map(|pid| split_enabled_plugin_key(pid).map(|(plugin, _)| plugin.to_string()))
+        .collect()
 }
 
 /// git url 形态是否合规（scp-like 或 ssh/git/http(s)/file scheme）/ Whether a git url is well-formed.

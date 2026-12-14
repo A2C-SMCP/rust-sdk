@@ -25,14 +25,14 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::mcp_clients::model::BundleId;
 
 use crate::settings::redaction::{redact_plugin_id_for_display, untrusted_name_for_display};
 
 use super::{
-    file_store, msg_dim, msg_err, ok_msg, print_json, resolved_settings, Confirm, EXIT_OK,
+    enabled_plugins_view, file_store, msg_dim, msg_err, ok_msg, print_json, Confirm, EXIT_OK,
     EXIT_USER_ERROR,
 };
 use crate::settings::installer::{
@@ -101,16 +101,6 @@ fn installed_records(
         .get(plugin_id)
         .cloned()
         .unwrap_or_default()
-}
-
-/// 五层合并视图的 `enabledPlugins` 映射（`id → bool`）/ merged enabledPlugins map。
-///
-/// v0.3.0：调用方仅把 `== Some(true)` 视为启用（absent / `false` 均未启用）。#98：project/local 锚定 `cwd`（`None` → 进程 cwd）。
-pub(crate) fn enabled_plugins_view(cwd: Option<&Path>, env: Option<&EnvMap>) -> Map<String, Value> {
-    match resolved_settings(cwd, env, None).get("enabledPlugins") {
-        Some(Value::Object(map)) => map.clone(),
-        _ => Map::new(),
-    }
 }
 
 /// JSON 字符串数组 → `"a, b"`（空 → `"—"`）/ join a JSON string array for display。
@@ -527,7 +517,7 @@ pub fn plugin_list(
             continue;
         }
         // v0.3.0：仅 enabledPlugins==true 视为启用（absent / false 均未启用，installed_disabled）。
-        let enabled = enabled_map.get(pid) == Some(&Value::Bool(true));
+        let enabled = crate::settings::schema::is_plugin_enabled_in(Some(&enabled_map), pid);
         if !enabled && !available {
             continue;
         }
@@ -621,7 +611,8 @@ pub fn plugin_info(
     }
     let records = installed_records(home, env, plugin_id);
     // v0.3.0：仅 enabledPlugins==true 视为启用（absent / false 均未启用）。
-    let enabled = enabled_plugins_view(cwd, env).get(plugin_id) == Some(&Value::Bool(true));
+    let enabled_map = enabled_plugins_view(cwd, env);
+    let enabled = crate::settings::schema::is_plugin_enabled_in(Some(&enabled_map), plugin_id);
 
     if json_output {
         let mut records_json = serde_json::to_value(&records).unwrap_or(Value::Null);
@@ -815,6 +806,7 @@ mod tests {
     use crate::cli::commands::test_env;
     use crate::settings::scope::user_settings_path;
     use crate::settings::store::update_installed_plugins;
+    use serde_json::Map;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use tempfile::tempdir;
