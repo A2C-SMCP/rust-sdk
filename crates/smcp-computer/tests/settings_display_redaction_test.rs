@@ -240,7 +240,8 @@ fn boot_approval_skip_redacts_bundled_server_names() {
     )
     .unwrap();
 
-    let install = home.path().join("plugin-install");
+    // #325：账本 installPath 契约要求落回 SKILL Home（路径守卫拒绝 Home 外/逃逸路径）。
+    let install = skill_home.path().join("plugin-install");
     let servers_dir = install.join("mcp-servers");
     fs::create_dir_all(&servers_dir).unwrap();
     fs::write(
