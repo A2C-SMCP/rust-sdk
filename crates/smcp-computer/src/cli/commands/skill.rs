@@ -187,7 +187,6 @@ pub async fn rebuild_registry(home: &Path, env: Option<&EnvMap>) -> SkillRegistr
                 plugin_filter: None,
                 auto_update,
                 refresh: false,
-                allow_unguarded_refresh: false,
                 timeout: None,
                 env,
                 recorder: None,

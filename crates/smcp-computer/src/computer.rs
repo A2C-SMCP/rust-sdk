@@ -1639,9 +1639,12 @@ impl<S: Session> Computer<S> {
             )
             .await
         };
-        if res.is_ok() {
-            self.mark_skills_dirty();
-            self.emit_governance_config_change().await;
+        // #325：prune 失败（合法名但 pruned 为空）且无 plugin 被卸载 → 无实际变更，不标脏/不广播。
+        if let Ok(outcome) = &res {
+            if !outcome.pruned.is_empty() || !outcome.uninstalled_plugins.is_empty() {
+                self.mark_skills_dirty();
+                self.emit_governance_config_change().await;
+            }
         }
         res
     }

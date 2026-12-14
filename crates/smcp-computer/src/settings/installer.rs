@@ -1628,7 +1628,15 @@ pub async fn uninstall_plugin(
         if let Some(ip) = rec.install_path.as_deref().filter(|s| !s.is_empty()) {
             if !ext_clone_still_referenced {
                 // #271：只删 plugin 独占外部 clone；共享 catalog 树保留（归 marketplace 级清理）。
-                remove_plugin_install_path(Path::new(ip), home, &marketplace, &plugin);
+                if remove_plugin_install_path(Path::new(ip), home, &marketplace, &plugin)
+                    == crate::settings::reconciler::InstallPathRemoval::Failed
+                {
+                    tracing::error!(
+                        plugin = %plugin_id,
+                        path = %ip,
+                        "uninstall: failed to remove exclusive plugin clone; residual tree remains"
+                    );
+                }
             }
         }
         for id in &rec.mcp_servers {
@@ -2220,6 +2228,7 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::settings::store::{installed_plugins_path, update_known_marketplaces};
+    use crate::skills::staging::stage_marketplace_skills_unguarded;
 
     // ---- 纯单元 / pure ------------------------------------------------------
     #[test]
@@ -3534,14 +3543,13 @@ mod tests {
         assert_ne!(head_before, upstream_head, "夹具应制造上游新提交");
 
         let mut reg = SkillRegistry::new();
-        let skills = stage_marketplace_skills(
+        let skills = stage_marketplace_skills_unguarded(
             "acme",
             &source,
             &mut reg,
             &home,
             MarketplaceStageOptions {
                 refresh: true,
-                allow_unguarded_refresh: true,
                 env: Some(&env),
                 ..Default::default()
             },
@@ -3597,6 +3605,35 @@ mod tests {
             head_before,
             "守卫拒绝后不得执行原地 git pull"
         );
+    }
+
+    /// #325 守卫边界：clone 缺失时 `refresh=true` 仍正常 clone（无既有内容可绕过）。
+    #[tokio::test]
+    async fn stage_refresh_missing_clone_still_clones_325() {
+        let tmp = TempDir::new().unwrap();
+        let (home, env, source) = setup_installed_catalog(&tmp, false).await;
+        let catalog = home.join("marketplace/acme");
+        fs::remove_dir_all(&catalog).unwrap();
+        assert!(!catalog.exists());
+
+        let mut reg = SkillRegistry::new();
+        let skills = stage_marketplace_skills(
+            "acme",
+            &source,
+            &mut reg,
+            &home,
+            MarketplaceStageOptions {
+                refresh: true,
+                env: Some(&env),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            !skills.is_empty(),
+            "clone 缺失时 refresh=true 应正常 clone 并注册: {skills:?}"
+        );
+        assert!(catalog.join(".git").exists(), "catalog 应被重新 clone");
     }
 
     /// 外部 Git clone：卸载仍删除 plugin 独占的 `.plugins/<mp>/<plugin>`，不碰共享 catalog。
@@ -3770,14 +3807,13 @@ mod tests {
         git(&["add", "-A"], &repo);
         git(&["commit", "-qm", "relative"], &repo);
         let mut throwaway = SkillRegistry::new();
-        stage_marketplace_skills(
+        stage_marketplace_skills_unguarded(
             "acme",
             &source_git,
             &mut throwaway,
             &home,
             MarketplaceStageOptions {
                 refresh: true,
-                allow_unguarded_refresh: true,
                 ..Default::default()
             },
         )
@@ -4770,14 +4806,13 @@ mod tests {
         git(&["add", "-A"], &repo);
         git(&["commit", "-qm", "relative"], &repo);
         let mut throwaway = SkillRegistry::new();
-        stage_marketplace_skills(
+        stage_marketplace_skills_unguarded(
             "acme",
             &source_git,
             &mut throwaway,
             &home,
             MarketplaceStageOptions {
                 refresh: true,
-                allow_unguarded_refresh: true,
                 ..Default::default()
             },
         )

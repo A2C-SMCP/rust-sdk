@@ -37,7 +37,7 @@ use crate::settings::redaction::{
     git_url_for_display, known_git_source_for_display, redact_git_urls_in_text,
     untrusted_name_for_display,
 };
-use crate::settings::schema::FIELD_TRUSTED_MARKETPLACES;
+use crate::settings::schema::{is_valid_marketplace_name, FIELD_TRUSTED_MARKETPLACES};
 use crate::settings::scope::{load_settings_file, user_settings_path, EnvMap};
 use crate::settings::store::{
     load_installed_plugins, load_known_marketplaces, update_known_marketplaces,
@@ -333,12 +333,18 @@ pub async fn marketplace_add(
                             env,
                         );
                     } else {
-                        crate::settings::reconciler::prune_marketplaces(
+                        let pruned = crate::settings::reconciler::prune_marketplaces(
                             std::slice::from_ref(&outcome.name),
                             registry,
                             home,
                             &store,
                         );
+                        if pruned.is_empty() {
+                            msg_dim(&format!(
+                                "warning: failed to clean up marketplace {:?} after trust write failure",
+                                outcome.name
+                            ));
+                        }
                     }
                 }
                 return err(
@@ -572,6 +578,19 @@ pub async fn marketplace_remove(
         Ok(o) => o,
         Err(e) => return err(&e.to_string(), json_output, EXIT_USER_ERROR),
     };
+
+    // #325：合法名的 prune 失败（删除受阻 → 账本与 SKILL 保留）必须报错并**跳过** trust 撤销；
+    // 否则用户看到「removed」且信任被撤销，而账本/磁盘树仍在（对齐 python CLI：name not in pruned 报错）。
+    if is_valid_marketplace_name(name) && outcome.pruned.is_empty() {
+        return err(
+            &format!(
+                "failed to remove marketplace {display_name:?}: files could not be deleted \
+                 (ledger and skills kept; see logs)"
+            ),
+            json_output,
+            EXIT_USER_ERROR,
+        );
+    }
 
     // 撤销信任，避免 trustedMarketplaces 只增不减（user scope）。best-effort：对标 Python（marketplace.py:309
     // 无错误处理）——写失败仅告警、**不**把已完成的卸载/prune 级联翻成用户错（destructive 工作已落地）。
@@ -1605,6 +1624,63 @@ mod tests {
         .await;
         assert_eq!(code, EXIT_OK);
         assert!(load_trusted(Some(&env)).is_empty());
+    }
+
+    /// #325 🔴：prune 删除失败（clone 为逃逸 symlink）→ CLI 报用户错、不撤销 trust、账本保留。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_prune_failure_is_user_error_and_keeps_trust_325() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        let mut registry = SkillRegistry::new();
+        let url = build_marketplace_repo(&dir.path().join("repo"), "team-tools");
+        marketplace_add(
+            &mut registry,
+            home,
+            Some(&env),
+            &url,
+            MarketplaceAddOptions {
+                trust: true,
+                json_output: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(load_trusted(Some(&env)), vec!["team-tools".to_string()]);
+
+        // 把 clone 换成指向 Home 外的 symlink → safe_rmtree 拒删 → prune 失败。
+        let clone = home.join("marketplace/team-tools");
+        std::fs::remove_dir_all(&clone).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, &clone).unwrap();
+
+        let code = marketplace_remove(
+            &mut registry,
+            home,
+            Some(&env),
+            "team-tools",
+            MarketplaceRemoveOptions {
+                keep_plugins: true,
+                json_output: true,
+                ..Default::default()
+            },
+            &std::collections::HashSet::new(),
+        )
+        .await;
+        assert_eq!(code, EXIT_USER_ERROR, "prune 失败必须非零退出");
+        assert_eq!(
+            load_trusted(Some(&env)),
+            vec!["team-tools".to_string()],
+            "prune 失败不得撤销 trust"
+        );
+        let known = crate::settings::store::load_known_marketplaces(Some(home), Some(&env));
+        assert!(
+            known.account.marketplaces.contains_key("team-tools"),
+            "prune 失败必须保留账本条目"
+        );
     }
 
     #[tokio::test]

@@ -228,6 +228,9 @@ pub struct MarketplaceRemoveOutcome {
     /// 被移除的 marketplace 名 / removed marketplace name。
     pub name: String,
     /// 实际 prune 的 marketplace 名 / actually-pruned marketplace names。
+    ///
+    /// #325：合法名但磁盘树删除失败（越界/符号链接逃逸/IO）时为空——此时账本条目与 SKILL **保留**，
+    /// 调用方（CLI/GUI）据此视为失败（CLI 返回用户错且不撤销 trust），重试 remove 可收敛。
     pub pruned: Vec<String>,
     /// 级联卸载的 plugin id / cascaded-uninstalled plugin ids。
     pub uninstalled_plugins: Vec<String>,
@@ -904,6 +907,9 @@ pub async fn refresh_marketplaces(
 ///
 /// trust 撤销由 CLI 在调用后自理（user-scope，best-effort，不属本编排）。
 ///
+/// #325：合法名的 prune 被拒/失败时账本条目与 SKILL 保留，[`MarketplaceRemoveOutcome::pruned`] 为空
+/// ——调用方据此判失败（CLI 返回用户错且不撤销 trust），重试 remove 可收敛。
+///
 /// # Errors
 /// 未知 marketplace → [`GovernanceError::UnknownMarketplace`]。级联卸载内部失败按既有语义吞掉（best-effort，
 /// 仅统计 `Ok(true)`），不向上抛断。
@@ -1508,6 +1514,57 @@ mod tests {
         assert_eq!(outcome.name, "skills");
         assert!(outcome.kept_plugins);
         assert!(!marketplace_name_taken(home, None, "skills"));
+    }
+
+    /// #325 🔴：合法名 prune 删除失败（clone 为逃逸 symlink）→ `pruned` 为空（失败信号）、账本保留。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_prune_failure_reports_empty_pruned_and_keeps_ledger_325() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let mp_root = home.join("marketplace");
+        std::fs::create_dir_all(&mp_root).unwrap();
+        symlink(&outside, &mp_root.join("skills")).unwrap();
+        update_known_marketplaces(
+            |data| {
+                data.account.marketplaces.insert(
+                    "skills".to_string(),
+                    KnownMarketplaceEntry {
+                        manifest_name_baseline: None,
+                        source: json!({"type": "git", "url": "https://example.com/skills.git"}),
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(home),
+            None,
+        )
+        .unwrap();
+        let mut registry = SkillRegistry::new();
+        let outcome = remove_marketplace(
+            &mut registry,
+            home,
+            None,
+            "skills",
+            RemoveMarketplaceParams {
+                keep_plugins: true,
+                hooks: None,
+            },
+            &std::collections::HashSet::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            outcome.pruned.is_empty(),
+            "删除失败时 pruned 必须为空（显式失败信号）"
+        );
+        assert!(
+            marketplace_name_taken(home, None, "skills"),
+            "账本条目必须保留"
+        );
     }
 
     #[tokio::test]

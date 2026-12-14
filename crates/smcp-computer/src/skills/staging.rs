@@ -1263,14 +1263,9 @@ pub struct MarketplaceStageOptions<'a> {
     pub plugin_filter: Option<&'a HashSet<String>>,
     /// 物化记录的 autoUpdate 旗 / autoUpdate flag。
     pub auto_update: bool,
-    /// `true` → 已存在 catalog 走 pull、独立 plugin 重 clone（sha-pin 例外）/ refresh mode。
+    /// `true` → 已存在 catalog 走 pull（**#325 起被守卫拒绝**，见 [`stage_marketplace_skills`]）、
+    /// clone 缺失时正常 clone / refresh mode.
     pub refresh: bool,
-    /// #325：显式允许低层 `refresh=true` 的原地 `git pull`（绕过 §5.14 来料清单名校验）。
-    ///
-    /// 默认 `false`：clone 已存在且 `refresh=true` 时 [`stage_marketplace_skills`] 拒绝执行（ERROR +
-    /// 返回空），强制管理路径改走 `refresh_marketplace_working_copy` / `refresh_marketplace_clone`
-    /// 守卫原语。仅测试夹具与非管理底层复用应置 `true`。
-    pub allow_unguarded_refresh: bool,
     /// 单次 git 操作超时（`None` → [`DEFAULT_GIT_TIMEOUT`]）/ per-op timeout。
     pub timeout: Option<Duration>,
     /// git 子进程环境（`None` → 进程环境）/ git env。
@@ -1290,14 +1285,40 @@ pub struct MarketplaceStageOptions<'a> {
 /// `refresh=true` 调用本函数——它们必须经 `refresh_marketplace_working_copy` / `refresh_marketplace_clone`
 /// 的守卫路径（fetch → 清单校验 → ff / staged swap）。
 ///
-/// #325 起守卫**强制**：clone 已存在且 `refresh=true` 时必须显式设置
-/// [`MarketplaceStageOptions::allow_unguarded_refresh`]，否则拒绝执行（ERROR + 返回空，不 pull）。
+/// #325 起守卫**强制**：clone 已存在且 `refresh=true` 时本函数直接拒绝执行（ERROR + 返回空，不 pull、
+/// 不写账本）。clone 缺失时 `refresh=true` 仍正常 clone（无既有内容可绕过）。crate 内测试夹具如需
+/// 低层原地 pull，使用 crate 内部的 `stage_marketplace_skills_unguarded`（非公开 API，仅 `cfg(test)`）。
 pub async fn stage_marketplace_skills(
     name: &str,
     source: &Value,
     registry: &mut SkillRegistry,
     home: &Path,
     options: MarketplaceStageOptions<'_>,
+) -> Vec<String> {
+    stage_marketplace_skills_inner(name, source, registry, home, options, false).await
+}
+
+/// #325（crate 内部/测试夹具）：显式允许低层 `refresh=true` 的原地 `git pull`（绕过 §5.14 来料校验）。
+///
+/// 仅供 crate 内测试夹具与非管理底层复用；公开 API 不暴露该旁路。
+#[cfg(test)]
+pub(crate) async fn stage_marketplace_skills_unguarded(
+    name: &str,
+    source: &Value,
+    registry: &mut SkillRegistry,
+    home: &Path,
+    options: MarketplaceStageOptions<'_>,
+) -> Vec<String> {
+    stage_marketplace_skills_inner(name, source, registry, home, options, true).await
+}
+
+async fn stage_marketplace_skills_inner(
+    name: &str,
+    source: &Value,
+    registry: &mut SkillRegistry,
+    home: &Path,
+    options: MarketplaceStageOptions<'_>,
+    allow_unguarded_refresh: bool,
 ) -> Vec<String> {
     let timeout = options.timeout.unwrap_or(DEFAULT_GIT_TIMEOUT);
     let env = options.env;
@@ -1323,12 +1344,12 @@ pub async fn stage_marketplace_skills(
     let mut changed = false;
     let clone_result = if clone_dir.exists() {
         if options.refresh {
-            if !options.allow_unguarded_refresh {
-                // #325：强制守卫——原地 pull 绕过 §5.14 来料清单名校验，必须显式 opt-in。
+            if !allow_unguarded_refresh {
+                // #325：强制守卫——原地 pull 绕过 §5.14 来料清单名校验，必须走守卫原语。
                 tracing::error!(
                     marketplace = %name,
-                    "stage_marketplace_skills: refresh=true on existing clone requires \
-                     allow_unguarded_refresh opt-in (use the guarded refresh path instead)"
+                    "stage_marketplace_skills: refusing unguarded refresh=true on existing clone \
+                     (use refresh_marketplace_working_copy / refresh_marketplace_clone)"
                 );
                 return Vec::new();
             }
