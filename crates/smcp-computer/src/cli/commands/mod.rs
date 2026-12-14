@@ -194,23 +194,16 @@ pub(crate) fn enabled_plugins_view_with_flag(
     enabled_plugins_map_from_settings(&resolved_settings(cwd, env, flag_path))
 }
 
-/// 五层合并视图的 `enabledPlugins` 映射（无 flag 层；plugin list/info 既有入口）。
-pub(crate) fn enabled_plugins_view(cwd: Option<&Path>, env: Option<&EnvMap>) -> Map<String, Value> {
-    enabled_plugins_view_with_flag(cwd, env, None)
-}
-
-/// 解析 enabledPlugins 并把校验错误格式化为可展示诊断（#326：rebuild_registry 用，避免静默吞错）。
+/// 解析 enabledPlugins 并把校验错误格式化为可展示诊断（#326：plugin/skill CLI 视图共用，避免静默吞错）。
 pub(crate) fn enabled_plugins_with_diagnostics(
     cwd: Option<&Path>,
     env: Option<&EnvMap>,
     flag_path: Option<&Path>,
 ) -> (Map<String, Value>, Vec<String>) {
+    let enabled = enabled_plugins_view_with_flag(cwd, env, flag_path);
     let resolved = resolved_settings_with_errors(cwd, env, flag_path);
     let diagnostics = format_settings_errors(&resolved.errors);
-    (
-        enabled_plugins_map_from_settings(&resolved.settings),
-        diagnostics,
-    )
+    (enabled, diagnostics)
 }
 
 /// 把 settings 校验错误格式化为人读警示行（**纯函数**，供 boot 批准流程与 `settings show` 共用）/ format.

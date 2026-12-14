@@ -35,8 +35,8 @@ use commands::marketplace::{
     marketplace_remove, marketplace_set, MarketplaceAddOptions, MarketplaceRemoveOptions,
 };
 use commands::plugin::{
-    plugin_disable, plugin_enable_with_paths, plugin_gc, plugin_info, plugin_install, plugin_list,
-    plugin_uninstall, PluginInstallOptions,
+    plugin_disable, plugin_enable_with_paths, plugin_gc, plugin_info_with_settings, plugin_install,
+    plugin_list_with_settings, plugin_uninstall, PluginInstallOptions,
 };
 use commands::settings::{settings_edit, settings_get, settings_set, settings_show};
 use commands::skill::{rebuild_registry_with_context, skill_info, skill_list};
@@ -413,6 +413,13 @@ fn migrate_governance_once(home: &Path) {
     }
 }
 
+/// 将 registry 重建产生的 settings/迁移诊断输出到 CLI stderr（库 API 不写宿主 stderr；#326）。
+fn report_registry_diagnostics(diagnostics: &[String]) {
+    for line in diagnostics {
+        eprintln!("{line}");
+    }
+}
+
 // ── 非交互子命令分发（不 boot Computer；离线 registry）/ non-interactive dispatch ──
 async fn dispatch_marketplace(action: MarketplaceCmd, root: &RootState) -> i32 {
     let home = skill_home();
@@ -440,9 +447,15 @@ async fn dispatch_marketplace(action: MarketplaceCmd, root: &RootState) -> i32 {
     migrate_governance_once(&home);
     let flag_settings_path = normalize_root_flag_path(root);
     let cwd = std::env::current_dir().ok();
-    let mut registry =
-        rebuild_registry_with_context(&home, None, flag_settings_path.as_deref(), cwd.as_deref())
-            .await;
+    let (mut registry, diagnostics) = rebuild_registry_with_context(
+        &home,
+        None,
+        flag_settings_path.as_deref(),
+        cwd.as_deref(),
+        None,
+    )
+    .await;
+    report_registry_diagnostics(&diagnostics);
     match action {
         MarketplaceCmd::Add {
             git_url,
@@ -533,9 +546,23 @@ async fn dispatch_plugin(action: PluginCmd, root: &RootState) -> i32 {
     // #98：project/local scope 锚定进程 cwd（`Computer` 不再持有 workspace）。
     let cwd = std::env::current_dir().ok();
     let flag_settings_path = normalize_root_flag_path(root);
-    let mut registry =
-        rebuild_registry_with_context(&home, None, flag_settings_path.as_deref(), cwd.as_deref())
-            .await;
+    // #326：mutation 入口（install/enable）必须确保目标 marketplace catalog 已物化（修复/缓存清理后
+    // clone 缺失时自动自愈 clone）；只读 skill list/info 保持空 filter 跳过、不触网。
+    let ensure_marketplace = match &action {
+        PluginCmd::Install { id, .. } | PluginCmd::Enable { id, .. } => {
+            crate::settings::schema::split_enabled_plugin_key(id).map(|(_, mp)| mp.to_string())
+        }
+        _ => None,
+    };
+    let (mut registry, diagnostics) = rebuild_registry_with_context(
+        &home,
+        None,
+        flag_settings_path.as_deref(),
+        cwd.as_deref(),
+        ensure_marketplace.as_deref(),
+    )
+    .await;
+    report_registry_diagnostics(&diagnostics);
     match action {
         PluginCmd::Install {
             id,
@@ -615,10 +642,22 @@ async fn dispatch_plugin(action: PluginCmd, root: &RootState) -> i32 {
         PluginCmd::Disable { id, json } => {
             plugin_disable(&mut registry, &home, None, &id, &HashSet::new(), None, json).await
         }
-        PluginCmd::List { available, json } => {
-            plugin_list(&home, None, cwd.as_deref(), available, json)
-        }
-        PluginCmd::Info { id, json } => plugin_info(&home, None, &id, cwd.as_deref(), json),
+        PluginCmd::List { available, json } => plugin_list_with_settings(
+            &home,
+            None,
+            cwd.as_deref(),
+            flag_settings_path.as_deref(),
+            available,
+            json,
+        ),
+        PluginCmd::Info { id, json } => plugin_info_with_settings(
+            &home,
+            None,
+            &id,
+            cwd.as_deref(),
+            flag_settings_path.as_deref(),
+            json,
+        ),
         PluginCmd::Gc { json } => {
             plugin_gc(
                 &mut registry,
@@ -705,9 +744,15 @@ async fn dispatch_skill(action: SkillCmd, root: &RootState) -> i32 {
     migrate_governance_once(&home);
     let cwd = std::env::current_dir().ok();
     let flag_settings_path = normalize_root_flag_path(root);
-    let registry =
-        rebuild_registry_with_context(&home, None, flag_settings_path.as_deref(), cwd.as_deref())
-            .await;
+    let (registry, diagnostics) = rebuild_registry_with_context(
+        &home,
+        None,
+        flag_settings_path.as_deref(),
+        cwd.as_deref(),
+        None,
+    )
+    .await;
+    report_registry_diagnostics(&diagnostics);
     match action {
         SkillCmd::List { source, json } => skill_list(&registry, source.as_deref(), json),
         SkillCmd::Info { name, json } => skill_info(&registry, &name, json),

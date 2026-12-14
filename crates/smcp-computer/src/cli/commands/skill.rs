@@ -5,14 +5,17 @@
 * 最后修改日期: 2026/06/10
 * 版权: 2023 JQQ. All rights reserved.
 * 依赖: serde_json
-* 描述: `skill` 命令 handler（跨源扁平视图：list / info 两个只读动词）
-*       Skill command handlers (read-only list/info).
+* 描述: `skill` 命令 handler（跨源扁平视图：list / info 两个查询动词）
+*       Skill command handlers (query list/info).
 *
 * 对标 Python `a2c_smcp/computer/cli/commands/skill.py`：skill **没有** install/uninstall/enable/disable
 * （经 plugin 层 / server add-rm / 文件操作完成）。CLI 只暴露 list / info（§4.4）。list 跨三源（marketplace/
 * mcp/user）扁平展示 name / source / enabled / orphan，`--source mp|mcp|user` 过滤。REPL 直读 `Computer`
 * 活跃 registry（#54）；Typer 非交互在新进程经 [`rebuild_registry`] 离线重建（marketplace clone + user DropIn；
 * mcp 源需 live 服务器 → 非交互不列）。
+*
+* #326：list/info 是**查询**命令，但首次读取 legacy（pre-v0.3.0）home 会触发一次性幂等迁移（写
+* `installed_plugins_intent.json` 与 `enabledPlugins=true`，空账本也落空 intent 标记）；迁移失败仅告警不崩溃。
 */
 
 use std::path::Path;
@@ -163,30 +166,47 @@ pub fn skill_info(registry: &SkillRegistry, name: &str, json_output: bool) -> i3
 /// 所属 marketplace 做 stage（`plugin_filter` 非空）；空 filter 的 marketplace（纯 add-only / 全禁用）
 /// 直接跳过——不读清单、不校验、不 clone（缺 clone 也不会触网/超时）。已物化 clone 走 `refresh=false`
 /// 复用本地树（不触网）；仅当已装∧启用 plugin 的 catalog clone 缺失时，stage 才按既有语义 clone 源。
-/// **mcp 源不在此**（需运行中 MCP 服务器，仅 REPL 可见）。
+/// `ensure_marketplace` 显式请求时（mutation 入口 install/enable）即使 filter 为空也 stage 目标 marketplace
+/// 以物化缺失 catalog（不注册未启用技能）。**mcp 源不在此**（需运行中 MCP 服务器，仅 REPL 可见）。
 ///
 /// #326：按 plugin 粒度过滤避免 mixed marketplace 同名 plugin 抢注后 `skill list/info` 展示错误
-/// source/path；与 boot 活跃集及 REPL 过滤口径一致。settings 校验错误输出到 stderr（不静默吞）。
+/// source/path；与 boot 活跃集及 REPL 过滤口径一致。**首次读取 legacy home 会触发一次性幂等
+/// `migrate_ledger_to_intent_once` 迁移**（写 intent/enabledPlugins；空账本也落空 intent 标记）。
+///
+/// 公开入口**不向宿主 stderr 写诊断**（静默 + `tracing::warn!`）；CLI dispatch 使用
+/// `rebuild_registry_with_context` 取诊断并输出 stderr。
 pub async fn rebuild_registry(home: &Path, env: Option<&EnvMap>) -> SkillRegistry {
-    rebuild_registry_with_context(home, env, None, None).await
+    let (registry, diagnostics) = rebuild_registry_with_context(home, env, None, None, None).await;
+    for line in diagnostics {
+        tracing::warn!(diagnostic = %line, "rebuild_registry diagnostic");
+    }
+    registry
 }
 
-/// 带 CLI 上下文（flag settings 路径 + cwd 锚点）的重建变体（#326；公开 `rebuild_registry` 签名保持兼容）。
+/// 带 CLI 上下文（flag settings 路径 + cwd 锚点 + mutation ensure 目标）的重建变体（#326；公开
+/// `rebuild_registry` 签名保持兼容）。返回 `(registry, diagnostics)`——库层不写宿主 stderr，由调用方呈现。
 pub(crate) async fn rebuild_registry_with_context(
     home: &Path,
     env: Option<&EnvMap>,
     flag_settings_path: Option<&Path>,
     cwd: Option<&Path>,
-) -> SkillRegistry {
+    ensure_marketplace: Option<&str>,
+) -> (SkillRegistry, Vec<String>) {
     let mut registry = SkillRegistry::new();
+    let mut diagnostics: Vec<String> = Vec::new();
+    // #326：public `rebuild_registry` 同样处理 legacy home（不再只在 CLI dispatch 迁移）；幂等。
+    if let Err(e) = crate::settings::installer::migrate_ledger_to_intent_once(home, env) {
+        let msg = format!("v0.3.0 ledger-to-intent migration failed (non-blocking): {e}");
+        tracing::warn!("{msg}");
+        diagnostics.push(msg);
+    }
     let known = load_known_marketplaces(Some(home), env).account;
     let installed = load_installed_plugins_intent(Some(home), env)
         .account
         .installed_plugins;
-    let (enabled, diagnostics) = enabled_plugins_with_diagnostics(cwd, env, flag_settings_path);
-    for line in diagnostics {
-        eprintln!("{line}");
-    }
+    let (enabled, settings_diagnostics) =
+        enabled_plugins_with_diagnostics(cwd, env, flag_settings_path);
+    diagnostics.extend(settings_diagnostics);
     // #275：已装 plugin 的 marketplace 优先 stage（同一份 installed 快照推导 intent 顺序，避免二次读文件
     // 导致 priority/filter 不同快照），避免 add-only 源凭 known 载入序抢占同名 SKILL 所有权。
     let priority = installed_marketplace_order_from_installed(&installed);
@@ -207,8 +227,10 @@ pub(crate) async fn rebuild_registry_with_context(
             &installed,
             Some(&enabled),
         );
-        if filter.is_empty() {
-            // #326：未安装/未启用 plugin 的 marketplace 不 stage（无需校验/不触发缺失 clone 的网络拉取）。
+        let force_stage = ensure_marketplace == Some(name.as_str());
+        if filter.is_empty() && !force_stage {
+            // #326：未安装/未启用 plugin 的 marketplace 不 stage（无需校验/不触发缺失 clone 的网络拉取）；
+            // mutation ensure 目标例外（install/enable 需物化 catalog，绝不注册未启用技能）。
             continue;
         }
         let auto_update = rec
@@ -233,7 +255,7 @@ pub(crate) async fn rebuild_registry_with_context(
         .await;
     }
     stage_user_skills(&mut registry, home);
-    registry
+    (registry, diagnostics)
 }
 
 #[cfg(test)]
@@ -798,6 +820,145 @@ mod tests {
         assert!(
             registry.resolve("alpha:code-review").is_none(),
             "enabledPlugins 缺席（未启用）不得进入 registry"
+        );
+    }
+
+    /// #326：公开库 API `rebuild_registry(home, env)` 也处理 legacy home（仅账本无 intent）：
+    /// 内部幂等迁移写 intent + enabledPlugins，并展示 legacy 技能（不再只在 CLI dispatch 迁移）。
+    #[tokio::test]
+    async fn rebuild_registry_public_migrates_legacy_ledger_326() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let env = isolated_env(home);
+        let repo = home.join("repo-a");
+        let _url =
+            build_marketplace_repo_with_plugins(&repo, "mp-a", &[("alpha", "legacy content")]);
+        let catalog = home.join("marketplace/mp-a");
+        std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        git(
+            &[
+                "clone",
+                "-q",
+                repo.to_str().unwrap(),
+                catalog.to_str().unwrap(),
+            ],
+            home,
+        );
+        update_known_marketplaces(
+            |f| {
+                f.account.marketplaces.insert(
+                    "mp-a".to_string(),
+                    crate::settings::reconciler::KnownMarketplaceEntry {
+                        manifest_name_baseline: None,
+                        source: json!({"type": "git", "url": format!("file://{}", repo.display())}),
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        // 仅账本（无 intent、无 enabledPlugins）——v0.2.x legacy home。
+        crate::settings::store::update_installed_plugins(
+            |f| {
+                f.account.plugins.insert(
+                    "alpha@mp-a".to_string(),
+                    vec![crate::settings::InstalledPluginRecord {
+                        install_path: Some(catalog.join("plugins/alpha").display().to_string()),
+                        mcp_servers: Vec::new(),
+                        extra: Map::from_iter([("scope".to_string(), json!("user"))]),
+                    }],
+                );
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        assert!(!crate::settings::store::installed_plugins_intent_path(Some(home), None).exists());
+
+        let registry = rebuild_registry(home, Some(&env)).await;
+        let alpha = registry
+            .resolve("alpha:code-review")
+            .expect("legacy 账本迁移后应展示 alpha");
+        assert_eq!(alpha.source, "marketplace:mp-a");
+        assert_eq!(alpha.description, "legacy content");
+
+        let intent = crate::settings::store::load_installed_plugins_intent(Some(home), Some(&env))
+            .account
+            .installed_plugins;
+        assert!(
+            intent.contains("alpha@mp-a"),
+            "迁移须回填 intent: {intent:?}"
+        );
+        let enabled = crate::cli::commands::enabled_plugins_view_with_flag(None, Some(&env), None);
+        assert_eq!(
+            enabled.get("alpha@mp-a"),
+            Some(&Value::Bool(true)),
+            "迁移须补 enabledPlugins=true"
+        );
+    }
+
+    /// #326：上下文变体返回 settings 诊断（不直接向宿主 stderr 写入）；公开入口不崩溃。
+    #[tokio::test]
+    async fn rebuild_registry_with_context_returns_diagnostics_326() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let env = isolated_env(home);
+        let settings = crate::settings::scope::user_settings_path(Some(&env));
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, r#"{"enabledPlugins":[]}"#).unwrap();
+
+        let (registry, diagnostics) =
+            rebuild_registry_with_context(home, Some(&env), None, None, None).await;
+        assert!(registry.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .any(|line| line.contains("settings.json") && line.contains("enabledPlugins")),
+            "诊断须返回给调用方呈现: {diagnostics:?}"
+        );
+        // 公开入口同样不崩溃（诊断经 tracing.warn!，库层不写宿主 stderr）。
+        let registry = rebuild_registry(home, Some(&env)).await;
+        assert!(registry.is_empty());
+    }
+
+    /// #326：`ensure_marketplace` 强制 stage 目标 marketplace 以物化缺失 catalog（mutation 入口），
+    /// 但不注册未启用技能；无 ensure 时空 filter 仍跳过不 clone。
+    #[tokio::test]
+    async fn rebuild_registry_ensure_marketplace_materializes_without_skills_326() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let env = isolated_env(home);
+        let url = build_marketplace_repo_with_plugins(
+            &home.join("repo-addonly"),
+            "mp-addonly",
+            &[("alpha", "from add-only")],
+        );
+        update_known_marketplaces(
+            |f| {
+                f.account.marketplaces.insert(
+                    "mp-addonly".to_string(),
+                    crate::settings::reconciler::KnownMarketplaceEntry {
+                        manifest_name_baseline: None,
+                        source: json!({"type": "git", "url": url}),
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        let (registry, _) =
+            rebuild_registry_with_context(home, Some(&env), None, None, Some("mp-addonly")).await;
+        assert!(
+            home.join("marketplace/mp-addonly").is_dir(),
+            "ensure 目标应物化缺失 catalog"
+        );
+        assert!(
+            registry.is_empty(),
+            "ensure 只物化 catalog，不得注册未安装/未启用技能"
         );
     }
 }

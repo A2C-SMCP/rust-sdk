@@ -68,7 +68,7 @@ use crate::mcp_clients::model::{BundleId, MCPServerConfig};
 use crate::settings::installer::materialize_plugin_record;
 use crate::settings::reconciler::{declared_marketplaces, source_for_log, REASON_SOURCE_CONFLICT};
 use crate::settings::schema::{
-    sanitized_marketplace_error, SettingsScope, SettingsValidationError,
+    sanitized_marketplace_error, split_enabled_plugin_key, SettingsScope, SettingsValidationError,
     FIELD_EXTRA_KNOWN_MARKETPLACES,
 };
 use crate::settings::scope::EnvMap;
@@ -329,8 +329,8 @@ pub async fn recover_marketplace_skills(
     let mut by_marketplace: IndexMap<String, (HashSet<String>, Vec<String>)> = IndexMap::new();
 
     for pid in &intent.installed_plugins {
-        let Some((plugin, marketplace)) = pid.split_once('@') else {
-            // 无 '@'（本地-only 记录）→ 非 marketplace plugin，恢复不涉及。
+        let Some((plugin, marketplace)) = split_enabled_plugin_key(pid) else {
+            // 非法 key / 本地-only → 非 marketplace plugin，恢复不涉及。
             continue;
         };
         if !plugin_enabled(declared, pid) {
@@ -498,7 +498,7 @@ pub fn collect_enabled_bundled_servers(
         // pid = `<plugin>@<marketplace>`；本地-only（无 '@'）记录**跳过**——与同文件 recover_marketplace_skills
         // (`:146`) 及 Python `collect_enabled_bundled_servers`（`_split_pid` → continue）一致：非 marketplace
         // plugin，归属恢复不涉及（严格同构；避免以退化 `marketplace:""` 归属误入 inventory）。
-        let Some((plugin, marketplace)) = pid.split_once('@') else {
+        let Some((plugin, marketplace)) = split_enabled_plugin_key(pid) else {
             continue;
         };
         for rec in records {
@@ -577,8 +577,8 @@ pub async fn rematerialize_missing_ledger_records(
     let installed = load_installed_plugins(Some(home), env).account;
 
     for pid in &intent.installed_plugins {
-        // 仅 marketplace plugin（本地-only 无 '@' → 无 bundled 归属恢复，与 collect/recover 同构）。
-        if pid.split_once('@').is_none() {
+        // 仅合法 marketplace plugin 恢复归属（非法 key / 本地-only 跳过，与 collect/recover 同构）。
+        if split_enabled_plugin_key(pid).is_none() {
             continue;
         }
         // #139：**不** gate on enabled——`installed_disabled` 也重建账本**派生缓存**（物化 ≠ 激活：

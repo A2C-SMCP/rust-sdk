@@ -262,10 +262,12 @@ fn cli_skill_list_flag_settings_enable_disable_326() {
     );
     assert_ok(&out, "install alpha@mp-a");
 
-    // 用户层未启用；flag 层 enabledPlugins=true 应可见。
+    // user=false + flag=true → 可见（flag 高于 user），且 skill/plugin 视图一致。
+    set_enabled_plugins(home, &[("alpha@mp-a", false)]);
     let flag = home.join("flag-settings.json");
     let flag_s = flag.to_string_lossy().into_owned();
     fs::write(&flag, r#"{"enabledPlugins":{"alpha@mp-a":true}}"#).unwrap();
+
     let out = run_binary(
         home,
         &skill_home,
@@ -273,8 +275,37 @@ fn cli_skill_list_flag_settings_enable_disable_326() {
     );
     assert_ok(&out, "skill list with flag enable");
     let rows = skill_rows(&out);
-    assert_eq!(rows.len(), 1, "flag 启用应可见: {rows:?}");
+    assert_eq!(rows.len(), 1, "user=false + flag=true 应可见: {rows:?}");
     assert_eq!(rows[0]["name"], "alpha:code-review", "{rows:?}");
+
+    let out = run_binary(
+        home,
+        &skill_home,
+        &["--settings", &flag_s, "plugin", "list", "--json"],
+    );
+    assert_ok(&out, "plugin list with flag enable");
+    let rows = skill_rows(&out);
+    assert_eq!(
+        rows.len(),
+        1,
+        "plugin list 应与 skill list 一致可见: {rows:?}"
+    );
+    assert_eq!(rows[0]["id"], "alpha@mp-a", "{rows:?}");
+    assert_eq!(rows[0]["enabled"], true, "{rows:?}");
+    let out = run_binary(
+        home,
+        &skill_home,
+        &[
+            "--settings",
+            &flag_s,
+            "plugin",
+            "info",
+            "alpha@mp-a",
+            "--json",
+        ],
+    );
+    assert_ok(&out, "plugin info with flag enable");
+    assert_eq!(json_stdout(&out)["enabled"], true);
 
     let out = run_binary(
         home,
@@ -291,19 +322,77 @@ fn cli_skill_list_flag_settings_enable_disable_326() {
     assert_ok(&out, "skill info with flag enable");
     assert_eq!(json_stdout(&out)["source"], "marketplace:mp-a");
 
-    // flag 层 enabledPlugins=false 应隐藏（即使已安装）。
+    // local=true + flag=false → 隐藏（flag 最高）；skill/plugin 视图一致。
+    let proj = home.join("proj");
+    let tfrobot = proj.join(".tfrobot");
+    fs::create_dir_all(&tfrobot).unwrap();
+    fs::write(
+        tfrobot.join("settings.local.json"),
+        r#"{"enabledPlugins":{"alpha@mp-a":true}}"#,
+    )
+    .unwrap();
     fs::write(&flag, r#"{"enabledPlugins":{"alpha@mp-a":false}}"#).unwrap();
-    let out = run_binary(
+    let out = run_binary_in_dir(
         home,
         &skill_home,
+        &proj,
         &["--settings", &flag_s, "skill", "list", "--json"],
     );
-    assert_ok(&out, "skill list with flag disable");
-    assert!(skill_rows(&out).is_empty(), "flag 禁用应不可见");
+    assert_ok(&out, "skill list flag disable");
+    assert!(
+        skill_rows(&out).is_empty(),
+        "local=true + flag=false 应隐藏"
+    );
 
-    let out = run_binary(
+    let out = run_binary_in_dir(
         home,
         &skill_home,
+        &proj,
+        &["--settings", &flag_s, "plugin", "list", "--json"],
+    );
+    assert_ok(&out, "plugin list flag disable");
+    assert!(
+        skill_rows(&out).is_empty(),
+        "flag=false 时 plugin list 默认也应过滤掉 disabled"
+    );
+    let out = run_binary_in_dir(
+        home,
+        &skill_home,
+        &proj,
+        &[
+            "--settings",
+            &flag_s,
+            "plugin",
+            "list",
+            "--available",
+            "--json",
+        ],
+    );
+    assert_ok(&out, "plugin list --available flag disable");
+    let rows = skill_rows(&out);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["enabled"], false, "{rows:?}");
+
+    let out = run_binary_in_dir(
+        home,
+        &skill_home,
+        &proj,
+        &[
+            "--settings",
+            &flag_s,
+            "plugin",
+            "info",
+            "alpha@mp-a",
+            "--json",
+        ],
+    );
+    assert_ok(&out, "plugin info flag disable");
+    assert_eq!(json_stdout(&out)["enabled"], false);
+
+    let out = run_binary_in_dir(
+        home,
+        &skill_home,
+        &proj,
         &[
             "--settings",
             &flag_s,
@@ -464,6 +553,31 @@ fn cli_skill_list_malformed_settings_diagnostics_326() {
         "stderr 须有可见 settings 诊断: {stderr}"
     );
 
+    // plugin list/info 同样可见诊断（不静默吞错）。
+    let out = run_binary(home, &skill_home, &["plugin", "list", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "plugin list 不应崩溃");
+    assert!(
+        skill_rows(&out).is_empty(),
+        "enabledPlugins 非对象 → 视为未启用"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("settings.json") && stderr.contains("enabledPlugins"),
+        "plugin list stderr 须有可见 settings 诊断: {stderr}"
+    );
+    let out = run_binary(
+        home,
+        &skill_home,
+        &["plugin", "info", "alpha@mp-a", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "plugin info 不应崩溃");
+    assert_eq!(json_stdout(&out)["enabled"], false);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("settings.json") && stderr.contains("enabledPlugins"),
+        "plugin info stderr 须有可见 settings 诊断: {stderr}"
+    );
+
     // 整文件损坏 JSON → 同样有可见诊断。
     fs::write(&settings, "{not-json").unwrap();
     let out = run_binary(home, &skill_home, &["skill", "list", "--json"]);
@@ -497,22 +611,35 @@ fn cli_skill_list_legacy_dual_install_priority_326() {
         "mp-b",
         &[("alpha", "from mp-b")],
     );
-    // known 载入顺序 c → a → b（与 intent 顺序相反；c 为 add-only）。
-    add_marketplace(home, &skill_home, &url_c, "mp-c");
-    add_marketplace(home, &skill_home, &url_a, "mp-a");
+    // known 载入顺序 b → a → c（与迁移后 intent 顺序 a → b 相反；c 为 add-only），用于判别
+    // priority 是否真正按 intent 顺序而非 known map 顺序。
     add_marketplace(home, &skill_home, &url_b, "mp-b");
-    // legacy 双装同裸名 pid：intent 顺序 mp-b → mp-a，两者均 enabled=true。
+    add_marketplace(home, &skill_home, &url_a, "mp-a");
+    add_marketplace(home, &skill_home, &url_c, "mp-c");
+    // 真实 legacy 双装：仅写 installed_plugins.json 双记录（mp-a 在前、mp-b 在后；与字母序一致，
+    // 不依赖 JSON/IndexMap 保序实现），无 intent、无 enabledPlugins；首次 skill list 触发迁移。
     let intent_path = skill_home.join("installed_plugins_intent.json");
+    fs::remove_file(&intent_path).unwrap();
+    let legacy = json!({
+        "version": 1,
+        "plugins": {
+            "alpha@mp-a": [{
+                "installPath": skill_home.join("marketplace/mp-a/plugins/alpha").display().to_string(),
+                "mcpServers": [],
+                "scope": "user"
+            }],
+            "alpha@mp-b": [{
+                "installPath": skill_home.join("marketplace/mp-b/plugins/alpha").display().to_string(),
+                "mcpServers": [],
+                "scope": "user"
+            }]
+        }
+    });
     fs::write(
-        &intent_path,
-        serde_json::to_string(&json!({
-            "version": 1,
-            "installedPlugins": ["alpha@mp-b", "alpha@mp-a"]
-        }))
-        .unwrap(),
+        skill_home.join("installed_plugins.json"),
+        serde_json::to_string_pretty(&legacy).unwrap(),
     )
     .unwrap();
-    set_enabled_plugins(home, &[("alpha@mp-b", true), ("alpha@mp-a", true)]);
 
     let out = run_binary(home, &skill_home, &["skill", "list", "--json"]);
     assert_ok(&out, "skill list legacy dual install");
@@ -523,8 +650,8 @@ fn cli_skill_list_legacy_dual_install_priority_326() {
         "同裸名只展示胜出项且 add-only 不可见: {rows:?}"
     );
     assert_eq!(
-        rows[0]["source"], "marketplace:mp-b",
-        "intent 顺序优先（mp-b 先于 mp-a，与 known 载入序相反）: {rows:?}"
+        rows[0]["source"], "marketplace:mp-a",
+        "迁移后的 intent 顺序优先（mp-a 先于 mp-b，与 known 载入序相反）: {rows:?}"
     );
     let out = run_binary(
         home,
@@ -533,18 +660,91 @@ fn cli_skill_list_legacy_dual_install_priority_326() {
     );
     assert_ok(&out, "skill info");
     let info = json_stdout(&out);
-    assert_eq!(info["source"], "marketplace:mp-b", "{info}");
-    assert_eq!(info["description"], "from mp-b", "{info}");
+    assert_eq!(info["source"], "marketplace:mp-a", "{info}");
+    assert_eq!(info["description"], "from mp-a", "{info}");
     assert!(
         info["path"]
             .as_str()
             .unwrap_or_default()
-            .contains("mp-b/plugins/alpha"),
+            .contains("mp-a/plugins/alpha"),
         "{info}"
     );
     assert!(
         !info["path"].as_str().unwrap_or_default().contains("mp-c"),
         "add-only mp-c 不得进入 registry: {info}"
+    );
+    // 迁移断言：intent 内容与顺序来自 legacy 账本记录，enabled 双方均为 true。
+    let intent_text = fs::read_to_string(&intent_path).unwrap();
+    let intent_body = intent_text
+        .lines()
+        .skip_while(|line| line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let intent: Value = serde_json::from_str(&intent_body).unwrap();
+    assert_eq!(
+        intent["installedPlugins"],
+        json!(["alpha@mp-a", "alpha@mp-b"]),
+        "legacy 迁移须回填 intent 并保持账本记录顺序"
+    );
+    let settings: Value = serde_json::from_str(
+        &fs::read_to_string(home.join("xdg-config/a2c/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings["enabledPlugins"]["alpha@mp-a"], true, "{settings}");
+    assert_eq!(settings["enabledPlugins"]["alpha@mp-b"], true, "{settings}");
+}
+
+#[test]
+fn cli_bad_flag_settings_path_fails_closed_with_stderr_326() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let skill_home = home.join("skill-home");
+    fs::create_dir_all(&skill_home).unwrap();
+    let out = run_binary(
+        home,
+        &skill_home,
+        &[
+            "--settings",
+            "~bad-user/settings.json",
+            "skill",
+            "list",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "flag 路径归一失败应 fail-closed 不崩溃"
+    );
+    assert!(skill_rows(&out).is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("flag settings") && stderr.contains("fail-closed"),
+        "须输出 flag 路径不可用诊断: {stderr}"
+    );
+}
+
+#[test]
+fn cli_skill_list_unwritable_home_migration_failure_warns_326() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let skill_home = home.join("skill-home");
+    fs::create_dir_all(&skill_home).unwrap();
+    // 模拟只读/不可写 home 下首次读取触发 v0.3.0 迁移失败：intent 锁路径为目录 → 迁移写失败。
+    fs::create_dir_all(skill_home.join("installed_plugins_intent.json.lock")).unwrap();
+    let out = run_binary(home, &skill_home, &["skill", "list", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "迁移失败仅告警不得崩溃: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(skill_rows(&out).is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("迁移失败") || stderr.contains("migration failed"),
+        "迁移失败须有可见告警: {stderr}"
     );
 }
 

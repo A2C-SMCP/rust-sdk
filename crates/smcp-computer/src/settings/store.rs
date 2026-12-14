@@ -1095,7 +1095,7 @@ pub fn installed_marketplace_order(home: Option<&Path>, env: Option<&EnvMap>) ->
 ///
 /// #326：与 `rebuild_registry` 的 plugin_filter 使用**同一份** installed 快照，避免并发下 priority 与
 /// filter 来自不同快照；key 解析复用 `split_enabled_plugin_key` 合法性校验。
-pub fn installed_marketplace_order_from_installed(
+pub(crate) fn installed_marketplace_order_from_installed(
     installed: &indexmap::IndexSet<String>,
 ) -> Vec<String> {
     let mut order: Vec<String> = Vec::new();
@@ -1511,6 +1511,25 @@ mod tests {
         assert_eq!(
             installed_marketplace_order(Some(home), None),
             vec!["mp-b".to_string(), "mp-a".to_string()]
+        );
+    }
+
+    #[test]
+    fn installed_marketplace_order_from_installed_preserves_sequence_326() {
+        let installed: indexmap::IndexSet<String> = [
+            "beta@mp-b",
+            "invalid-no-at",
+            "alpha@mp-b",
+            "gamma@mp-a",
+            "delta@mp-c",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            installed_marketplace_order_from_installed(&installed),
+            vec!["mp-b".to_string(), "mp-a".to_string(), "mp-c".to_string()],
+            "同一 installed 快照保序去重；非法 key 跳过"
         );
     }
 

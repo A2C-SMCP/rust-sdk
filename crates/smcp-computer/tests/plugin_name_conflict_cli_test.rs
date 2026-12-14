@@ -1,7 +1,8 @@
 //! #275：CLI 跨 marketplace 同名 plugin 的真实二进制回归。
 //!
 //! 覆盖错误面（install/enable → `plugin_name_conflict` + 退出码 1）与「已安装来源胜过仅 add 的
-//! marketplace」的关键交互（CLI 每次命令先 `rebuild_registry`，按 installed ∧ enabled 过滤 stage）。
+//! marketplace」的关键交互（CLI 每次命令先 `rebuild_registry`，按 installed ∧ enabled 过滤 stage；
+//! mutation 入口确保目标 marketplace catalog 已物化）。
 #![cfg(feature = "cli")]
 
 use std::fs;
@@ -18,7 +19,7 @@ use smcp_computer::settings::{InstalledPluginRecord, KnownMarketplaceEntry};
 
 #[path = "common/cli_binary.rs"]
 mod cli_binary;
-use cli_binary::{build_relative_source_repo, git, json_stdout, run_binary};
+use cli_binary::{build_relative_source_repo, json_stdout, run_binary};
 
 fn seed_intent(skill_home: &Path, pids: &[&str]) {
     let pids: Vec<String> = pids.iter().map(|s| s.to_string()).collect();
@@ -432,8 +433,8 @@ fn plugin_enable_prior_true_mcp_conflict_reports_retained() {
     );
 }
 
-/// 🔴1 回归：CLI 每次命令先 `rebuild_registry`（#326 起仅 stage installed ∧ enabled plugin）。
-/// 仅 add、从未安装的 mp-a 不得凭载入序成为 owner，挡住已安装且启用的 `alpha@mp-b` 的 enable。
+/// 🔴1 回归：CLI 每次命令先 `rebuild_registry` 全量 stage 已知 marketplace。仅 add、从未安装的
+/// mp-a 不得凭载入序成为 owner，挡住已安装 `alpha@mp-b` 的 enable。
 #[test]
 fn plugin_enable_installed_plugin_wins_over_add_only_marketplace() {
     let dir = tempdir().unwrap();
@@ -470,8 +471,6 @@ fn plugin_enable_installed_plugin_wins_over_add_only_marketplace() {
         "alpha@mp-b",
         &skill_home.join("marketplace/mp-b/plugins/alpha"),
     );
-    // #326：installed ∧ enabled 才会进入 rebuild_registry stage（进而 clone 缺失 catalog）。
-    write_user_enabled(dir.path(), "alpha@mp-b");
 
     let output = run_binary(
         dir.path(),
@@ -514,14 +513,6 @@ fn plugin_uninstall_then_install_other_marketplace_succeeds() {
         None,
     )
     .unwrap();
-    // #326：add-only（未装/未启用）marketplace 的 rebuild_registry 不再自动 clone；夹具预置已物化
-    // catalog clone（真实用户经 marketplace add 获得）。
-    for (name, url) in [("mp-a", &url_a), ("mp-b", &url_b)] {
-        let repo = url.strip_prefix("file://").unwrap();
-        let dest = skill_home.join("marketplace").join(name);
-        fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        git(&["clone", "-q", repo, dest.to_str().unwrap()], dir.path());
-    }
 
     let out = run_binary(
         dir.path(),

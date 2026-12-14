@@ -28,8 +28,8 @@ use super::commands::marketplace::{
     MarketplaceRemoveOptions,
 };
 use super::commands::plugin::{
-    plugin_disable, plugin_enable_with_paths, plugin_gc, plugin_info, plugin_install, plugin_list,
-    plugin_uninstall_with_changes, PluginInstallOptions,
+    plugin_disable, plugin_enable_with_paths, plugin_gc, plugin_info_with_settings, plugin_install,
+    plugin_list_with_settings, plugin_uninstall_with_changes, PluginInstallOptions,
 };
 use super::commands::settings::{
     is_emit_key, settings_edit, settings_get, settings_set, settings_show,
@@ -252,6 +252,8 @@ pub async fn dispatch_plugin<S: Session>(comp: &Computer<S>, parts: &[&str]) {
     let reg_arc = comp.skill_registry_arc();
     // #98：project/local scope 锚定进程 cwd（`Computer` 不再持有 workspace）。
     let cwd = std::env::current_dir().ok();
+    // #326：REPL plugin list/info 与 skill/plugin CLI 一致消费 `--settings` flag 层（构造期已归一）。
+    let flag_settings_path = comp.normalized_flag_settings_path();
 
     match sub.as_str() {
         "install" => {
@@ -382,10 +384,11 @@ pub async fn dispatch_plugin<S: Session>(comp: &Computer<S>, parts: &[&str]) {
             }
         }
         "list" => {
-            plugin_list(
+            plugin_list_with_settings(
                 &home,
                 None,
                 cwd.as_deref(),
+                flag_settings_path,
                 has_flag(&args, "--available"),
                 json,
             );
@@ -395,7 +398,7 @@ pub async fn dispatch_plugin<S: Session>(comp: &Computer<S>, parts: &[&str]) {
                 msg_warn("usage: plugin info <plugin>@<marketplace>");
                 return;
             };
-            plugin_info(&home, None, id, cwd.as_deref(), json);
+            plugin_info_with_settings(&home, None, id, cwd.as_deref(), flag_settings_path, json);
         }
         "gc" => {
             let confirm = ReplConfirm;

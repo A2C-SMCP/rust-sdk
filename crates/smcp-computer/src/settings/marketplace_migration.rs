@@ -27,6 +27,9 @@
 //!
 //! **离线前提**：迁移不 clone、不触网、不写 SKILL registry；建议先停所有 Computer / python
 //! 实例再执行（迁移锁只互斥 migrate 进程，不阻断既有写入方）。
+//!
+//! 注：本模块对 legacy pid/别名做**宽松**历史解析（迁移旧手编 key 不能因非标准而漏迁移）；严格治理
+//! key 解析统一见 `settings::schema::split_enabled_plugin_key`。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;

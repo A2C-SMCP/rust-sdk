@@ -463,7 +463,9 @@ pub(crate) fn intent_reference_ids(
 /// 某 marketplace 下**启用**（`true`）的 plugin 名集合 / Enabled (`true`) plugin names for a marketplace。
 ///
 /// `enabledPlugins` key 形如 `<plugin>@<mp>`；返回去掉 `@<mp>` 后缀的 `<plugin>` 集合，作
-/// [`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills) 的 plugin_filter（缺启用项 → 空集 → 仅 clone catalog、不注册 SKILL）。
+/// [`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills) 的 plugin_filter（缺启用项
+/// → 空集：reconciler 仍调用 stage → 仅 clone catalog、不注册 SKILL；CLI `rebuild_registry` 对空集
+/// marketplace 直接跳过不 clone，两者按调用方语义区分）。
 fn enabled_plugin_names_for(marketplace: &str, declared: &Map<String, Value>) -> HashSet<String> {
     let enabled = match declared.get("enabledPlugins") {
         Some(Value::Object(map)) => Some(map),
@@ -2049,7 +2051,9 @@ pub async fn gc_plugins(
         let Some(records) = installed.plugins.get(pid) else {
             continue;
         };
-        // pid = "<plugin>@<mp>"；无 '@' → marketplace 空（无法识别独占 clone，installPath 保守保留）。
+        // pid = "<plugin>@<mp>"；GC 清理用**宽松**解析（#314：保留手编非标准 pid key 的清理能力）——
+        // 无 '@' / 非法 key → marketplace 空（无法识别独占 clone，installPath 保守保留）。严格治理 key
+        // 解析统一走 `settings::schema::split_enabled_plugin_key`。
         let (plugin, marketplace) = pid.split_once('@').unwrap_or((pid.as_str(), ""));
         // 停摘自足：依赖名单在账本记录移除**之前**取得，且仅依赖账本自身字段——与 installPath 树是否删除无关
         // （#271 后共享 catalog 内的树不再被本函数删除）。

@@ -315,8 +315,10 @@ pub fn is_valid_enabled_plugin_key(key: &str) -> bool {
 
 /// 拆分合法 `<plugin>@<marketplace>` key → `(plugin, marketplace)`；非法 → `None`。
 ///
-/// #326：plugin id 解析单一权威（复用 [`is_valid_enabled_plugin_key`]），skill/plugin/reconciler
-/// 统一经此解析，避免各自 `split_once('@')` / `strip_suffix('@mp')` 漂移。
+/// #326：**严格治理 key 解析**单一权威（复用 [`is_valid_enabled_plugin_key`]）；skill/plugin/reconciler/
+/// installer/recovery/store 统一经此解析，避免各自 `split_once('@')` / `strip_suffix('@mp')` 漂移。
+/// 例外：marketplace migration 的 legacy 别名改写 / gc 清理手编非标准 pid key（#314）保持**宽松**
+/// 解析（不能因 key 非标准而漏清理/漏迁移），注释已显式区分。
 pub(crate) fn split_enabled_plugin_key(key: &str) -> Option<(&str, &str)> {
     if !is_valid_enabled_plugin_key(key) {
         return None;
@@ -985,6 +987,99 @@ mod tests {
         for (key, ok) in cases {
             assert_eq!(is_valid_enabled_plugin_key(key), ok, "plugin key: {key:?}");
         }
+    }
+
+    #[test]
+    fn test_enabled_plugin_key_helpers_and_intersections_326() {
+        // 非法 key 表驱动：helper 一律拒绝（split None / 不启用 / 不归属）。
+        for invalid in ["foo", "foo@", "@mp", "Bad_Name@mp", "a@b@c", "foo@Bad", ""] {
+            assert!(
+                split_enabled_plugin_key(invalid).is_none(),
+                "invalid key: {invalid:?}"
+            );
+            assert!(!is_plugin_enabled_in(
+                Some(&Map::from_iter([(invalid.to_string(), Value::Bool(true))])),
+                invalid
+            ));
+        }
+        assert_eq!(
+            split_enabled_plugin_key("frontend-design@my-team-skills"),
+            Some(("frontend-design", "my-team-skills"))
+        );
+
+        // 非 bool（"true"/1/null）、显式 false、absent 一律未启用；仅严格 bool true 视为启用。
+        let enabled = Map::from_iter([
+            ("a@mp-a".to_string(), Value::Bool(true)),
+            ("b@mp-a".to_string(), Value::Bool(false)),
+            ("c@mp-a".to_string(), Value::String("true".to_string())),
+            ("d@mp-a".to_string(), Value::from(1)),
+            ("e@mp-a".to_string(), Value::Null),
+            ("f@mp-b".to_string(), Value::Bool(true)),
+            ("g@mp-a".to_string(), Value::Bool(true)),
+            ("Bad_Name@mp-a".to_string(), Value::Bool(true)),
+        ]);
+        assert!(is_plugin_enabled_in(Some(&enabled), "a@mp-a"));
+        for not_enabled in [
+            "b@mp-a",
+            "c@mp-a",
+            "d@mp-a",
+            "e@mp-a",
+            "absent@mp-a",
+            "Bad_Name@mp-a",
+            "nope",
+        ] {
+            assert!(
+                !is_plugin_enabled_in(Some(&enabled), not_enabled),
+                "must not be enabled: {not_enabled:?}"
+            );
+        }
+        assert!(!is_plugin_enabled_in(None, "a@mp-a"));
+
+        assert_eq!(
+            enabled_plugin_names_for_marketplace("mp-a", Some(&enabled)),
+            HashSet::from(["a".to_string(), "g".to_string()])
+        );
+        assert!(enabled_plugin_names_for_marketplace("mp-a", None).is_empty());
+
+        // installed ∧ enabled 交集（保留 installed 合法 key 归属，非法/未启用/absent 排除）。
+        let installed: IndexSet<String> = [
+            "alpha@mp-a",
+            "beta@mp-a",
+            "gamma@mp-b",
+            "alpha@mp-b",
+            "delta@mp-a",
+            "Bad_Name@mp-a",
+            "no-at",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let enabled2 = Map::from_iter([
+            ("alpha@mp-a".to_string(), Value::Bool(true)),
+            ("beta@mp-a".to_string(), Value::Bool(false)),
+            ("gamma@mp-b".to_string(), Value::Bool(true)),
+            ("alpha@mp-b".to_string(), Value::Bool(true)),
+            ("delta@mp-a".to_string(), Value::Bool(true)),
+            ("Bad_Name@mp-a".to_string(), Value::Bool(true)),
+            ("orphan@mp-a".to_string(), Value::Bool(true)),
+        ]);
+        assert_eq!(
+            installed_enabled_plugin_names_for_marketplace("mp-a", &installed, Some(&enabled2)),
+            HashSet::from(["alpha".to_string(), "delta".to_string()])
+        );
+        assert_eq!(
+            installed_enabled_plugin_names_for_marketplace("mp-b", &installed, Some(&enabled2)),
+            HashSet::from(["alpha".to_string(), "gamma".to_string()])
+        );
+        assert!(installed_enabled_plugin_names_for_marketplace(
+            "mp-c",
+            &installed,
+            Some(&enabled2)
+        )
+        .is_empty());
+        assert!(
+            installed_enabled_plugin_names_for_marketplace("mp-a", &installed, None).is_empty()
+        );
     }
 
     #[test]

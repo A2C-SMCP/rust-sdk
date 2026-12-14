@@ -23,7 +23,10 @@ pub const NAMESPACES: &[(&str, &str)] = &[
         "plugin",
         "Plugins — skill+mcp bundles (install / enable / list ...)",
     ),
-    ("skill", "Skills cross-source query (list / info)"),
+    (
+        "skill",
+        "Skills cross-source query (list / info; first read runs one-time v0.3.0 migration)",
+    ),
     ("socket", "Socket.IO connection control"),
     ("identity", "Computer stable identity (reset)"),
     ("notify", "Send notifications to Agent"),
@@ -214,9 +217,12 @@ fn namespace_commands(ns: &str) -> &'static [(&'static str, &'static str)] {
         "skill" => &[
             (
                 "skill list [--source mp|mcp|user] [--json]",
-                "跨源列出可见 SKILL / list skills",
+                "跨源列出可见 SKILL（仅 installed∧enabled；首次读取触发 v0.3.0 一次性迁移）/ list skills",
             ),
-            ("skill info <name> [--json]", "SKILL 详情 / skill detail"),
+            (
+                "skill info <name> [--json]",
+                "SKILL 详情（首次读取触发 v0.3.0 一次性迁移）/ skill detail",
+            ),
         ],
         "socket" => &[
             ("socket connect [<url>]", "连接 Socket.IO / connect"),

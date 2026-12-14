@@ -59,7 +59,7 @@ use crate::settings::raw_write;
 use crate::settings::reconciler::{
     is_external_plugin_install_path, remove_plugin_install_path, InstalledPluginRecord,
 };
-use crate::settings::schema::{is_valid_enabled_plugin_key, SettingsScope, FIELD_ENABLED_PLUGINS};
+use crate::settings::schema::{split_enabled_plugin_key, SettingsScope, FIELD_ENABLED_PLUGINS};
 use crate::settings::scope::{
     load_settings_file, user_settings_path, workdir_local_settings_path,
     workdir_project_settings_path, EnvMap,
@@ -411,13 +411,11 @@ pub struct DisableOptions<'a> {
 // ---------------------------------------------------------------------------
 /// `<plugin>@<marketplace>` → `(plugin, marketplace)`；非法 key → [`PluginInstallError::Precondition`]。
 fn split_plugin_id(plugin_id: &str) -> Result<(String, String), PluginInstallError> {
-    if !is_valid_enabled_plugin_key(plugin_id) {
+    let Some((plugin, marketplace)) = split_enabled_plugin_key(plugin_id) else {
         return Err(PluginInstallError::Precondition(format!(
             "invalid plugin id {plugin_id:?} (expect '<plugin>@<marketplace>', strict kebab, each ≤64)"
         )));
-    }
-    // 合法 key 必含 `@`（[`is_valid_enabled_plugin_key`] 已保证）/ valid key always has '@'。
-    let (plugin, marketplace) = plugin_id.split_once('@').unwrap_or((plugin_id, ""));
+    };
     Ok((plugin.to_string(), marketplace.to_string()))
 }
 
@@ -576,7 +574,7 @@ fn ensure_bare_plugin_not_installed(
         if pid == requested_pid {
             continue;
         }
-        if let Some((installed_plugin, _)) = pid.split_once('@') {
+        if let Some((installed_plugin, _)) = split_enabled_plugin_key(pid) {
             if installed_plugin == plugin {
                 return Err(PluginNameConflictError {
                     requested_pid: requested_pid.to_string(),
@@ -1593,7 +1591,7 @@ async fn install_plugin_inner(
             |file| {
                 for other in &file.account.installed_plugins {
                     if other != &pid_intent {
-                        if let Some((installed_plugin, _)) = other.split_once('@') {
+                        if let Some((installed_plugin, _)) = split_enabled_plugin_key(other) {
                             if installed_plugin == bare_for_intent.as_str() {
                                 raced_with = Some(other.clone());
                                 return false;

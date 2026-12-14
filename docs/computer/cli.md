@@ -511,3 +511,14 @@ marketplace migrate --rollback <timestamp>            # 按备份回滚
 - project/local/policy/flag 的引用只报告；`extraKnownMarketplaces` 仅 `--update-declarations` 改
   **user** scope。REPL 内只允许 dry-run（`--apply` / `--resume` / `--rollback` 请在 shell 执行）。
 - 完整说明见 [存量 Marketplace 注册名迁移](marketplace-name-migration.md)。
+
+## 12. `skill list/info` 可见性与首次读取迁移（#326）
+
+- 非交互 `skill list` / `skill info` 仅展示 `installedPlugins` 安装意图 ∧ 合并 settings
+  `enabledPlugins[id] == true` 的 plugin 技能（与 boot 活跃集 / REPL 一致）；未安装/未启用/仅 add 的
+  marketplace 技能不进入 registry，也不触发该 marketplace 的 clone（不触网）。
+- settings 五层合并生效：`--settings flag.json` 与 project/local `.tfrobot/settings*.json`（按 cwd 锚定）
+  可覆盖 user 层；畸形 settings 输出 stderr 诊断（退出码不变、不崩溃）。
+- `skill list/info` 是查询命令，但首次读取 pre-v0.3.0 legacy home（只有账本、无 intent）会触发**一次性
+  幂等迁移**：回填 `installed_plugins_intent.json` 并对 absent 的 `enabledPlugins` 写 `true`（空账本
+  也会落空 intent 标记）。迁移失败（如只读 home）仅输出告警、不崩溃；后续读取继续可用。

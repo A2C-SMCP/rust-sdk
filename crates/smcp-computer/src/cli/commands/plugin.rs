@@ -32,8 +32,8 @@ use crate::mcp_clients::model::BundleId;
 use crate::settings::redaction::{redact_plugin_id_for_display, untrusted_name_for_display};
 
 use super::{
-    enabled_plugins_view, file_store, msg_dim, msg_err, ok_msg, print_json, Confirm, EXIT_OK,
-    EXIT_USER_ERROR,
+    enabled_plugins_with_diagnostics, file_store, msg_dim, msg_err, ok_msg, print_json, Confirm,
+    EXIT_OK, EXIT_USER_ERROR,
 };
 use crate::settings::installer::{
     disable_plugin, enable_plugin_with_reclaim, install_plugin, uninstall_plugin_detailed,
@@ -83,10 +83,9 @@ fn uninstall_failure_error_code(err: &PluginInstallError) -> Option<&'static str
 }
 
 // ── 内部辅助 / internal helpers ──────────────────────────────────────────────
-/// `<plugin>@<marketplace>` → `(plugin, marketplace)`；格式非法 → `None`。
+/// `<plugin>@<marketplace>` → `(plugin, marketplace)`；非法 key → `None`（严格治理 key 解析，复用 schema helper）。
 fn split_plugin_id(plugin_id: &str) -> Option<(&str, &str)> {
-    let (plugin, marketplace) = plugin_id.split_once('@')?;
-    (!plugin.is_empty() && !marketplace.is_empty()).then_some((plugin, marketplace))
+    crate::settings::schema::split_enabled_plugin_key(plugin_id)
 }
 
 /// 读 `installed_plugins.json` 中某 plugin 的全部 scope 记录 / all install records of a plugin。
@@ -499,6 +498,8 @@ pub async fn plugin_disable(
 }
 
 /// 列出 installed plugin（默认 enabled；`available` 含 disabled）/ list installed plugins。
+///
+/// 公开签名保持兼容；flag-aware 调用方使用 `plugin_list_with_settings`。
 pub fn plugin_list(
     home: &Path,
     env: Option<&EnvMap>,
@@ -506,9 +507,24 @@ pub fn plugin_list(
     available: bool,
     json_output: bool,
 ) -> i32 {
+    plugin_list_with_settings(home, env, cwd, None, available, json_output)
+}
+
+/// flag-aware [`plugin_list`]（#326）：`--settings` flag 层参与 enabled 视图，settings 校验错误输出 stderr。
+pub(crate) fn plugin_list_with_settings(
+    home: &Path,
+    env: Option<&EnvMap>,
+    cwd: Option<&Path>,
+    flag_settings_path: Option<&Path>,
+    available: bool,
+    json_output: bool,
+) -> i32 {
     let installed = load_installed_plugins(Some(home), env).account;
     let intent = load_installed_plugins_intent(Some(home), env).account;
-    let enabled_map = enabled_plugins_view(cwd, env);
+    let (enabled_map, diagnostics) = enabled_plugins_with_diagnostics(cwd, env, flag_settings_path);
+    for line in diagnostics {
+        eprintln!("{line}");
+    }
 
     let mut rows: Vec<Value> = Vec::new();
     for (pid, records) in &installed.plugins {
@@ -592,11 +608,25 @@ fn redact_record_mcp_servers(records: &mut Value) {
 }
 
 /// plugin 详情：scope / installPath / version / commitSha / enabled / bundledMcpServers / installedAt。
+///
+/// 公开签名保持兼容；flag-aware 调用方使用 `plugin_info_with_settings`。
 pub fn plugin_info(
     home: &Path,
     env: Option<&EnvMap>,
     plugin_id: &str,
     cwd: Option<&Path>,
+    json_output: bool,
+) -> i32 {
+    plugin_info_with_settings(home, env, plugin_id, cwd, None, json_output)
+}
+
+/// flag-aware [`plugin_info`]（#326）：flag 层参与 enabled 判定，settings 校验错误输出 stderr。
+pub(crate) fn plugin_info_with_settings(
+    home: &Path,
+    env: Option<&EnvMap>,
+    plugin_id: &str,
+    cwd: Option<&Path>,
+    flag_settings_path: Option<&Path>,
     json_output: bool,
 ) -> i32 {
     // v0.3.0：权威「已安装」= installedPlugins 意图（账本记录仅供详情展示）。
@@ -611,7 +641,10 @@ pub fn plugin_info(
     }
     let records = installed_records(home, env, plugin_id);
     // v0.3.0：仅 enabledPlugins==true 视为启用（absent / false 均未启用）。
-    let enabled_map = enabled_plugins_view(cwd, env);
+    let (enabled_map, diagnostics) = enabled_plugins_with_diagnostics(cwd, env, flag_settings_path);
+    for line in diagnostics {
+        eprintln!("{line}");
+    }
     let enabled = crate::settings::schema::is_plugin_enabled_in(Some(&enabled_map), plugin_id);
 
     if json_output {
@@ -1434,7 +1467,7 @@ mod tests {
             serde_json::to_string(&json!({ "enabledPlugins": { "figma@acme": false } })).unwrap(),
         )
         .unwrap();
-        let view = enabled_plugins_view(cwd, Some(&env));
+        let view = crate::cli::commands::enabled_plugins_view_with_flag(cwd, Some(&env), None);
         assert_eq!(view.get("figma@acme"), Some(&Value::Bool(false)));
     }
 
