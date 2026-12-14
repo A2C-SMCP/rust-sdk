@@ -24,7 +24,8 @@ use async_trait::async_trait;
 
 use super::commands::marketplace::{
     marketplace_add, marketplace_info, marketplace_list, marketplace_migrate, marketplace_refresh,
-    marketplace_remove, marketplace_set, MarketplaceAddOptions, MarketplaceRemoveOptions,
+    marketplace_remove_with_changes, marketplace_set, MarketplaceAddOptions,
+    MarketplaceRemoveOptions,
 };
 use super::commands::plugin::{
     plugin_disable, plugin_enable_with_paths, plugin_gc, plugin_info, plugin_install, plugin_list,
@@ -162,7 +163,7 @@ pub async fn dispatch_marketplace<S: Session>(comp: &Computer<S>, parts: &[&str]
             // #139：marketplace 级联卸载的回收判据数据源（全集）——传空集会连坐用户/宿主自有 server。
             let non_plugin = comp.non_plugin_declared_bundle_ids(&home, None);
             let mut registry = reg_arc.write().await;
-            let code = marketplace_remove(
+            let (_code, changed) = marketplace_remove_with_changes(
                 &mut registry,
                 &home,
                 None,
@@ -177,7 +178,9 @@ pub async fn dispatch_marketplace<S: Session>(comp: &Computer<S>, parts: &[&str]
             )
             .await;
             drop(registry);
-            if code == EXIT_OK {
+            // 四次复审：级联卸载「部分成功 + Err」/ 部分 prune 也已改变本地状态（registry/账本），
+            // 不只 EXIT_OK 才标脏；无变化错误（如首个 victim 即失败）不标脏。
+            if changed {
                 comp.mark_skills_dirty();
             }
         }

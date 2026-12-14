@@ -1269,6 +1269,12 @@ impl SkillGovernanceStore for FileSkillGovernanceStore {
         load_installed_plugins(Some(&self.home), self.env()).account
     }
 
+    fn try_load_installed_plugins(
+        &self,
+    ) -> Result<InstalledPlugins, crate::settings::store::SettingsStoreError> {
+        load_installed_plugins_strict(Some(&self.home), self.env()).map(|f| f.account)
+    }
+
     fn update_installed_plugins(&self, mutate: &mut dyn FnMut(&mut InstalledPlugins)) {
         let res = update_installed_plugins(
             |file| mutate(&mut file.account),

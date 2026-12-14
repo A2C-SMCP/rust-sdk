@@ -1641,18 +1641,30 @@ impl<S: Session> Computer<S> {
         };
         // #325：部分 prune 由生命周期层的显式标志驱动（clone 已删 + 外部树失败 → SKILL 已注销、账本保留），
         // 不探测文件系统猜 partial；先校验合法名。部分失败即使 pruned/uninstalled 均为空也须标脏/广播。
-        if let Ok((outcome, partial_clone_removed)) = &res {
-            let partial_prune = crate::settings::is_valid_marketplace_name(name)
-                && partial_clone_removed.iter().any(|n| n == name);
-            if !outcome.pruned.is_empty()
-                || !outcome.uninstalled_plugins.is_empty()
-                || partial_prune
-            {
+        // 四次复审：级联卸载「部分成功 + Err」时 RemoveMarketplaceFailure 携带已卸载 victim，须标脏/广播；
+        // 无任何变化（uninstalled 为空，如 Precondition / 首个 victim 即失败）不标脏/不广播。
+        match &res {
+            Ok((outcome, partial_clone_removed)) => {
+                let partial_prune = crate::settings::is_valid_marketplace_name(name)
+                    && partial_clone_removed.iter().any(|n| n == name);
+                if !outcome.pruned.is_empty()
+                    || !outcome.uninstalled_plugins.is_empty()
+                    || partial_prune
+                {
+                    self.mark_skills_dirty();
+                    self.emit_governance_config_change().await;
+                }
+            }
+            Err(failure) if !failure.uninstalled_plugins.is_empty() => {
                 self.mark_skills_dirty();
                 self.emit_governance_config_change().await;
             }
+            Err(_) => {}
         }
-        res.map(|(outcome, _)| outcome)
+        match res {
+            Ok((outcome, _)) => Ok(outcome),
+            Err(failure) => Err(failure.error),
+        }
     }
 
     /// 安装单个 plugin（外来 MCP 同名硬抛、原子失败，§10.6）/ install a plugin。
@@ -7709,6 +7721,228 @@ mod tests {
         );
         assert!(std::fs::symlink_metadata(mp.join(".plugins/acme")).is_ok());
         assert!(outside.exists());
+    }
+
+    /// #325 四次复审 🟡3：级联卸载「部分成功 + Err」（a@acme 成功、b@acme InstallPathRemovalFailed）→
+    /// Computer 必须标脏 + bump config revision（广播事件）——即使返回 Err。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn computer_remove_marketplace_cascade_partial_success_marks_dirty_325() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let computer = Computer::new("c325p", SilentSession::new("s"), None, None, false, false)
+            .with_skill_home(home.clone())
+            .with_blob_cache_root(tmp.path().join("blob"))
+            .with_config_env({
+                let env: EnvMap = std::iter::once((
+                    "XDG_CONFIG_HOME".to_string(),
+                    tmp.path().join("xdg").to_string_lossy().into_owned(),
+                ))
+                .collect();
+                env
+            });
+        let clone_dir = home.join("marketplace/acme");
+        std::fs::create_dir_all(&clone_dir).unwrap();
+        std::fs::write(clone_dir.join("SENTINEL"), b"keep").unwrap();
+        let ext_a = home.join("marketplace/.plugins/acme/a");
+        std::fs::create_dir_all(&ext_a).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let ext_b = home.join("marketplace/.plugins/acme/b");
+        symlink(&outside, &ext_b).unwrap();
+        crate::settings::store::update_known_marketplaces(
+            |file| {
+                file.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::KnownMarketplaceEntry {
+                        source: serde_json::json!({"type": "git", "url": "https://example.com/acme.git"}),
+                        manifest_name_baseline: None,
+                        extra: serde_json::Map::new(),
+                    },
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins(
+            |file| {
+                for (pid, ext) in [("a@acme", &ext_a), ("b@acme", &ext_b)] {
+                    file.account.plugins.insert(
+                        pid.to_string(),
+                        vec![crate::settings::InstalledPluginRecord {
+                            install_path: Some(ext.to_string_lossy().into_owned()),
+                            mcp_servers: Vec::new(),
+                            extra: serde_json::Map::new(),
+                        }],
+                    );
+                }
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins_intent(
+            |file| {
+                for pid in ["a@acme", "b@acme"] {
+                    file.account.installed_plugins.insert(pid.to_string());
+                }
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        for (name, path) in [("a:code", &ext_a), ("b:code", &ext_b)] {
+            computer
+                .skill_registry_arc()
+                .write()
+                .await
+                .register(A2CSkillRef {
+                    name: name.to_string(),
+                    source: "marketplace:acme".to_string(),
+                    uri: None,
+                    path: path.to_string_lossy().into_owned(),
+                    description: "d".to_string(),
+                    license: None,
+                    compatibility: None,
+                    allowed_tools: None,
+                    tags: None,
+                    version: None,
+                    skill_metadata: None,
+                });
+        }
+        assert!(!computer.skill_settlement_pending());
+        let rev_before = computer.config_revision();
+
+        let err = computer
+            .remove_marketplace(
+                "acme",
+                RemoveMarketplaceParams {
+                    keep_plugins: false,
+                    hooks: None,
+                },
+            )
+            .await
+            .expect_err("第二个 victim 失败必须返回 Err");
+        assert!(
+            matches!(
+                err,
+                GovernanceError::Plugin(PluginInstallError::InstallPathRemovalFailed { .. })
+            ),
+            "{err:?}"
+        );
+        assert!(
+            computer.skill_settlement_pending(),
+            "级联部分成功 + Err 必须标脏（emit_update_skills）"
+        );
+        assert!(
+            computer.config_revision() > rev_before,
+            "级联部分成功 + Err 必须 bump config revision（广播事件）"
+        );
+        let installed = crate::settings::load_installed_plugins(Some(&home), None);
+        assert!(!installed.account.plugins.contains_key("a@acme"));
+        assert!(installed.account.plugins.contains_key("b@acme"));
+        let intent = crate::settings::store::load_installed_plugins_intent(Some(&home), None);
+        assert!(!intent.account.installed_plugins.contains("a@acme"));
+        assert!(intent.account.installed_plugins.contains("b@acme"));
+        let registry = computer.skill_registry_arc();
+        assert!(!registry.read().await.contains("a:code"));
+        assert!(registry.read().await.contains("b:code"));
+        assert!(
+            crate::settings::load_known_marketplaces(Some(&home), None)
+                .account
+                .marketplaces
+                .contains_key("acme"),
+            "未进入 prune：marketplace 账本保留"
+        );
+        assert!(clone_dir.join("SENTINEL").exists());
+    }
+
+    /// #325 四次复审 🟡3：无任何变化的 Err（级联首个 victim Precondition 失败）→ 不标脏、不 bump
+    /// config revision（不广播）。
+    #[tokio::test]
+    async fn computer_remove_marketplace_no_change_error_not_dirty_325() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let computer = Computer::new("c325e", SilentSession::new("s"), None, None, false, false)
+            .with_skill_home(home.clone())
+            .with_blob_cache_root(tmp.path().join("blob"))
+            .with_config_env({
+                let env: EnvMap = std::iter::once((
+                    "XDG_CONFIG_HOME".to_string(),
+                    tmp.path().join("xdg").to_string_lossy().into_owned(),
+                ))
+                .collect();
+                env
+            });
+        let clone_dir = home.join("marketplace/acme");
+        std::fs::create_dir_all(&clone_dir).unwrap();
+        std::fs::write(clone_dir.join("SENTINEL"), b"keep").unwrap();
+        crate::settings::store::update_known_marketplaces(
+            |file| {
+                file.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::KnownMarketplaceEntry {
+                        source: serde_json::json!({"type": "git", "url": "https://example.com/acme.git"}),
+                        manifest_name_baseline: None,
+                        extra: serde_json::Map::new(),
+                    },
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        // 合法后缀但非法 pid（空 plugin 段）→ uninstall_plugin 返回 Precondition（零变更 Err）。
+        crate::settings::store::update_installed_plugins(
+            |file| {
+                file.account.plugins.insert(
+                    "@acme".to_string(),
+                    vec![crate::settings::InstalledPluginRecord::default()],
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        assert!(!computer.skill_settlement_pending());
+        let rev_before = computer.config_revision();
+
+        let err = computer
+            .remove_marketplace(
+                "acme",
+                RemoveMarketplaceParams {
+                    keep_plugins: false,
+                    hooks: None,
+                },
+            )
+            .await
+            .expect_err("Precondition 必须返回 Err");
+        assert!(
+            matches!(
+                err,
+                GovernanceError::Plugin(PluginInstallError::Precondition(_))
+            ),
+            "{err:?}"
+        );
+        assert!(!computer.skill_settlement_pending(), "零变更 Err 不得标脏");
+        assert_eq!(
+            computer.config_revision(),
+            rev_before,
+            "零变更 Err 不得 bump config revision"
+        );
+        assert!(crate::settings::load_installed_plugins(Some(&home), None)
+            .account
+            .plugins
+            .contains_key("@acme"));
+        assert!(crate::settings::load_known_marketplaces(Some(&home), None)
+            .account
+            .marketplaces
+            .contains_key("acme"));
+        assert!(clone_dir.join("SENTINEL").exists());
     }
 
     #[tokio::test]

@@ -568,11 +568,6 @@ fn prune_failure_message(
     }
 }
 
-/// prune 失败错误 JSON 载荷（`{"error": message}`，与 `err_flat` 同形；纯函数便于断言）。
-fn prune_failure_json(message: &str) -> Value {
-    json!({ "error": message })
-}
-
 /// 移除 marketplace。默认级联卸载其下 installed plugin（含 MCP server）；`keep_plugins` 仅 prune clone。
 ///
 /// **薄封装**：未知校验 + confirm 闸门 + trust 撤销（user-scope）属 CLI 表现层，级联卸载 + prune 编排委托非
@@ -588,19 +583,39 @@ pub async fn marketplace_remove(
     opts: MarketplaceRemoveOptions<'_>,
     non_plugin_bundle_ids: &std::collections::HashSet<crate::mcp_clients::model::BundleId>,
 ) -> i32 {
+    marketplace_remove_with_changes(registry, home, env, name, opts, non_plugin_bundle_ids)
+        .await
+        .0
+}
+
+/// [`marketplace_remove`] 的内部细化入口（REPL 标脏用）：返回 `(退出码, 是否已发生本地状态变更)`。
+///
+/// 级联卸载部分成功 + Err（`RemoveMarketplaceFailure.uninstalled_plugins` 非空）也视为已变更——
+/// 调用方须标脏/广播；全部错误输出共用 `err_flat`（`{"error": message}` 形状不漂移）。
+pub(crate) async fn marketplace_remove_with_changes(
+    registry: &mut SkillRegistry,
+    home: &Path,
+    env: Option<&EnvMap>,
+    name: &str,
+    opts: MarketplaceRemoveOptions<'_>,
+    non_plugin_bundle_ids: &std::collections::HashSet<crate::mcp_clients::model::BundleId>,
+) -> (i32, bool) {
     let json_output = opts.json_output;
     let display_name = untrusted_name_for_display(name);
     // 未知校验先于 confirm（保留既有时序：未知直接拒、不弹 confirm）。
     if !marketplace_name_taken(home, env, name) {
-        return err(
-            &unknown_marketplace_message(name),
-            json_output,
-            EXIT_USER_ERROR,
+        return (
+            err(
+                &unknown_marketplace_message(name),
+                json_output,
+                EXIT_USER_ERROR,
+            ),
+            false,
         );
     }
     if let Some(confirm) = opts.confirm {
         if !confirm.confirm(&display_name).await {
-            return err("aborted by user", json_output, EXIT_USER_ERROR);
+            return (err("aborted by user", json_output, EXIT_USER_ERROR), false);
         }
     }
 
@@ -618,7 +633,19 @@ pub async fn marketplace_remove(
     .await
     {
         Ok(o) => o,
-        Err(e) => return err(&e.to_string(), json_output, EXIT_USER_ERROR),
+        Err(failure) => {
+            let changed = !failure.uninstalled_plugins.is_empty();
+            let base = failure.error.to_string();
+            let message = if changed {
+                format!(
+                    "{base} ({} plugin(s) already uninstalled)",
+                    failure.uninstalled_plugins.len()
+                )
+            } else {
+                base
+            };
+            return (err(&message, json_output, EXIT_USER_ERROR), changed);
+        }
     };
 
     // #325：合法名的 prune 失败（删除受阻 → 账本保留）必须报错并**跳过** trust 撤销；文案区分部分删除 /
@@ -626,11 +653,8 @@ pub async fn marketplace_remove(
     if is_valid_marketplace_name(name) && outcome.pruned.is_empty() {
         let partial = partial_clone_removed.iter().any(|n| n == name);
         let message = prune_failure_message(&display_name, &outcome.uninstalled_plugins, partial);
-        if json_output {
-            print_json(&prune_failure_json(&message));
-            return EXIT_USER_ERROR;
-        }
-        return err(&message, false, EXIT_USER_ERROR);
+        let changed = partial || !outcome.uninstalled_plugins.is_empty();
+        return (err(&message, json_output, EXIT_USER_ERROR), changed);
     }
 
     // 撤销信任，避免 trustedMarketplaces 只增不减（user scope）。best-effort：对标 Python（marketplace.py:309
@@ -641,9 +665,10 @@ pub async fn marketplace_remove(
         ));
     }
 
+    let changed = !outcome.pruned.is_empty() || !outcome.uninstalled_plugins.is_empty();
     if json_output {
         print_json(&remove_outcome_json(&outcome));
-        return EXIT_OK;
+        return (EXIT_OK, changed);
     }
     let detail = if !outcome.uninstalled_plugins.is_empty() {
         format!(
@@ -655,7 +680,10 @@ pub async fn marketplace_remove(
     } else {
         String::new()
     };
-    ok_msg(&format!("removed marketplace {display_name:?}{detail}"))
+    (
+        ok_msg(&format!("removed marketplace {display_name:?}{detail}")),
+        changed,
+    )
 }
 
 /// `git pull` 失败则全量重 clone；与缓存 plugin 集合对账 + 失败汇总（§10.4）/ refresh marketplaces。
@@ -1769,17 +1797,6 @@ mod tests {
         assert!(
             partial_with_plugins.contains("partial removal after uninstalling 1 plugin(s)"),
             "{partial_with_plugins}"
-        );
-        let json_no_plugins = prune_failure_json(&no_plugins);
-        assert_eq!(json_no_plugins["error"], json!(no_plugins));
-        let json_partial = prune_failure_json(&partial_no_plugins);
-        assert_eq!(json_partial["error"], json!(partial_no_plugins));
-        assert!(
-            json_partial["error"]
-                .as_str()
-                .unwrap()
-                .contains("partial removal"),
-            "{json_partial}"
         );
     }
 

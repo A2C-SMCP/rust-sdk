@@ -1646,7 +1646,7 @@ pub async fn uninstall_plugin(
                 {
                     tracing::error!(
                         plugin = %plugin_id,
-                        path = %ip,
+                        path = %crate::settings::redaction::sanitize_source_path(ip),
                         "uninstall: failed to remove exclusive plugin clone; keeping ledger, intent and skills"
                     );
                     return Err(PluginInstallError::InstallPathRemovalFailed {
@@ -2246,6 +2246,47 @@ mod tests {
 
     use crate::settings::store::{installed_plugins_path, update_known_marketplaces};
     use crate::skills::staging::stage_marketplace_skills_unguarded;
+    use tracing::instrument::WithSubscriber;
+
+    /// tracing 捕获器（断言失败日志不泄露凭据形态 installPath）。
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        fn contents(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture_subscriber() -> (
+        CapturedLogs,
+        impl tracing::Subscriber + Send + Sync + 'static,
+    ) {
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(logs.clone())
+            .finish();
+        (logs, subscriber)
+    }
 
     // ---- 纯单元 / pure ------------------------------------------------------
     #[test]
@@ -3747,7 +3788,22 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("keep"), b"x").unwrap();
         symlink(&outside, &ext_root).unwrap();
+        // 四次复审：凭据形态 installPath（独占根后代）→ Display 与 tracing 均须脱敏。
+        let cred_path = ext_root.join("alice:pw@host/sub?token=SECRET");
+        crate::settings::store::update_installed_plugins(
+            |file| {
+                if let Some(recs) = file.account.plugins.get_mut("audit@acme") {
+                    if let Some(rec) = recs.first_mut() {
+                        rec.install_path = Some(cred_path.to_string_lossy().into_owned());
+                    }
+                }
+            },
+            Some(&home),
+            Some(&env),
+        )
+        .unwrap();
 
+        let (logs, subscriber) = capture_subscriber();
         let err = uninstall_plugin(
             "audit@acme",
             &mut reg,
@@ -3759,8 +3815,18 @@ mod tests {
             &HashSet::new(),
             None,
         )
+        .with_subscriber(subscriber)
         .await
         .expect_err("删除失败必须返回 Err");
+        let logs_text = logs.contents();
+        assert!(
+            !logs_text.contains("SECRET") && !logs_text.contains("pw@host"),
+            "失败日志不得回显凭据形态 installPath: {logs_text}"
+        );
+        assert!(
+            !err.to_string().contains("SECRET") && !err.to_string().contains("pw@host"),
+            "错误 Display 不得回显凭据形态 installPath: {err}"
+        );
         assert!(
             matches!(
                 err,

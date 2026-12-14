@@ -930,6 +930,11 @@ pub async fn refresh_marketplaces(
 /// 任一 victim `uninstall_plugin` 返回 `Err`（含 `InstallPathRemovalFailed`）→ 立即返回
 /// [`GovernanceError::Plugin`]，**不进入 prune**、保留 marketplace 账本/SKILL/trust；此前已成功卸载的
 /// victim 不回滚（磁盘与账本保持一致），后续 victim 不再尝试。
+///
+/// 除 `InstallPathRemovalFailed` 外的 Err（如 `McpHookError` / 账本写错）同样可能在失败前已有前序
+/// victim 级联卸载成功——已发生的 plugin 级变更不回滚，错误返回后重试 remove 可收敛（内部入口
+/// `remove_marketplace_detailed` 的 `RemoveMarketplaceFailure::uninstalled_plugins` 携带该信息供
+/// Computer/REPL/CLI 标脏与文案）。
 pub async fn remove_marketplace(
     registry: &mut SkillRegistry,
     home: &Path,
@@ -938,15 +943,27 @@ pub async fn remove_marketplace(
     params: RemoveMarketplaceParams<'_>,
     non_plugin_bundle_ids: &std::collections::HashSet<crate::mcp_clients::model::BundleId>,
 ) -> Result<MarketplaceRemoveOutcome, GovernanceError> {
-    Ok(
-        remove_marketplace_detailed(registry, home, env, name, params, non_plugin_bundle_ids)
-            .await?
-            .0,
-    )
+    match remove_marketplace_detailed(registry, home, env, name, params, non_plugin_bundle_ids)
+        .await
+    {
+        Ok((outcome, _)) => Ok(outcome),
+        Err(failure) => Err(failure.error),
+    }
 }
 
-/// [`remove_marketplace`] 的 crate 内部细化入口：返回公开 outcome + 部分 prune 的 marketplace 名列表
-/// （clone 已删、外部树失败；SKILL 已注销、账本保留）。
+/// `remove_marketplace_detailed` 的失败明细（四次复审）：保留公开错误 + 失败前已成功卸载的 victim，
+/// 供 Computer/REPL/CLI 在级联部分成功 + Err 时标脏/广播与文案计数（公开签名不变）。
+#[derive(Debug)]
+pub(crate) struct RemoveMarketplaceFailure {
+    /// 公开结构化错误。
+    pub error: GovernanceError,
+    /// 失败前已成功卸载的 plugin id（非空 = 级联部分成功，需要标脏/广播；重试可收敛）。
+    pub uninstalled_plugins: Vec<String>,
+}
+
+/// [`remove_marketplace`] 的 crate 内部细化入口：成功返回公开 outcome + 部分 prune 的 marketplace 名列表
+/// （clone 已删、外部树失败；SKILL 已注销、账本保留）；失败返回 [`RemoveMarketplaceFailure`]（含已卸载
+/// 的 victim 明细）。
 pub(crate) async fn remove_marketplace_detailed(
     registry: &mut SkillRegistry,
     home: &Path,
@@ -954,11 +971,12 @@ pub(crate) async fn remove_marketplace_detailed(
     name: &str,
     params: RemoveMarketplaceParams<'_>,
     non_plugin_bundle_ids: &std::collections::HashSet<crate::mcp_clients::model::BundleId>,
-) -> Result<(MarketplaceRemoveOutcome, Vec<String>), GovernanceError> {
+) -> Result<(MarketplaceRemoveOutcome, Vec<String>), RemoveMarketplaceFailure> {
     if !marketplace_name_taken(home, env, name) {
-        return Err(GovernanceError::UnknownMarketplace(
-            untrusted_name_for_display(name),
-        ));
+        return Err(RemoveMarketplaceFailure {
+            error: GovernanceError::UnknownMarketplace(untrusted_name_for_display(name)),
+            uninstalled_plugins: Vec::new(),
+        });
     }
 
     let valid_name = is_valid_marketplace_name(name);
@@ -978,8 +996,9 @@ pub(crate) async fn remove_marketplace_detailed(
         // 宿主自有 server，#139「永不连坐」）。
         for pid in &victims {
             // 二次复审：级联卸载遇任何 Err 立即 fail-closed 返回（不进入 prune；marketplace 账本/SKILL
-            // 保留）。已成功卸载的前序 victim 不回滚；后序 victim 不再尝试。
-            let removed = uninstall_plugin(
+            // 保留）。已成功卸载的前序 victim 不回滚；后序 victim 不再尝试。四次复审：错误携带已成功
+            // 卸载明细，供调用方标脏/广播与文案。
+            match uninstall_plugin(
                 pid,
                 registry,
                 home,
@@ -991,9 +1010,16 @@ pub(crate) async fn remove_marketplace_detailed(
                 non_plugin_bundle_ids,
                 params.hooks,
             )
-            .await?;
-            if removed {
-                uninstalled.push(pid.clone());
+            .await
+            {
+                Ok(true) => uninstalled.push(pid.clone()),
+                Ok(false) => {}
+                Err(e) => {
+                    return Err(RemoveMarketplaceFailure {
+                        error: GovernanceError::Plugin(e),
+                        uninstalled_plugins: uninstalled,
+                    });
+                }
             }
         }
     }
@@ -1996,6 +2022,48 @@ mod tests {
         assert!(outside_repo
             .join(".tfrobot-plugin/marketplace.json")
             .exists());
+    }
+
+    /// #325 四次复审 🔴1：普通 add（非 no_clone）在 home/marketplace 为逃逸 symlink + 缺失叶子时拒绝，
+    /// 盘外树零新建/删除、无账本写入。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn add_rejects_intermediate_symlink_escape_without_writing_outside_325() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, home.join("marketplace")).unwrap();
+        let repo = dir.path().join("repo");
+        let source = build_repo(&repo, "skills");
+        let url = source["url"].as_str().unwrap().to_string();
+        let mut registry = SkillRegistry::new();
+        let err = add_marketplace(
+            &mut registry,
+            home,
+            Some(&test_env(home)),
+            &url,
+            AddMarketplaceParams::default(),
+        )
+        .await
+        .expect_err("逃逸 symlink 下 add 必须失败");
+        assert!(
+            matches!(
+                err,
+                GovernanceError::Validation(MarketplaceStageError::WorkDirIo { .. })
+            ),
+            "{err:?}"
+        );
+        assert!(
+            std::fs::read_dir(&outside).unwrap().next().is_none(),
+            "盘外树不得有任何新建/删除"
+        );
+        assert!(!marketplace_name_taken(home, None, "skills"));
+        assert!(std::fs::symlink_metadata(home.join("marketplace"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     // ── 真实 git fixture + 记录式 hooks（级联卸载 / refresh 分类测试用）─────────────
