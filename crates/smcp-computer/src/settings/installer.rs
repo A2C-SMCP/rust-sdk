@@ -1375,8 +1375,8 @@ pub async fn install_plugin(
     //    （含外部 plugin clone）与 registry 变更之前返回。catalog 未 clone 时跳过，保留 materialize_plugin
     //    既有的 Precondition 文案。
     //
-    //    `refreshed_working_copy` 存活到 install 全成功才 `discard_trash`（🟡6）：后续 materialize/账本
-    //    失败时旧 catalog 仍留在 `.trash`（24h sweep 清理），不会被提前不可逆删除。
+    //    `refreshed_working_copy` 在 install 成功时显式 `discard_trash`；失败提前返回由
+    //    `MarketplaceWorkingCopy::drop` 清理 `.trash` 旧备份与 sidecar marker（#325 七次复审 🟡7）。
     let mut refreshed_working_copy: Option<MarketplaceWorkingCopy> = None;
     if options.refresh && marketplace_skill_dir(home, &marketplace, &[]).is_dir() {
         let resolved = resolve_marketplace_source(&marketplace, home, env)?;
@@ -1564,7 +1564,8 @@ pub async fn install_plugin(
 
     // ⑧：★再写账本（派生缓存，仅全成功；与账本重建复用 [`write_ledger_record`]）
     let record = write_ledger_record(home, plugin_id, scope, options.project_path, &m, env)?;
-    // #267 审查 🟡6：install 全成功后才清理 swap 出的旧 catalog 备份；失败路径保留 `.trash` 供恢复。
+    // #267 审查 🟡6 / #325 七次复审 🟡7：install 全成功显式清理 swap 旧备份；失败提前返回由 WorkingCopy
+    // Drop 清理旧备份+marker（refresh_marketplace_clone 失败回滚路径保留 marker/trash 供恢复）。
     if let Some(copy) = &refreshed_working_copy {
         copy.discard_trash();
     }
@@ -9284,5 +9285,74 @@ mod tests {
             );
             assert_eq!(fs::read(outside.join("KEEP")).unwrap(), b"outside");
         }
+    }
+
+    /// #325 七次复审 🟡7：install_plugin{refresh:true} 经 staged swap 刷新成功后安装失败 →
+    /// WorkingCopy Drop 清理 `.trash` 旧树与 sidecar marker，不遗留垃圾。
+    #[tokio::test]
+    async fn install_refresh_swap_failure_cleans_trash_and_marker_325() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = tmp.path().join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let env: EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            cfg.to_string_lossy().into_owned(),
+        ))
+        .collect();
+        let repo = tmp.path().join("repo");
+        let source = build_source_repo_with_servers(&repo, &[]);
+        // 非 git 旧 catalog 目录 → refresh 走 staged clone swap。
+        let old_clone = home.join("marketplace/acme");
+        fs::create_dir_all(&old_clone).unwrap();
+        fs::write(old_clone.join("OLD-CATALOG"), b"old").unwrap();
+        update_known_marketplaces(
+            {
+                let source = source.clone();
+                move |f| {
+                    f.account.marketplaces.insert(
+                        "acme".to_string(),
+                        crate::settings::reconciler::KnownMarketplaceEntry {
+                            manifest_name_baseline: Some("acme".to_string()),
+                            source,
+                            extra: Map::new(),
+                        },
+                    );
+                }
+            },
+            Some(&home),
+            Some(&env),
+        )
+        .unwrap();
+
+        let mut reg = SkillRegistry::new();
+        let err = install_plugin(
+            "missing@acme",
+            &mut reg,
+            &home,
+            InstallOptions {
+                refresh: true,
+                env: Some(&env),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("refresh 成功后 install 失败必须 Err");
+        assert!(
+            matches!(err, PluginInstallError::Precondition(_)),
+            "{err:?}"
+        );
+        let trash = home.join("marketplace/.trash");
+        assert!(
+            !trash.exists() || fs::read_dir(&trash).unwrap().next().is_none(),
+            "WorkingCopy Drop 必须清理 trash + marker: {trash:?}"
+        );
+        assert!(
+            home.join("marketplace/acme/.tfrobot-plugin/marketplace.json")
+                .is_file(),
+            "refresh swap 换入的新 catalog 保留"
+        );
     }
 }

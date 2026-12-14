@@ -400,13 +400,20 @@ pub async fn dispatch_plugin<S: Session>(comp: &Computer<S>, parts: &[&str]) {
         "gc" => {
             let confirm = ReplConfirm;
             let teardown = ReplTeardown { comp };
-            // #139：回收判据数据源（同 uninstall）——传空集会连坐用户/宿主自有 server。
-            let non_plugin = comp.non_plugin_declared_bundle_ids(&home, None);
+            let env = comp.config_env();
+            // #325 七次复审 🔴4：严格预读（installed_plugins + intent + known_marketplaces）必须先于任何
+            // 可能触发 loose 读取/恢复的路径；Err 已打印用户错，零改写零清理。
+            if super::commands::plugin::plugin_gc_strict_preflight(&home, env, json).is_err() {
+                return;
+            }
+            // #139：回收判据数据源（同 uninstall）——传空集会连坐用户/宿主自有 server；实现直接走
+            // resolve_mcp_config，不触达 home 账本/snapshot。
+            let non_plugin = comp.non_plugin_declared_bundle_ids(&home, env);
             let mut registry = reg_arc.write().await;
             let code = plugin_gc(
                 &mut registry,
                 &home,
-                None,
+                env,
                 cwd.as_deref(),
                 &non_plugin,
                 Some(&teardown),
@@ -805,5 +812,64 @@ mod tests {
             "{names:?}"
         );
         assert!(!comp.skill_settlement_pending(), "失败不得标脏");
+    }
+
+    /// #325 七次复审 🔴4：REPL `plugin gc` 在 env-home（A2C_SKILL_HOME 注入）下损坏 intent / known
+    /// 均严格预读 fail-closed——预读先于 non_plugin/snapshot，字节不变、无备份、不标脏。
+    #[tokio::test]
+    async fn repl_plugin_gc_env_home_corrupt_intent_and_known_fail_closed_325() {
+        for (case, filename) in [
+            ("intent", "installed_plugins_intent.json"),
+            ("known", "known_marketplaces.json"),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let corrupt = b"{ definitely not valid json";
+            let path = home.join(filename);
+            std::fs::write(&path, corrupt).unwrap();
+            let xdg = tmp.path().join("xdg");
+            let env: crate::settings::scope::EnvMap = [
+                (
+                    "A2C_SKILL_HOME".to_string(),
+                    home.to_string_lossy().into_owned(),
+                ),
+                (
+                    "XDG_CONFIG_HOME".to_string(),
+                    xdg.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect();
+            let comp = Computer::new(
+                "c325replgcenv",
+                SilentSession::new("s"),
+                None,
+                None,
+                false,
+                false,
+            )
+            .with_skill_home(home.clone())
+            .with_config_env(env)
+            .with_blob_cache_root(tmp.path().join("blob"));
+            dispatch_plugin(&comp, &["plugin", "gc"]).await;
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                corrupt,
+                "{case}: 损坏文件不得被改写/备份"
+            );
+            let names: Vec<String> = std::fs::read_dir(&home)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                names
+                    .iter()
+                    .all(|n| !n.contains("corrupt") && !n.ends_with(".bak")),
+                "{case}: {names:?}"
+            );
+            assert!(!comp.skill_settlement_pending(), "{case}: 失败不得标脏");
+        }
     }
 }

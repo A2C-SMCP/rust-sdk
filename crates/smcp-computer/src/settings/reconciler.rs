@@ -216,12 +216,18 @@ pub trait SkillGovernanceStore: KnownMarketplaceRecorder {
     ///
     /// `work` 在锁内执行并返回 `persist`：`false` = 不落盘（如 Conflict/幂等分支）；文件式 store 覆写为
     /// 严格读（损坏 → `Err` 且不改名/不重写）+ 仅 `persist=true` 才原子写 + 失败返回 `Err`。
-    /// 默认实现兼容 fake/外部 store（委托 [`update_known_marketplaces`](Self::update_known_marketplaces)，
-    /// 若 store 未调用闭包 → `Err`）。
+    /// 默认实现兼容 fake/外部 store（**非锁内原子**）：先在快照副本上运行 `work`；返回 `false` 直接
+    /// `Ok` 且**不**调用 [`update_known_marketplaces`](Self::update_known_marketplaces)（避免无条件写盘 / loose
+    /// recovery 读）；返回 `true` 再委托 update 重跑 `work`（若 store 未调用闭包 → `Err`）。真正锁内条件
+    /// 写入由文件式 store 覆写。
     fn try_update_known_marketplaces(
         &self,
         work: &mut dyn FnMut(&mut KnownMarketplaces) -> bool,
     ) -> Result<(), crate::settings::store::SettingsStoreError> {
+        let mut preview = self.load_known_marketplaces();
+        if !work(&mut preview) {
+            return Ok(());
+        }
         let mut ran = false;
         self.update_known_marketplaces(&mut |data| {
             let _persist = work(data);
@@ -608,13 +614,40 @@ pub(crate) fn is_external_plugin_install_path(
         if is_within(&install_norm, &canonical_expected) {
             return true;
         }
-        if std::fs::canonicalize(install_path)
-            .is_ok_and(|real_install| is_within(&real_install, &canonical_expected))
+        if canonicalize_with_missing_tail(install_path)
+            .is_some_and(|real_install| is_within(&real_install, &canonical_expected))
         {
             return true;
         }
     }
     false
+}
+
+/// #325 七次复审 🟡11：canonicalize `path`，缺失叶子时由最深已存在祖先 canonicalize 后拼回剩余段
+/// （统一 canonical home + lexical missing path / lexical home + canonical missing path 比较）。
+fn canonicalize_with_missing_tail(path: &Path) -> Option<std::path::PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Some(normalize_lexical(&real));
+    }
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        let name = cur.file_name()?.to_os_string();
+        suffix.push(name);
+        if !cur.pop() {
+            return None;
+        }
+        if let Ok(real) = std::fs::canonicalize(&cur) {
+            let mut out = normalize_lexical(&real);
+            for seg in suffix.iter().rev() {
+                out.push(seg);
+            }
+            return Some(out);
+        }
+        if cur.as_os_str().is_empty() {
+            return None;
+        }
+    }
 }
 
 /// [`remove_plugin_install_path`] 的结果（#325：区分「非独占保留」与「删除失败」）/ removal outcome.
@@ -1305,11 +1338,36 @@ pub async fn reconcile(
 ) -> ReconcileReport {
     let timeout = options.timeout.unwrap_or(DEFAULT_GIT_TIMEOUT);
     let declared_mps = declared_marketplaces(declared);
-    // 对账前快照物化状态（stage 会在循环内经 recorder 回写，故先取基线分类）。
-    let known = store.load_known_marketplaces();
+    // #325 七次复审 🟡9：入口改 strict 读取（损坏账本 fail-closed，不触发 loose recovery 的 `.corrupt`
+    // 改名/备份/空写）；Err 时整轮不应用任何声明（全部 declared 归 failed）。
+    let known = match store.try_load_known_marketplaces() {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "reconcile: strict known_marketplaces read failed; aborting (fail-closed)"
+            );
+            return ReconcileReport {
+                failed: declared_mps.iter().map(|(n, _)| n.clone()).collect(),
+                ..Default::default()
+            };
+        }
+    };
     let materialized = &known.marketplaces;
     // #267 re-add 门只读安装意图：reconcile 期间不会写 intent，循环外读一次即可（避免 N 次文件读）。
-    let installed_intent = store.load_installed_plugins_intent();
+    let installed_intent = match store.try_load_installed_plugins_intent() {
+        Ok(intent) => intent,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "reconcile: strict installed_plugins_intent read failed; aborting (fail-closed)"
+            );
+            return ReconcileReport {
+                failed: declared_mps.iter().map(|(n, _)| n.clone()).collect(),
+                ..Default::default()
+            };
+        }
+    };
 
     let mut report = ReconcileReport::default();
     let empty_source = Value::Object(Map::new());
@@ -1482,6 +1540,7 @@ pub async fn reconcile(
                         registered: staged.registered,
                         changed: false,
                         failure: staged.failure,
+                        failure_class: staged.failure_class,
                         advisory: decision.advisory,
                         commit_sha: staged.commit_sha,
                     }
@@ -2259,6 +2318,7 @@ mod tests {
         known: Mutex<KnownMarketplaces>,
         installed: Mutex<InstalledPlugins>,
         intent: Mutex<InstalledPluginsIntent>,
+        known_update_calls: Mutex<usize>,
     }
 
     impl KnownMarketplaceRecorder for MemStore {
@@ -2303,6 +2363,7 @@ mod tests {
             self.known.lock().unwrap().clone()
         }
         fn update_known_marketplaces(&self, mutate: &mut dyn FnMut(&mut KnownMarketplaces)) {
+            *self.known_update_calls.lock().unwrap() += 1;
             mutate(&mut self.known.lock().unwrap());
         }
         fn load_installed_plugins(&self) -> InstalledPlugins {
@@ -8045,5 +8106,169 @@ mod tests {
         assert_eq!(err.0, REASON_OFFLINE_BASELINE_PERSIST_FAILED);
         assert!(!path.exists(), "缺条目 Conflict 不得新建空账本");
         no_backup();
+    }
+
+    /// #325 七次复审 🟡9：reconcile 入口对真实 File store 损坏 known/intent 账本 fail-closed：
+    /// 报告 declared 全 failed、不 backup/改名/新建、字节不变。
+    #[tokio::test]
+    async fn reconcile_file_store_corrupt_ledgers_fail_closed_without_backup_325() {
+        for (case, filename) in [
+            ("known", "known_marketplaces.json"),
+            ("intent", "installed_plugins_intent.json"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let path = home.join(filename);
+            let corrupt = b"{ definitely not valid json";
+            std::fs::write(&path, corrupt).unwrap();
+            let store = crate::settings::store::FileSkillGovernanceStore::new(&home);
+            let declared = declared(serde_json::json!({
+                "extraKnownMarketplaces": {
+                    "acme": {"source": {"type": "git", "url": "https://example.com/acme.git"}}
+                }
+            }));
+            let mut reg = SkillRegistry::new();
+            let report = reconcile(
+                &mut reg,
+                &home,
+                &declared,
+                &store,
+                ReconcileOptions::default(),
+            )
+            .await;
+            assert_eq!(
+                report.failed,
+                vec!["acme".to_string()],
+                "{case}: {report:?}"
+            );
+            assert!(
+                report.installed.is_empty()
+                    && report.updated.is_empty()
+                    && report.up_to_date.is_empty(),
+                "{case}: {report:?}"
+            );
+            assert!(reg.all_refs().is_empty(), "{case}");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                corrupt,
+                "{case}: 损坏账本字节不得改变"
+            );
+            let names: Vec<String> = std::fs::read_dir(&home)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                names.iter().all(|n| !n.contains("corrupt")
+                    && !n.ends_with(".bak")
+                    && (case == "intent" || n != "installed_plugins_intent.json")),
+                "{case}: 不得 backup/改名/新建空文件: {names:?}"
+            );
+            if case == "known" {
+                assert!(
+                    !home.join("installed_plugins_intent.json").exists(),
+                    "known 损坏早退不得新建 intent"
+                );
+            }
+        }
+    }
+
+    /// #325 七次复审 🟡11：is_external_plugin_install_path canonical home + lexical missing tail /
+    /// lexical home + canonical missing tail 均正确识别。
+    #[cfg(unix)]
+    #[test]
+    fn is_external_plugin_install_path_canonical_home_with_missing_tail_325() {
+        let tmp = TempDir::new().unwrap();
+        let real_home = tmp.path().join("real/home");
+        let audit_dir = real_home.join("marketplace/.plugins/acme/audit");
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(tmp.path().join("real"), &alias).unwrap();
+        let canonical_home = std::fs::canonicalize(&real_home).unwrap();
+        let lexical_home = alias.join("home");
+
+        // canonical home + lexical alias missing leaf。
+        let lexical_missing = alias.join("home/marketplace/.plugins/acme/audit/missing-child/sub");
+        assert!(is_external_plugin_install_path(
+            &lexical_missing,
+            &canonical_home,
+            "acme",
+            "audit"
+        ));
+
+        // lexical home + canonical missing leaf。
+        let canonical_missing =
+            canonical_home.join("marketplace/.plugins/acme/audit/another-missing");
+        assert!(is_external_plugin_install_path(
+            &canonical_missing,
+            &lexical_home,
+            "acme",
+            "audit"
+        ));
+
+        let outside_missing = canonical_home.join("other/audit/missing");
+        assert!(!is_external_plugin_install_path(
+            &outside_missing,
+            &lexical_home,
+            "acme",
+            "audit"
+        ));
+    }
+
+    /// #325 七次复审 🟡14：默认 try_update_known_marketplaces 先在快照跑 work；persist=false 直接 Ok
+    /// 不调用 update_known_marketplaces；true 再委托 update（非锁内原子语义）。
+    #[test]
+    fn default_try_update_known_marketplaces_skips_update_on_persist_false_325() {
+        let store = MemStore::default();
+        let mut work_calls = 0usize;
+        store
+            .try_update_known_marketplaces(&mut |data| {
+                work_calls += 1;
+                data.marketplaces.insert(
+                    "acme".to_string(),
+                    KnownMarketplaceEntry {
+                        source: serde_json::json!({"type":"git","url":"https://example.com/acme.git"}),
+                        ..Default::default()
+                    },
+                );
+                false
+            })
+            .unwrap();
+        assert_eq!(work_calls, 1, "preview 只运行一次 work");
+        assert_eq!(
+            *store.known_update_calls.lock().unwrap(),
+            0,
+            "persist=false 不得调用 update_known_marketplaces"
+        );
+        assert!(store.load_known_marketplaces().marketplaces.is_empty());
+
+        let mut work_calls2 = 0usize;
+        store
+            .try_update_known_marketplaces(&mut |data| {
+                work_calls2 += 1;
+                data.marketplaces.insert(
+                    "acme".to_string(),
+                    KnownMarketplaceEntry {
+                        source: serde_json::json!({"type":"git","url":"https://example.com/acme.git"}),
+                        ..Default::default()
+                    },
+                );
+                true
+            })
+            .unwrap();
+        assert_eq!(
+            *store.known_update_calls.lock().unwrap(),
+            1,
+            "persist=true 委托 update"
+        );
+        assert_eq!(
+            work_calls2, 2,
+            "default 非锁内：preview + update 各运行一次"
+        );
+        assert!(store
+            .load_known_marketplaces()
+            .marketplaces
+            .contains_key("acme"));
     }
 }

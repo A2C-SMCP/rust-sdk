@@ -1258,7 +1258,7 @@ impl<S: Session> Computer<S> {
 
     // ── #121：User-config 环境上下文解析 / User-config env resolution ──────────────────
     /// 本实例的 User-config 环境映射（`None` → 进程环境，与今日一致）/ this instance's User-config env (None → process env)。
-    fn config_env(&self) -> Option<&EnvMap> {
+    pub(crate) fn config_env(&self) -> Option<&EnvMap> {
         self.config_env.as_ref()
     }
 
@@ -1878,31 +1878,27 @@ impl<S: Session> Computer<S> {
         _home: &std::path::Path,
         env: Option<&EnvMap>,
     ) -> std::collections::HashSet<BundleId> {
-        use crate::settings::config::snapshot::{resolve_snapshot, SnapshotArgs};
-        use crate::settings::config::ProvenanceScope;
+        use crate::settings::mcp_config::{resolve_mcp_config, ResolveMcpConfigArgs};
         // project/local 锚点 MUST 用**实例** `config_dir`（与 `governance_snapshot` 同源）——漏传则退回进程 cwd，
         // 嵌入宿主 `with_config_dir(/proj)` 下解析不到 `/proj/.tfrobot/mcp[.local].json` 声明的用户 server，
         // 其 durable(project/local) 声明会被误判「非用户声明」而连坐停摘（#139「永不连坐」覆盖 durable scope）。
         //
-        // #325 六次复审 🟡9：**不传 home**——`origin=plugin` 投影在本函数被 `origin != Plugin` 过滤掉，从未贡献
-        // 结果；传 home 会触发 snapshot 的 loose `load_known_marketplaces` / `load_installed_plugins_intent` /
-        // plugin 投影，损坏 `installed_plugins.json` 会在严格命令（如 `plugin gc`）预读前被 recovery 备份改写。
-        // mcp servers 解析本身不依赖 home（user config dir 由 env 决定），故非-plugin 声明集完全等价。
+        // #325 七次复审 🔴4：直接走 `resolve_mcp_config`（user/project/local/embed/flag/policy 声明面），
+        // **不**经 `resolve_snapshot`——snapshot 即使 `home=None` 仍会按 env 解析 home 并 loose 读
+        // known_marketplaces/installed_plugins_intent（损坏文件被改名备份）；plugin 投影信息本就过滤掉，
+        // 非-plugin 声明集与 mcp 解析结果完全等价。当次 boot 的 flag/embed 声明式输入 MUST 全传（§2.5-5）。
         let config_dir = self.config_dir();
-        let snap = resolve_snapshot(SnapshotArgs {
+        let resolved = resolve_mcp_config(ResolveMcpConfigArgs {
             cwd: Some(&config_dir),
             env,
-            home: None,
-            // 当次 boot 的两条声明式输入 MUST 全传（§2.5-5）：漏 flag ⇒ 经 `--mcp-config` 声明的用户 server
-            // 被误判「非用户声明」而连坐；漏 embed ⇒ 宿主构造 server 同理（#147）。
-            flag_mcp_config_path: self.mcp_flag_config.as_deref(),
+            flag_config_path: self.mcp_flag_config.as_deref(),
+            managed_mcp_path: None,
+            platform: None,
             embed_servers: &self.embed_servers,
-            ..Default::default()
         });
-        snap.mcp
+        resolved
             .servers
-            .iter()
-            .filter(|s| s.origin != ProvenanceScope::Plugin)
+            .values()
             .map(|s| crate::mcp_clients::bundle_id::resolve_bundle_id(&s.config))
             .collect()
     }

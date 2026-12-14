@@ -118,6 +118,57 @@ pub fn parse_marketplace_manifest(text: &str) -> Result<Map<String, Value>, Plug
     }
 }
 
+/// 读取 marketplace 清单的失败分类（#325 七次复审 🟡15）：路径不安全 / 缺失 / 内容不可读分离，
+/// 供 refresh 区分路径/结构失败与内容损坏，同时保持公开 [`read_marketplace_manifest`] 签名不变。
+#[derive(Debug)]
+pub(crate) enum MarketplaceManifestReadError {
+    /// manifest（或其祖先 `.tfrobot-plugin`）为 symlink/逃逸 → 路径守卫拒绝。
+    PathUnsafe(PluginManifestError),
+    /// 文件缺失。
+    Missing(PluginManifestError),
+    /// 存在但读取/JSON 解析失败（内容损坏）。
+    Unreadable(PluginManifestError),
+}
+
+impl MarketplaceManifestReadError {
+    pub(crate) fn into_error(self) -> PluginManifestError {
+        match self {
+            Self::PathUnsafe(e) | Self::Missing(e) | Self::Unreadable(e) => e,
+        }
+    }
+}
+
+/// 读 `<catalog>/.tfrobot-plugin/marketplace.json`（分类版本；crate 内部消费方）。
+pub(crate) fn read_marketplace_manifest_classified(
+    catalog_dir: &Path,
+) -> Result<Map<String, Value>, MarketplaceManifestReadError> {
+    let path = catalog_dir
+        .join(MARKETPLACE_MANIFEST_DIR)
+        .join(MARKETPLACE_MANIFEST);
+    // #325 六次复审 🔴3：catalog 内被消费路径统一 no-follow 校验（`.tfrobot-plugin` / manifest 为 symlink
+    // 或逃逸 → 拒绝，不读盘外文件）。
+    path_walk_within_root(&path, catalog_dir, false, true).map_err(|e| {
+        MarketplaceManifestReadError::PathUnsafe(PluginManifestError::new(format!(
+            "marketplace manifest path is unsafe (symlink or escape): {e}"
+        )))
+    })?;
+    if !path.is_file() {
+        return Err(MarketplaceManifestReadError::Missing(
+            PluginManifestError::new(format!(
+                "marketplace manifest not found: {}",
+                path.display()
+            )),
+        ));
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        MarketplaceManifestReadError::Unreadable(PluginManifestError::new(format!(
+            "marketplace manifest unreadable/invalid at {}: {e}",
+            path.display()
+        )))
+    })?;
+    parse_marketplace_manifest(&text).map_err(MarketplaceManifestReadError::Unreadable)
+}
+
 /// 读 `<catalog>/.tfrobot-plugin/marketplace.json`（缺失/损坏 → 抛）/ Read the marketplace manifest。
 ///
 /// # Errors
@@ -125,29 +176,8 @@ pub fn parse_marketplace_manifest(text: &str) -> Result<Map<String, Value>, Plug
 pub fn read_marketplace_manifest(
     catalog_dir: &Path,
 ) -> Result<Map<String, Value>, PluginManifestError> {
-    let path = catalog_dir
-        .join(MARKETPLACE_MANIFEST_DIR)
-        .join(MARKETPLACE_MANIFEST);
-    // #325 六次复审 🔴3：catalog 内被消费路径统一 no-follow 校验（`.tfrobot-plugin` / manifest 为 symlink
-    // 或逃逸 → 拒绝，不读盘外文件）。
-    path_walk_within_root(&path, catalog_dir, false, true).map_err(|e| {
-        PluginManifestError::new(format!(
-            "marketplace manifest path is unsafe (symlink or escape): {e}"
-        ))
-    })?;
-    if !path.is_file() {
-        return Err(PluginManifestError::new(format!(
-            "marketplace manifest not found: {}",
-            path.display()
-        )));
-    }
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        PluginManifestError::new(format!(
-            "marketplace manifest unreadable/invalid at {}: {e}",
-            path.display()
-        ))
-    })?;
-    parse_marketplace_manifest(&text)
+    read_marketplace_manifest_classified(catalog_dir)
+        .map_err(MarketplaceManifestReadError::into_error)
 }
 
 /// 清单顶层 `name` 校验失败（结构化，便于上层区分缺失/非法）/ Manifest name validation errors.

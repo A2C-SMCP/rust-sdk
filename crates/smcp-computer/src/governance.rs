@@ -53,7 +53,9 @@ use crate::skills::manifest::{
 use crate::skills::naming::{synthesize_name, SkillNameSpec};
 use crate::skills::path_guard::path_walk_within_root;
 use crate::skills::sources::{resolve_plugin_source, ResolvedPluginSource};
-use crate::skills::staging::{dir_resolves_within, SKILLS_SUBDIR, SKILL_MD};
+use crate::skills::staging::{
+    dir_resolves_within, require_manifest_plugins_array, SKILLS_SUBDIR, SKILL_MD,
+};
 
 /// 每实体来源 scope（provenance）——re-export，使 consumer 从高层拿到 scope 枚举、不 import `settings::*`。
 pub use crate::settings::config::ProvenanceScope;
@@ -497,32 +499,42 @@ pub(crate) fn resolve_governance_snapshot(
                 } else {
                     match read_marketplace_manifest(loc_path) {
                         Ok(manifest) => {
-                            // #125：读 catalog 时对每个条目内省目录声明能力（local source only，无网络），
-                            // 存入 `declared_by_id` 供 plugin 阶段挂载。仍产出排序后的 available id 集。
-                            let base = plugin_root_base(&manifest);
-                            let mut ids: Vec<String> = Vec::new();
-                            for e in iter_plugin_entries(&manifest) {
-                                let Some(pn) = e.get("name").and_then(Value::as_str) else {
-                                    continue;
-                                };
-                                let pn = pn.trim();
-                                if !is_valid_marketplace_name(pn) {
-                                    diagnostics.push(GovernanceDiagnostic::new(
-                                        "plugin_entry_invalid",
-                                        "plugin entry name must be lowercase kebab-case (1-64 characters)",
-                                    ));
-                                    continue;
+                            // #325 七次复审 🟡10：manifest.plugins 必须为数组；缺失/非数组 → catalog 结构
+                            // 非法（Degraded + 诊断），不得报 Available 空目录。
+                            if require_manifest_plugins_array(&manifest).is_err() {
+                                diagnostics.push(GovernanceDiagnostic::new(
+                                    "catalog_unreadable",
+                                    "marketplace manifest 'plugins' is missing or not an array",
+                                ));
+                                (MarketplaceStatus::Degraded, Vec::new())
+                            } else {
+                                // #125：读 catalog 时对每个条目内省目录声明能力（local source only，无网络），
+                                // 存入 `declared_by_id` 供 plugin 阶段挂载。仍产出排序后的 available id 集。
+                                let base = plugin_root_base(&manifest);
+                                let mut ids: Vec<String> = Vec::new();
+                                for e in iter_plugin_entries(&manifest) {
+                                    let Some(pn) = e.get("name").and_then(Value::as_str) else {
+                                        continue;
+                                    };
+                                    let pn = pn.trim();
+                                    if !is_valid_marketplace_name(pn) {
+                                        diagnostics.push(GovernanceDiagnostic::new(
+                                            "plugin_entry_invalid",
+                                            "plugin entry name must be lowercase kebab-case (1-64 characters)",
+                                        ));
+                                        continue;
+                                    }
+                                    let id = format!("{pn}@{name}");
+                                    declared_by_id.insert(
+                                        id.clone(),
+                                        probe_declared_capabilities(loc_path, &base, pn, e),
+                                    );
+                                    ids.push(id);
                                 }
-                                let id = format!("{pn}@{name}");
-                                declared_by_id.insert(
-                                    id.clone(),
-                                    probe_declared_capabilities(loc_path, &base, pn, e),
-                                );
-                                ids.push(id);
+                                // 排序：与 `plugin_ids` 一致、DTO 输出确定（不依赖 catalog 文件内条目排布）。
+                                ids.sort();
+                                (MarketplaceStatus::Available, ids)
                             }
-                            // 排序：与 `plugin_ids` 一致、DTO 输出确定（不依赖 catalog 文件内条目排布）。
-                            ids.sort();
-                            (MarketplaceStatus::Available, ids)
                         }
                         Err(e) => {
                             diagnostics.push(GovernanceDiagnostic::new(
@@ -1867,5 +1879,61 @@ mod tests {
             .diagnostics
             .iter()
             .any(|d| d.code == "install_path_outside_home"));
+    }
+
+    /// #325 七次复审 🟡10：catalog manifest 的 `plugins` 缺失/非数组 → Degraded + catalog_unreadable，
+    /// 不得报 Available 空目录。
+    #[test]
+    fn governance_snapshot_rejects_manifest_without_plugins_array_325() {
+        for (case, content) in [
+            ("missing", r#"{"name":"mp"}"#),
+            ("nonarray", r#"{"name":"mp","plugins":{}}"#),
+        ] {
+            let td = TempDir::new().unwrap();
+            let env = xdg_env(&td);
+            let home = td.path().join("home");
+            let catalog = home.join("catalog");
+            std::fs::create_dir_all(catalog.join(".tfrobot-plugin")).unwrap();
+            std::fs::write(catalog.join(".tfrobot-plugin/marketplace.json"), content).unwrap();
+            update_known_marketplaces(
+                |f| {
+                    let mut e = Map::new();
+                    e.insert(
+                        "installLocation".to_string(),
+                        json!(catalog.to_string_lossy()),
+                    );
+                    f.account.marketplaces.insert(
+                        "mp".to_string(),
+                        KnownMarketplaceEntry {
+                            manifest_name_baseline: None,
+                            source: json!({"type":"git","url":"https://x/y.git"}),
+                            extra: e,
+                        },
+                    );
+                },
+                Some(&home),
+                None,
+            )
+            .unwrap();
+            let snap = resolve_governance_snapshot(
+                GovernanceArgs {
+                    cwd: Some(td.path()),
+                    env: Some(&env),
+                    home: Some(&home),
+                    managed_mcp_path: Some(&no_managed(&td)),
+                    ..Default::default()
+                },
+                &GovernanceRuntimeOverlay::default(),
+            );
+            let mp = snap.marketplaces.iter().find(|m| m.name == "mp").unwrap();
+            assert_eq!(mp.status, MarketplaceStatus::Degraded, "{case}: {mp:?}");
+            assert!(
+                mp.diagnostics
+                    .iter()
+                    .any(|d| d.code == "catalog_unreadable"),
+                "{case}: {mp:?}"
+            );
+            assert!(mp.available_plugin_ids.is_empty());
+        }
     }
 }

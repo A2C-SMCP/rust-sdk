@@ -701,6 +701,16 @@ pub(crate) fn plugin_gc_strict_preflight(
             ));
         }
     };
+    // #325 七次复审 🔴4：known_marketplaces 也纳入严格预读——CLI preflight 后 migrate/rebuild 会 loose
+    // 读它；REPL 的 snapshot/registry 路径同样可能在损坏时触发 `.corrupt-*.bak` 改名。
+    if let Err(e) = store.try_load_known_marketplaces() {
+        return Err(plugin_err(
+            &format!("failed to read known_marketplaces.json strictly: {e}"),
+            json_output,
+            EXIT_USER_ERROR,
+            None,
+        ));
+    }
     Ok((ledger, intent))
 }
 

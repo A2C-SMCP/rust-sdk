@@ -407,4 +407,67 @@ mod tests {
             "已装来源必须先于仅 add 的源注册"
         );
     }
+
+    /// #325 七次复审 🟡13：rebuild_registry 读混合正常 + 恶意 plugin 的 catalog，公开 stage wrapper
+    /// 失败恢复快照 → registry 不残留正常插件的部分注册。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rebuild_registry_restores_snapshot_on_mixed_plugin_failure_325() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let catalog = home.join("marketplace/acme");
+        std::fs::create_dir_all(catalog.join(".tfrobot-plugin")).unwrap();
+        std::fs::write(
+            catalog.join(".tfrobot-plugin/marketplace.json"),
+            serde_json::json!({
+                "name": "acme",
+                "plugins": [
+                    {"name":"good","source":"./plugins/good"},
+                    {"name":"bad","source":"./plugins/bad"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let good = catalog.join("plugins/good/skills/code-review");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::write(
+            good.join("SKILL.md"),
+            "---\nname: code-review\ndescription: good\n---\nbody",
+        )
+        .unwrap();
+        let bad = catalog.join("plugins/bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        let outside = dir.path().join("outside-servers");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("evil.json"),
+            r#"{"type":"stdio","name":"evil","server_parameters":{"command":"x"}}"#,
+        )
+        .unwrap();
+        symlink(&outside, bad.join("mcp-servers")).unwrap();
+        update_known_marketplaces(
+            |f| {
+                f.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::KnownMarketplaceEntry {
+                        manifest_name_baseline: None,
+                        source: serde_json::json!({"type":"git","url":"https://example.com/acme.git"}),
+                        extra: serde_json::Map::new(),
+                    },
+                );
+            },
+            Some(home),
+            None,
+        )
+        .unwrap();
+        let registry = rebuild_registry(home, None).await;
+        assert!(
+            registry.resolve("good:code-review").is_none(),
+            "guard 失败必须回滚整次 stage，不得残留 good: {:?}",
+            registry.all_refs()
+        );
+        assert!(registry.all_refs().is_empty());
+    }
 }
