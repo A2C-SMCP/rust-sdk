@@ -78,9 +78,9 @@ use crate::skills::manifest::{
 };
 use crate::skills::registry::{SkillRegistry, SkillSourceConflict};
 use crate::skills::staging::{
-    dir_resolves_within, has_projectable_skill, locate_plugin_root, plugin_skill_container_dirs,
-    refresh_marketplace_working_copy, stage_marketplace_skills_checked, MarketplaceStageOptions,
-    MarketplaceWorkingCopy, SkillStagingError, DEFAULT_GIT_TIMEOUT,
+    dir_resolves_within, has_projectable_skill, locate_plugin_root_tx, plugin_skill_container_dirs,
+    refresh_marketplace_working_copy, stage_marketplace_skills_checked, ExternalPluginTx,
+    MarketplaceStageOptions, MarketplaceWorkingCopy, SkillStagingError, DEFAULT_GIT_TIMEOUT,
 };
 
 // ---------------------------------------------------------------------------
@@ -1143,6 +1143,16 @@ struct MaterializedPlugin {
     version_fallback: Option<String>,
     /// 最终解析版本（账本 `version`）/ resolved version。
     resolved_version: Option<String>,
+    /// 外部 plugin 树事务（#325 八次复审 🟡8）：install / 账本重建全成功才 `commit` 丢弃旧树备份；
+    /// 后续校验/写账失败提前返回时 Drop 自动回滚还原旧树。
+    external_tx: ExternalPluginTx,
+}
+
+impl MaterializedPlugin {
+    /// 外部 plugin 树变更提交（删除旧树备份 + marker）。
+    fn commit_external_tx(&mut self) {
+        self.external_tx.commit();
+    }
 }
 
 /// 物化 plugin 前置：解析源 → 定位 root（`refresh=false` 离线复用既有 clone）→ 载入 bundled servers →
@@ -1197,7 +1207,8 @@ async fn materialize_plugin(
 
     // ①-④：定位 + 解析（注册前，畸形即抛 → 原子前置）
     let root_base = plugin_root_base(&manifest);
-    let (plugin_root, version_fallback) = locate_plugin_root(
+    let mut external_tx = ExternalPluginTx::new(home);
+    let (plugin_root, version_fallback) = locate_plugin_root_tx(
         &marketplace,
         &plugin,
         entry,
@@ -1208,6 +1219,7 @@ async fn materialize_plugin(
         refresh,
         timeout,
         env,
+        &mut external_tx,
     )
     .await?;
     // plugin.json 读一次复用（strict 检测 + version 解析共用）/ read once, reuse。
@@ -1230,6 +1242,7 @@ async fn materialize_plugin(
         servers,
         version_fallback,
         resolved_version,
+        external_tx,
     })
 }
 
@@ -1330,8 +1343,10 @@ pub async fn materialize_plugin_record(
     env: Option<&EnvMap>,
     timeout: Duration,
 ) -> Result<InstalledPluginRecord, PluginInstallError> {
-    let m = materialize_plugin(plugin_id, home, env, false, timeout, None, false).await?;
-    write_ledger_record(home, plugin_id, "user", None, &m, env)
+    let mut m = materialize_plugin(plugin_id, home, env, false, timeout, None, false).await?;
+    let record = write_ledger_record(home, plugin_id, "user", None, &m, env)?;
+    m.commit_external_tx();
+    Ok(record)
 }
 
 // ---------------------------------------------------------------------------
@@ -1362,6 +1377,33 @@ pub async fn install_plugin(
     options: InstallOptions<'_>,
     hooks: Option<&dyn McpInstallHooks>,
 ) -> Result<InstalledPluginRecord, PluginInstallError> {
+    let mut refreshed_working_copy: Option<MarketplaceWorkingCopy> = None;
+    let result = install_plugin_inner(
+        plugin_id,
+        registry,
+        home,
+        options,
+        hooks,
+        &mut refreshed_working_copy,
+    )
+    .await;
+    // #325 八次复审 🟡9：仅正常返回（成功或明确 Err）显式丢弃 swap 旧备份+marker；取消/panic 时
+    // future 被 drop 不会到达此处，`MarketplaceWorkingCopy` 无 Drop 清理 → 旧树+marker 保留供恢复。
+    if let Some(copy) = &refreshed_working_copy {
+        copy.discard_trash();
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_plugin_inner(
+    plugin_id: &str,
+    registry: &mut SkillRegistry,
+    home: &Path,
+    options: InstallOptions<'_>,
+    hooks: Option<&dyn McpInstallHooks>,
+    refreshed_working_copy: &mut Option<MarketplaceWorkingCopy>,
+) -> Result<InstalledPluginRecord, PluginInstallError> {
     let scope = options.scope.unwrap_or("user");
     let timeout = options.timeout.unwrap_or(DEFAULT_GIT_TIMEOUT);
     let env = options.env;
@@ -1375,9 +1417,8 @@ pub async fn install_plugin(
     //    （含外部 plugin clone）与 registry 变更之前返回。catalog 未 clone 时跳过，保留 materialize_plugin
     //    既有的 Precondition 文案。
     //
-    //    `refreshed_working_copy` 在 install 成功时显式 `discard_trash`；失败提前返回由
-    //    `MarketplaceWorkingCopy::drop` 清理 `.trash` 旧备份与 sidecar marker（#325 七次复审 🟡7）。
-    let mut refreshed_working_copy: Option<MarketplaceWorkingCopy> = None;
+    //    `refreshed_working_copy` 由外层包装器在正常返回（成功/明确失败）时显式 `discard_trash`；
+    //    panic/取消不走清理，旧 `.trash` 备份+marker 保留供恢复（#325 八次复审 🟡7/🟡9）。
     if options.refresh && marketplace_skill_dir(home, &marketplace, &[]).is_dir() {
         let resolved = resolve_marketplace_source(&marketplace, home, env)?;
         match refresh_marketplace_working_copy(
@@ -1424,7 +1465,7 @@ pub async fn install_plugin(
                         "install: legacy manifest-name advisory"
                     );
                 }
-                refreshed_working_copy = Some(copy);
+                *refreshed_working_copy = Some(copy);
             }
             Err(failure) => {
                 // §5.14 refresh 改名 / 清单坏：validation 拒绝（稳定 reason 日志 + 结构化错误），旧注册/
@@ -1453,7 +1494,7 @@ pub async fn install_plugin(
 
     // ①-④：解析 mp source + 定位 plugin 根（必要时 clone）+ strict 冲突检测 + 载入 bundled servers（注册前
     // 畸形即抛 → 原子前置）。install 与账本重建 [`materialize_plugin_record`] 共享此原语，杜绝物化路径漂移。
-    let m = materialize_plugin(
+    let mut m = materialize_plugin(
         plugin_id,
         home,
         env,
@@ -1564,11 +1605,9 @@ pub async fn install_plugin(
 
     // ⑧：★再写账本（派生缓存，仅全成功；与账本重建复用 [`write_ledger_record`]）
     let record = write_ledger_record(home, plugin_id, scope, options.project_path, &m, env)?;
-    // #267 审查 🟡6 / #325 七次复审 🟡7：install 全成功显式清理 swap 旧备份；失败提前返回由 WorkingCopy
-    // Drop 清理旧备份+marker（refresh_marketplace_clone 失败回滚路径保留 marker/trash 供恢复）。
-    if let Some(copy) = &refreshed_working_copy {
-        copy.discard_trash();
-    }
+    // #325 八次复审 🟡8：外部 plugin 树事务仅在全部校验 + 意图 + 账本成功后提交；此前任何失败
+    // 提前返回时 `MaterializedPlugin::external_tx` Drop 回滚还原旧外部树。
+    m.commit_external_tx();
     tracing::info!(
         plugin = plugin_id,
         skills_staged = staged_skills.len(),
@@ -9353,6 +9392,108 @@ mod tests {
             home.join("marketplace/acme/.tfrobot-plugin/marketplace.json")
                 .is_file(),
             "refresh swap 换入的新 catalog 保留"
+        );
+    }
+
+    /// #325 八次复审 🟡8：materialize_plugin 定位后的后续校验/安装失败（conflict_check 硬门）时，
+    /// 外部 plugin 树事务必须回滚还原旧树（含旧文件），不丢弃旧树备份。
+    #[tokio::test]
+    async fn install_external_plugin_tx_rolls_back_old_tree_on_post_materialize_failure_325() {
+        let tmp = TempDir::new().unwrap();
+        let plugin_repo = tmp.path().join("plugin-repo");
+        let old_skill = plugin_repo.join("skills/code-review");
+        fs::create_dir_all(&old_skill).unwrap();
+        fs::write(
+            old_skill.join("SKILL.md"),
+            "---\nname: code-review\ndescription: old\n---\nbody",
+        )
+        .unwrap();
+        git(&["init", "-q"], &plugin_repo);
+        git(&["add", "-A"], &plugin_repo);
+        git(&["commit", "-qm", "old"], &plugin_repo);
+        let plugin_url = format!("file://{}", plugin_repo.display());
+
+        let mp_repo = tmp.path().join("mp-repo");
+        let source = build_marketplace_repo_with_entries(
+            &mp_repo,
+            &[(
+                "audit",
+                serde_json::json!({"source": "url", "url": plugin_url}),
+            )],
+        );
+        let (home, env) = setup_home_with_catalog(&tmp, source).await;
+        let ext_dir = home.join("marketplace/.plugins/acme/audit");
+        assert_eq!(
+            fs::read_to_string(ext_dir.join("skills/code-review/SKILL.md")).unwrap(),
+            "---\nname: code-review\ndescription: old\n---\nbody"
+        );
+        fs::write(ext_dir.join("OLD-SENTINEL"), b"keep-old").unwrap();
+
+        // 上游新提交：skill 更新 + 两个 bundled server 归一同一 bundle_id（install conflict_check 硬门必失败）。
+        fs::write(
+            old_skill.join("SKILL.md"),
+            "---\nname: code-review\ndescription: new\n---\nbody",
+        )
+        .unwrap();
+        let servers = plugin_repo.join("mcp-servers");
+        fs::create_dir_all(&servers).unwrap();
+        for name in ["dup-a", "dup-b"] {
+            fs::write(
+                servers.join(format!("{name}.json")),
+                format!(
+                    r#"{{"type":"stdio","name":"{name}","bundle_id":"same","server_parameters":{{"command":"node"}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        git(&["add", "-A"], &plugin_repo);
+        git(&["commit", "-qm", "new-conflict"], &plugin_repo);
+
+        let mut reg = SkillRegistry::new();
+        let err = install_plugin(
+            "audit@acme",
+            &mut reg,
+            &home,
+            InstallOptions {
+                refresh: true,
+                env: Some(&env),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("同 bundle_id 身份坍缩应在 materialize 之后失败");
+        assert!(matches!(err, PluginInstallError::Conflict(_)), "{err:?}");
+        assert_eq!(
+            fs::read(ext_dir.join("OLD-SENTINEL")).unwrap(),
+            b"keep-old",
+            "后续失败必须还原旧外部 plugin 树（含旧文件）"
+        );
+        assert_eq!(
+            fs::read_to_string(ext_dir.join("skills/code-review/SKILL.md")).unwrap(),
+            "---\nname: code-review\ndescription: old\n---\nbody",
+            "旧 skill 内容应恢复"
+        );
+        assert!(
+            !ext_dir.join("mcp-servers/dup-a.json").exists(),
+            "新 clone 内容不得残留"
+        );
+        let staging = home.join("marketplace/.staging");
+        let leftovers: Vec<_> = fs::read_dir(&staging)
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("plugin-backup-"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "回滚后不得残留 plugin-backup: {leftovers:?}"
         );
     }
 }

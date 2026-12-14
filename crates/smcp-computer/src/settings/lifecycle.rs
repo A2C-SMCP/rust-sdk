@@ -172,6 +172,11 @@ impl RefreshStatus {
 }
 
 /// refresh 行的结构化诊断类别 / structured refresh diagnostic codes。
+///
+/// `#[non_exhaustive]`（#325 八次复审 🟡12）：后续可新增诊断码而不造成下游穷举 `match` 编译破坏；
+/// 下游匹配 MUST 保留通配分支。v0.5.3 新增 [`RefreshDiagnosticCode::ManifestPathUnsafe`] 与
+/// [`RefreshDiagnosticCode::ManifestStructureInvalid`]。
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshDiagnosticCode {
     /// 来料清单名与基线不一致（拒绝）。
@@ -3996,5 +4001,57 @@ mod tests {
         assert_eq!(rev_parse(&clone, "HEAD"), old_head, "旧 clone 必须保留");
         let manifest = read_marketplace_manifest(&clone).unwrap();
         assert!(manifest.get("plugins").is_some_and(Value::is_array));
+    }
+
+    /// #325 八次复审 🟡7：上游把 `.tfrobot-plugin` 目录换成 symlink → commit 清单读取按 tree entry
+    /// mode 识别为路径不安全（Failed + manifest_path_unsafe），不得误归 Rejected/manifest_name_missing。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_marketplaces_manifest_ancestor_symlink_reports_path_unsafe_325() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let repo = tmp.path().join("repo");
+        write_acme_manifest_repo(&repo, json!([]));
+        git(&["init", "-q"], &repo);
+        commit_repo_all(&repo, "init");
+        let url = format!("file://{}", repo.display());
+        let env = test_env(&home);
+        let mut registry = SkillRegistry::new();
+        add_marketplace(
+            &mut registry,
+            &home,
+            Some(&env),
+            &url,
+            AddMarketplaceParams {
+                name: Some("acme"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let clone = home.join("marketplace/acme");
+        let old_head = rev_parse(&clone, "HEAD");
+        let outside = tmp.path().join("outside-manifest-dir");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("marketplace.json"),
+            r#"{"name":"acme","plugins":[]}"#,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(repo.join(".tfrobot-plugin")).unwrap();
+        symlink(&outside, repo.join(".tfrobot-plugin")).unwrap();
+        commit_repo_all(&repo, "ancestor-symlink");
+
+        let rows = refresh_marketplaces(&mut registry, &home, Some(&env), "all").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, RefreshStatus::Failed, "{rows:?}");
+        assert_eq!(
+            rows[0].diagnostic.as_ref().expect("diagnostic").code,
+            RefreshDiagnosticCode::ManifestPathUnsafe
+        );
+        assert_eq!(rev_parse(&clone, "HEAD"), old_head, "旧 clone 必须保留");
+        assert!(read_marketplace_manifest(&clone).is_ok());
     }
 }

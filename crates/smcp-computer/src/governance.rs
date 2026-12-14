@@ -54,7 +54,7 @@ use crate::skills::naming::{synthesize_name, SkillNameSpec};
 use crate::skills::path_guard::path_walk_within_root;
 use crate::skills::sources::{resolve_plugin_source, ResolvedPluginSource};
 use crate::skills::staging::{
-    dir_resolves_within, require_manifest_plugins_array, SKILLS_SUBDIR, SKILL_MD,
+    dir_resolves_within, validate_manifest_plugins_array, SKILLS_SUBDIR, SKILL_MD,
 };
 
 /// 每实体来源 scope（provenance）——re-export，使 consumer 从高层拿到 scope 枚举、不 import `settings::*`。
@@ -501,7 +501,7 @@ pub(crate) fn resolve_governance_snapshot(
                         Ok(manifest) => {
                             // #325 七次复审 🟡10：manifest.plugins 必须为数组；缺失/非数组 → catalog 结构
                             // 非法（Degraded + 诊断），不得报 Available 空目录。
-                            if require_manifest_plugins_array(&manifest).is_err() {
+                            if validate_manifest_plugins_array(&manifest).is_err() {
                                 diagnostics.push(GovernanceDiagnostic::new(
                                     "catalog_unreadable",
                                     "marketplace manifest 'plugins' is missing or not an array",

@@ -6782,6 +6782,118 @@ mod tests {
         );
     }
 
+    /// #325 八次复审 🟡11：直接调用 `non_plugin_declared_bundle_ids`（不依赖 REPL preflight 早退）——
+    /// 损坏的 `known_marketplaces.json` / `installed_plugins_intent.json` 字节不变、零 `.corrupt-*` 备份；
+    /// 结果包含 flag / embed / project / local 四层声明（无 Plugin origin）。
+    #[test]
+    fn non_plugin_declared_reads_declaration_layers_without_touching_corrupt_ledgers_325() {
+        use crate::mcp_clients::bundle_id::resolve_bundle_id;
+        use crate::settings::store::{installed_plugins_intent_path, known_marketplaces_path};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let proj = tmp.path().join("proj");
+        let home = tmp.path().join("home");
+        let xdg = tmp.path().join("xdg");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        let project_path = crate::settings::mcp_config::workdir_mcp_config_path(&proj);
+        let local_path = crate::settings::mcp_config::workdir_mcp_local_config_path(&proj);
+        std::fs::create_dir_all(project_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &project_path,
+            r#"{"servers":{"project-srv":{"type":"stdio","server_parameters":{"command":"p"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &local_path,
+            r#"{"servers":{"local-srv":{"type":"stdio","server_parameters":{"command":"l"}}}}"#,
+        )
+        .unwrap();
+        let flag_file = tmp.path().join("flag-mcp.json");
+        std::fs::write(
+            &flag_file,
+            r#"{"servers":{"flag-srv":{"type":"stdio","server_parameters":{"command":"f"}}}}"#,
+        )
+        .unwrap();
+        let mk = |name: &str| -> MCPServerConfig {
+            serde_json::from_value(serde_json::json!({
+                "type": "stdio",
+                "name": name,
+                "server_parameters": {"command": "x"}
+            }))
+            .unwrap()
+        };
+        let mut embed = HashMap::new();
+        embed.insert("embed-srv".to_string(), mk("embed-srv"));
+
+        let known = known_marketplaces_path(Some(&home), None);
+        let intent = installed_plugins_intent_path(Some(&home), None);
+        let corrupt_known = b"{corrupt-known-ledger".to_vec();
+        let corrupt_intent = b"{corrupt-intent-ledger".to_vec();
+        std::fs::write(&known, &corrupt_known).unwrap();
+        std::fs::write(&intent, &corrupt_intent).unwrap();
+        let home_entries = || -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&home)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let before_entries = home_entries();
+        assert_eq!(before_entries.len(), 2, "{before_entries:?}");
+
+        let mut env = EnvMap::new();
+        env.insert(
+            "XDG_CONFIG_HOME".to_string(),
+            xdg.to_string_lossy().into_owned(),
+        );
+        let comp = Computer::new(
+            "c",
+            SilentSession::new("s"),
+            None,
+            Some(embed),
+            false,
+            false,
+        )
+        .with_config_dir(&proj)
+        .with_config_env(env.clone())
+        .with_mcp_flag_config(&flag_file)
+        .with_skill_home(&home);
+
+        let set = comp.non_plugin_declared_bundle_ids(&home, Some(&env));
+        let want: std::collections::HashSet<_> =
+            ["flag-srv", "embed-srv", "project-srv", "local-srv"]
+                .into_iter()
+                .map(|name| resolve_bundle_id(&mk(name)))
+                .collect();
+        assert_eq!(
+            set, want,
+            "非-plugin 集合应恰含 flag/embed/project/local 四层声明（不含 Plugin origin）"
+        );
+        assert_eq!(
+            std::fs::read(&known).unwrap(),
+            corrupt_known,
+            "known_marketplaces 字节不变"
+        );
+        assert_eq!(
+            std::fs::read(&intent).unwrap(),
+            corrupt_intent,
+            "intent 字节不变"
+        );
+        assert_eq!(
+            home_entries(),
+            before_entries,
+            "不得生成 .corrupt-* 备份/新文件"
+        );
+        assert!(
+            before_entries
+                .iter()
+                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+            "{before_entries:?}"
+        );
+    }
+
     /// #151 Part 2：Computer facade `preflight_mcp_servers`（零写）+ `import_mcp_servers`（落 `Local`）。
     /// 守 facade 的 `WriteScope::Local` 硬编不被误改（config 层测试不因 facade 改默认 scope 而红）+ 内容变 bump。
     #[test]

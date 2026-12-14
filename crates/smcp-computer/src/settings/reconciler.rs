@@ -86,9 +86,10 @@ use crate::skills::sources::{
 use crate::skills::staging::{
     dir_resolves_within, external_plugin_dir, git_head_sha, git_remote_origin, is_git_repo_root,
     path_walk_within_root, read_manifest_at_head, refresh_marketplace_clone, same_source_url,
-    stage_marketplace_skills_checked, validate_marketplace_manifest_for_offline_reuse,
-    KnownMarketplaceRecorder, MarketplaceStageOptions, MarketplaceStageOutcome, PathWalkError,
-    DEFAULT_GIT_TIMEOUT, EXTERNAL_PLUGINS_NS,
+    stage_marketplace_skills_checked, validate_manifest_plugins_array,
+    validate_marketplace_manifest_for_offline_reuse, KnownMarketplaceRecorder,
+    MarketplaceStageOptions, MarketplaceStageOutcome, PathWalkError, DEFAULT_GIT_TIMEOUT,
+    EXTERNAL_PLUGINS_NS,
 };
 
 // ===========================================================================
@@ -912,7 +913,7 @@ async fn plan_missing_ledger_rebind(
             format!("clone HEAD manifest missing (present={head_present})"),
         ));
     };
-    if !head_manifest.get("plugins").is_some_and(Value::is_array) {
+    if validate_manifest_plugins_array(&head_manifest).is_err() {
         return Err((
             REASON_LEDGER_REBIND_MANIFEST_INVALID,
             "clone HEAD manifest 'plugins' is not an array".to_string(),
@@ -1014,10 +1015,7 @@ async fn verify_rebind_clone_state(
             format!("clone manifest unreadable during rebind: {e}"),
         )
     })?;
-    if !worktree_manifest
-        .get("plugins")
-        .is_some_and(Value::is_array)
-    {
+    if validate_manifest_plugins_array(&worktree_manifest).is_err() {
         return Err((
             REASON_LEDGER_REBIND_CLONE_CHANGED,
             "clone worktree manifest 'plugins' is not an array during rebind".to_string(),
@@ -1049,7 +1047,7 @@ async fn verify_rebind_clone_state(
             "clone HEAD manifest missing during rebind".to_string(),
         ));
     };
-    if !head_manifest.get("plugins").is_some_and(Value::is_array) {
+    if validate_manifest_plugins_array(&head_manifest).is_err() {
         return Err((
             REASON_LEDGER_REBIND_CLONE_CHANGED,
             "clone HEAD manifest 'plugins' is not an array during rebind".to_string(),
