@@ -1368,6 +1368,12 @@ pub async fn materialize_plugin_record(
 /// 若本 plugin 的 SKILL 已被其它 source 占名则恢复 registry 快照并拒绝，add-first 边界 fail-closed）；
 /// ⑦ **config-first 写 `installedPlugins` 全局安装意图**（权威，锁内二次同名复核）→ ⑧ 写账本（派生缓存）。
 ///
+/// **失败原子性（#325 九次复审 🟡1）**：`snapshot` 之后所有可失败步骤（intent/ledger 写等）统一在
+/// tail 结果中收口，失败时恢复 registry 快照；外部 plugin 树由 `ExternalPluginTx` Drop 回滚。若 intent
+/// 已写而 ledger 写失败，尽力移除本次新插入的 intent 以保持意图/账本一致；若该回滚也失败或进程崩溃
+/// 遗留 dangling intent，则由启动恢复 [`rematerialize_missing_ledger_records`](crate::settings::recovery::rematerialize_missing_ledger_records)
+/// 从 intent 重建账本收敛（intent 为权威）。
+///
 /// # Errors
 /// 见 [`PluginInstallError`]（冲突 / 前置 / manifest / 定位 / 意图 / 账本）。
 pub async fn install_plugin(
@@ -1520,91 +1526,129 @@ async fn install_plugin_inner(
     let skill_prefix = format!("{}:", m.plugin);
     // 快照成本 O(n)（registry 条目数）；管理面低频操作，可接受。
     let snapshot = registry.clone();
-    clear_uninstalled_marketplace_skill_names(registry, home, env, &want_source, &skill_prefix);
-    let _ = take_own_source_conflicts(registry, &want_source, &skill_prefix);
-    // skills 注册：catalog（预校验路径）与外部 plugin clone（materialize_plugin）均已刷新 → 此处只登记，
-    // 不再重复 pull；plugin 级失败降级，但守卫/预检失败（🟡7）fail-closed。
-    let staged_result = stage_marketplace_skills_checked(
-        &m.marketplace,
-        &m.source,
-        registry,
-        home,
-        MarketplaceStageOptions {
-            plugin_filter: Some(&filter),
-            refresh: false,
-            timeout: Some(timeout),
+    // #325 九次复审 🟡1：snapshot 之后所有可失败步骤统一走下方 tail Result，失败时一次性恢复 registry
+    // 快照（新增步骤只要放进 tail 即自动收口；不再散落 `*registry = snapshot`）。
+    let tail: Result<(InstalledPluginRecord, Vec<String>), PluginInstallError> = async {
+        clear_uninstalled_marketplace_skill_names(
+            &mut *registry,
+            home,
             env,
-            ..Default::default()
-        },
-    )
-    .await;
-    if let Some(failure) = &staged_result.failure {
-        // 零净写入：registry 恢复 staging 前快照；未写 intent/账本、未挂 server。
-        *registry = snapshot;
-        tracing::error!(
-            marketplace = %m.marketplace,
-            plugin = plugin_id,
-            error = %failure,
-            "install: marketplace staging guard/precondition failed; aborting before intent/ledger writes"
+            &want_source,
+            &skill_prefix,
         );
-        return Err(PluginInstallError::Staging(SkillStagingError(
-            failure.to_string(),
-        )));
-    }
-    let staged_skills = staged_result.registered;
-    let source_conflicts = take_own_source_conflicts(registry, &want_source, &skill_prefix);
-    if !source_conflicts.is_empty() {
-        *registry = snapshot;
-        return Err(PluginNameConflictError {
-            requested_pid: plugin_id.to_string(),
-            plugin: m.plugin.clone(),
-            kind: PluginNameConflictKind::SkillSource {
-                conflicts: source_conflicts,
+        let _ = take_own_source_conflicts(&mut *registry, &want_source, &skill_prefix);
+        // skills 注册：catalog（预校验路径）与外部 plugin clone（materialize_plugin）均已刷新 → 此处只登记，
+        // 不再重复 pull；plugin 级失败降级，但守卫/预检失败（🟡7）fail-closed。
+        let staged_result = stage_marketplace_skills_checked(
+            &m.marketplace,
+            &m.source,
+            &mut *registry,
+            home,
+            MarketplaceStageOptions {
+                plugin_filter: Some(&filter),
+                refresh: false,
+                timeout: Some(timeout),
+                env,
+                ..Default::default()
             },
+        )
+        .await;
+        if let Some(failure) = &staged_result.failure {
+            tracing::error!(
+                marketplace = %m.marketplace,
+                plugin = plugin_id,
+                error = %failure,
+                "install: marketplace staging guard/precondition failed; aborting before intent/ledger writes"
+            );
+            return Err(PluginInstallError::Staging(SkillStagingError(
+                failure.to_string(),
+            )));
         }
-        .into());
-    }
-    // installed_disabled 末态：本 plugin 全部 skill 置 orphan（镜像 [`disable_plugin`]；enable 再翻活）。
-    for name in plugin_skill_names(registry, &m.marketplace, &m.plugin) {
-        registry.mark_orphan(&name);
-    }
+        let staged_skills = staged_result.registered;
+        let source_conflicts = take_own_source_conflicts(&mut *registry, &want_source, &skill_prefix);
+        if !source_conflicts.is_empty() {
+            return Err(PluginNameConflictError {
+                requested_pid: plugin_id.to_string(),
+                plugin: m.plugin.clone(),
+                kind: PluginNameConflictKind::SkillSource {
+                    conflicts: source_conflicts,
+                },
+            }
+            .into());
+        }
+        // installed_disabled 末态：本 plugin 全部 skill 置 orphan（镜像 [`disable_plugin`]；enable 再翻活）。
+        for name in plugin_skill_names(&*registry, &m.marketplace, &m.plugin) {
+            registry.mark_orphan(&name);
+        }
 
-    // ⑦：★config-first 先写 `installedPlugins` 全局安装意图（权威）。
-    //    #275 TOCTOU 硬化：锁内再查一次同裸名（前置门在 materialize 之前，防另一进程在窗口内抢先安装）；
-    //    命中则**放弃落盘**（intent 逐字节不变），返回后恢复 registry 快照并报冲突（账本尚未写）。
-    let pid_intent = plugin_id.to_string();
-    let bare_for_intent = plugin.clone();
-    let mut raced_with: Option<String> = None;
-    crate::settings::store::try_update_installed_plugins_intent(
-        |file| {
-            for other in &file.account.installed_plugins {
-                if other != &pid_intent {
-                    if let Some((installed_plugin, _)) = other.split_once('@') {
-                        if installed_plugin == bare_for_intent.as_str() {
-                            raced_with = Some(other.clone());
-                            return false;
+        // ⑦：★config-first 先写 `installedPlugins` 全局安装意图（权威）。
+        //    #275 TOCTOU 硬化：锁内再查一次同裸名（前置门在 materialize 之前，防另一进程在窗口内抢先安装）；
+        //    命中则**放弃落盘**（intent 逐字节不变），返回后恢复 registry 快照并报冲突（账本尚未写）。
+        let pid_intent = plugin_id.to_string();
+        let bare_for_intent = plugin.clone();
+        let mut raced_with: Option<String> = None;
+        let mut intent_inserted = false;
+        crate::settings::store::try_update_installed_plugins_intent(
+            |file| {
+                for other in &file.account.installed_plugins {
+                    if other != &pid_intent {
+                        if let Some((installed_plugin, _)) = other.split_once('@') {
+                            if installed_plugin == bare_for_intent.as_str() {
+                                raced_with = Some(other.clone());
+                                return false;
+                            }
                         }
                     }
                 }
+                intent_inserted = file.account.installed_plugins.insert(pid_intent.clone());
+                true
+            },
+            Some(home),
+            env,
+        )?;
+        if let Some(installed_pid) = raced_with {
+            return Err(PluginNameConflictError {
+                requested_pid: plugin_id.to_string(),
+                plugin,
+                kind: PluginNameConflictKind::Installed { installed_pid },
             }
-            file.account.installed_plugins.insert(pid_intent.clone());
-            true
-        },
-        Some(home),
-        env,
-    )?;
-    if let Some(installed_pid) = raced_with {
-        *registry = snapshot;
-        return Err(PluginNameConflictError {
-            requested_pid: plugin_id.to_string(),
-            plugin,
-            kind: PluginNameConflictKind::Installed { installed_pid },
+            .into());
         }
-        .into());
-    }
 
-    // ⑧：★再写账本（派生缓存，仅全成功；与账本重建复用 [`write_ledger_record`]）
-    let record = write_ledger_record(home, plugin_id, scope, options.project_path, &m, env)?;
+        // ⑧：★再写账本（派生缓存，仅全成功；与账本重建复用 [`write_ledger_record`]）
+        let record = match write_ledger_record(home, plugin_id, scope, options.project_path, &m, env) {
+            Ok(record) => record,
+            Err(e) => {
+                // #325 九次复审 🟡1：intent 已落盘而 ledger 写失败 → 尽力移除本次新插入的 intent（保持
+                // 意图/账本一致）；若回滚也失败，残留意向由启动恢复 rematerialize_missing_ledger_records
+                // 从 intent 重建账本收敛（intent 为权威）。
+                if intent_inserted {
+                    let pid_rollback = plugin_id.to_string();
+                    if let Err(rb) = crate::settings::store::try_update_installed_plugins_intent(
+                        |file| file.account.installed_plugins.shift_remove(&pid_rollback),
+                        Some(home),
+                        env,
+                    ) {
+                        tracing::error!(
+                            plugin = plugin_id,
+                            error = %rb,
+                            "install: failed to roll back install intent after ledger write failure;                              dangling intent will converge on boot recovery (rematerialize_missing_ledger_records)"
+                        );
+                    }
+                }
+                return Err(e);
+            }
+        };
+        Ok((record, staged_skills))
+    }
+    .await;
+    let (record, staged_skills) = match tail {
+        Ok(done) => done,
+        Err(e) => {
+            *registry = snapshot;
+            return Err(e);
+        }
+    };
     // #325 八次复审 🟡8：外部 plugin 树事务仅在全部校验 + 意图 + 账本成功后提交；此前任何失败
     // 提前返回时 `MaterializedPlugin::external_tx` Drop 回滚还原旧外部树。
     m.commit_external_tx();
@@ -9494,6 +9538,131 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "回滚后不得残留 plugin-backup: {leftovers:?}"
+        );
+    }
+
+    /// #325 九次复审 🟡1 夹具：marketplace catalog + 外部 Git plugin 源（未预置外部 plugin 树，
+    /// 首次 install 会新建并验证失败回滚删除）。
+    async fn setup_external_git_plugin_install_fixture(
+        tmp: &TempDir,
+    ) -> (PathBuf, EnvMap, PathBuf) {
+        let plugin_repo = tmp.path().join("plugin-repo");
+        let skill = plugin_repo.join("skills/code-review");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: code-review\ndescription: git-plugin\n---\nbody",
+        )
+        .unwrap();
+        git(&["init", "-q"], &plugin_repo);
+        git(&["add", "-A"], &plugin_repo);
+        git(&["commit", "-qm", "init"], &plugin_repo);
+        let plugin_url = format!("file://{}", plugin_repo.display());
+        let mp_repo = tmp.path().join("mp-repo");
+        let source = build_marketplace_repo_with_entries(
+            &mp_repo,
+            &[(
+                "audit",
+                serde_json::json!({"source": "url", "url": plugin_url}),
+            )],
+        );
+        let (home, env) = setup_home_with_catalog(tmp, source).await;
+        let ext_dir = home.join("marketplace/.plugins/acme/audit");
+        fs::remove_dir_all(&ext_dir).unwrap();
+        (home, env, ext_dir)
+    }
+
+    /// #325 九次复审 🟡1：intent 写失败 → 恢复 registry 快照、外部 plugin 树事务回滚删除新建/无备份残留。
+    #[tokio::test]
+    async fn install_intent_write_failure_restores_registry_and_external_tree_325() {
+        let tmp = TempDir::new().unwrap();
+        let (home, env, ext_dir) = setup_external_git_plugin_install_fixture(&tmp).await;
+        let intent_path = crate::settings::store::installed_plugins_intent_path(Some(&home), None);
+        // 让 intent 路径为目录 → try_update_installed_plugins_intent 写失败。
+        fs::create_dir_all(&intent_path).unwrap();
+        let mut reg = SkillRegistry::new();
+        let err = install_plugin(
+            "audit@acme",
+            &mut reg,
+            &home,
+            InstallOptions {
+                env: Some(&env),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("intent 写失败必须 Err");
+        assert!(matches!(err, PluginInstallError::Store(_)), "{err:?}");
+        assert!(
+            reg.all_refs().is_empty(),
+            "失败必须恢复 registry 快照（不得残留 orphan SKILL）: {:?}",
+            reg.all_refs()
+        );
+        assert!(!ext_dir.exists(), "外部 plugin 树新建必须随事务回滚删除");
+        let staging = home.join("marketplace/.staging");
+        assert!(
+            !staging.exists() || fs::read_dir(&staging).unwrap().next().is_none(),
+            "不得残留 plugin-backup/marker"
+        );
+        assert!(
+            load_installed_plugins(Some(&home), Some(&env))
+                .account
+                .plugins
+                .is_empty(),
+            "intent 失败不应写账本"
+        );
+    }
+
+    /// #325 九次复审 🟡1：intent 已写而 ledger 写失败 → registry 快照恢复、外部树回滚、本次新插入
+    /// intent 被移除（不留下首次安装 dangling intent）。
+    #[tokio::test]
+    async fn install_ledger_write_failure_restores_registry_tree_and_rolls_back_intent_325() {
+        let tmp = TempDir::new().unwrap();
+        let (home, env, ext_dir) = setup_external_git_plugin_install_fixture(&tmp).await;
+        let ledger_path = installed_plugins_path(Some(&home), None);
+        // 让 ledger 路径为目录 → intent 写成功后 write_ledger_record 失败。
+        fs::create_dir_all(&ledger_path).unwrap();
+        let mut reg = SkillRegistry::new();
+        let err = install_plugin(
+            "audit@acme",
+            &mut reg,
+            &home,
+            InstallOptions {
+                env: Some(&env),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("ledger 写失败必须 Err");
+        assert!(matches!(err, PluginInstallError::Store(_)), "{err:?}");
+        assert!(
+            reg.all_refs().is_empty(),
+            "失败必须恢复 registry 快照: {:?}",
+            reg.all_refs()
+        );
+        assert!(!ext_dir.exists(), "外部 plugin 树新建必须随事务回滚删除");
+        let staging = home.join("marketplace/.staging");
+        assert!(
+            !staging.exists() || fs::read_dir(&staging).unwrap().next().is_none(),
+            "不得残留 plugin-backup/marker"
+        );
+        let intent = crate::settings::store::load_installed_plugins_intent(Some(&home), Some(&env));
+        assert!(
+            !intent
+                .account
+                .installed_plugins
+                .contains(&"audit@acme".to_string()),
+            "ledger 失败必须移除本次新插入 intent（不得留 dangling intent）: {:?}",
+            intent.account.installed_plugins
+        );
+        assert!(
+            load_installed_plugins(Some(&home), Some(&env))
+                .account
+                .plugins
+                .is_empty(),
+            "账本不应含失败安装的 pid"
         );
     }
 }

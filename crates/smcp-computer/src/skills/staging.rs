@@ -1036,9 +1036,42 @@ pub(crate) async fn git_remote_origin(
         .filter(|url| !url.is_empty())
 }
 
-/// `git rev-parse HEAD`（失败 / 非仓库根 → `None`）/ HEAD sha, `None` on failure。
+/// 40（SHA-1）或 64（SHA-256）位十六进制完整对象 ID 校验。
+fn is_full_commit_hex(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 解析 `HEAD^{commit}` 并校验完整 commit 对象 ID（#325 九次复审 🟡4：拒绝缺失/非 commit/损坏对象）。
 ///
-/// #325：限定 `dest` 自身为 git 仓库根（防父级仓库发现把父仓库 HEAD 当 clone HEAD）。
+/// 调用方必须已确认为 git 仓库根；`git rev-parse --verify --quiet HEAD^{commit}` 对 unborn HEAD、
+/// 指向不存在对象或非 commit 对象（tree/blob）均失败，不会像裸 `rev-parse HEAD` 返回文本。
+async fn resolve_head_commit_sha(
+    dir_s: &str,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Option<String> {
+    let out = run_git(
+        &[
+            "-C",
+            dir_s,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "HEAD^{commit}",
+        ],
+        timeout,
+        env,
+    )
+    .await
+    .ok()?;
+    let sha = out.trim();
+    is_full_commit_hex(sha).then(|| sha.to_string())
+}
+
+/// `git rev-parse --verify HEAD^{commit}`（失败 / 非仓库根 / 非 commit 对象 → `None`）/ HEAD commit sha。
+///
+/// #325：限定 `dest` 自身为 git 仓库根（防父级仓库发现把父仓库 HEAD 当 clone HEAD）；九次复审 🟡4：
+/// 不再只判非空字符串，须可解析为完整 commit 对象 ID。
 pub(crate) async fn git_head_sha(
     dest: &Path,
     timeout: Duration,
@@ -1052,16 +1085,14 @@ pub(crate) async fn git_head_sha(
         return None;
     }
     let dest_s = dest.to_string_lossy().into_owned();
-    match run_git(&["-C", &dest_s, "rev-parse", "HEAD"], timeout, env).await {
-        Ok(out) => {
-            let s = out.trim().to_string();
-            (!s.is_empty()).then_some(s)
-        }
-        Err(e) => {
-            tracing::warn!(dest = %dest.display(), error = %e, "git rev-parse HEAD failed");
-            None
-        }
+    let sha = resolve_head_commit_sha(&dest_s, timeout, env).await;
+    if sha.is_none() {
+        tracing::warn!(
+            dest = %dest.display(),
+            "git rev-parse --verify HEAD^{{commit}} failed or returned invalid commit object"
+        );
     }
+    sha
 }
 
 // ===========================================================================
@@ -1236,7 +1267,8 @@ const PLUGIN_BACKUP_PREFIX: &str = "plugin-backup-";
 /// - 替换既有目录先把旧树移入 guarded `.staging/plugin-backup-*` 备份；**rename 前**落 sidecar marker
 ///   （保护活动备份不被并发 stale cleanup 按旧 mtime 误删；崩溃遗留按 marker mtime 24h TTL 回收）；
 /// - `commit` 删除备份与 marker；`rollback`/`undo_*` 在删新树前严格确认备份是真实目录（拒 symlink/
-///   缺失），备份不可用时保留新树并返回错误；
+///   缺失），备份不可用时保留新树并返回错误；显式 rollback 失败保留备份时 marker 升级为 retained
+///   （永不 TTL 回收，等待人工恢复）；
 /// - 未显式 commit/rollback 即 Drop（panic/取消）→ best-effort rollback。
 #[derive(Debug)]
 pub(crate) struct ExternalPluginTx {
@@ -1344,17 +1376,24 @@ impl ExternalPluginTx {
                     )));
                 }
                 if !remove_workdir_entry(&original, home) {
+                    mark_external_plugin_backup_retained(&backup, home);
+                    tracing::error!(
+                        original = %original.display(),
+                        backup = %backup.display(),
+                        "failed to remove new external plugin tree during rollback; backup retained for manual recovery"
+                    );
                     return Err(SkillStagingError::new(format!(
                         "failed to remove new external plugin tree during rollback: {}",
                         original.display()
                     )));
                 }
                 if let Err(e) = std::fs::rename(&backup, &original) {
+                    mark_external_plugin_backup_retained(&backup, home);
                     tracing::error!(
                         original = %original.display(),
                         backup = %backup.display(),
                         error = %e,
-                        "failed to restore external plugin backup; backup retained"
+                        "failed to restore external plugin backup; backup retained for manual recovery"
                     );
                     return Err(SkillStagingError::new(format!(
                         "failed to restore external plugin backup: {e}"
@@ -1532,11 +1571,7 @@ async fn external_plugin_reusable_head(
         .ok()
         .map(|out| out.trim().to_string())
         .filter(|url| !url.is_empty())?;
-    let head = run_git(&["-C", &dir_s, "rev-parse", "HEAD"], timeout, env)
-        .await
-        .ok()
-        .map(|out| out.trim().to_string())
-        .filter(|sha| !sha.is_empty())?;
+    let head = resolve_head_commit_sha(&dir_s, timeout, env).await?;
     if let Some(sha) = &spec.sha {
         if &head != sha {
             return None;
@@ -2619,6 +2654,106 @@ fn remove_rollback_failed_marker(work_entry: &Path, home: &Path) {
     let _ = remove_workdir_entry(&marker, home);
 }
 
+/// 显式 rollback 失败后保留的 plugin 备份 marker 内容（#325 九次复审 🟡3）：与普通
+/// `rollback-failed`（active/crash 24h TTL）区分——retained 永不 TTL 回收，等待人工恢复。
+const RETAINED_PLUGIN_BACKUP_MARKER: &[u8] = b"external-plugin-backup-retained";
+
+/// 标记文件是否普通文件且内容精确等于 `expected`（no-follow；symlink/非普通文件 → false）。
+fn marker_file_has_content(marker: &Path, expected: &[u8]) -> bool {
+    match std::fs::symlink_metadata(marker) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        _ => return false,
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let Ok(mut file) = opts.open(marker) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).is_ok() && buf == expected
+}
+
+/// 是否为显式 rollback 失败保留的 plugin 备份（marker 内容为 retained → 永不 TTL 回收）。
+fn external_plugin_backup_marker_retained(work_entry: &Path) -> bool {
+    let Some(marker) = rollback_failed_marker_path(work_entry) else {
+        return false;
+    };
+    marker_file_has_content(&marker, RETAINED_PLUGIN_BACKUP_MARKER)
+}
+
+/// 将 plugin 备份 sidecar marker 升级为 retained（显式 rollback 失败、旧树唯一副本保留待恢复）。
+/// 保持既有 marker 文件（若缺失则先按 guarded create_new 创建），再 no-follow 覆写内容；失败仅 ERROR。
+fn mark_external_plugin_backup_retained(work_entry: &Path, home: &Path) {
+    let Some(marker) = rollback_failed_marker_path(work_entry) else {
+        return;
+    };
+    if path_walk_within_root(&marker, home, false, true).is_err() {
+        tracing::error!(
+            marker = %marker.display(),
+            "retained backup marker path unsafe; cannot mark for manual recovery"
+        );
+        return;
+    }
+    match std::fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            tracing::error!(
+                marker = %marker.display(),
+                "retained backup marker is not a regular file; cannot mark"
+            );
+            return;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(ce) = create_rollback_failed_marker(work_entry, home) {
+                tracing::error!(
+                    marker = %marker.display(),
+                    error = %ce,
+                    "failed to create retained backup marker"
+                );
+                return;
+            }
+        }
+        Err(e) => {
+            tracing::error!(
+                marker = %marker.display(),
+                error = %e,
+                "failed to inspect backup marker for retained upgrade"
+            );
+            return;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    match opts.open(&marker) {
+        Ok(mut file) => {
+            if let Err(e) = file.write_all(RETAINED_PLUGIN_BACKUP_MARKER) {
+                tracing::error!(
+                    marker = %marker.display(),
+                    error = %e,
+                    "failed to mark external plugin backup as retained"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::error!(
+                marker = %marker.display(),
+                error = %e,
+                "failed to open backup marker for retained upgrade"
+            );
+        }
+    }
+}
+
 // #325 六次复审 🟡12：swap failpoint seam（仅测试）：注入 rename 第 N 次失败 / marker 创建失败。
 #[cfg(test)]
 thread_local! {
@@ -2701,7 +2836,8 @@ fn unique_work_id() -> String {
 ///
 /// #325 八次复审 🔴2：`.staging/plugin-backup-*` 备份在 rename 前落 sidecar marker；active 备份以
 /// marker mtime 为创建时间（旧源目录 mtime 即使 >24h 也不误删），崩溃遗留超过 TTL 后连同 marker 回收
-/// （仍逐段 no-follow 守卫）。
+/// （仍逐段 no-follow 守卫）。#325 九次复审 🟡3：显式 rollback 失败保留的备份 marker 内容升级为
+/// retained（`external-plugin-backup-retained`），永不 TTL 回收（与 `.trash` rollback-failed 语义一致）。
 fn cleanup_stale_workdirs(home: &Path) {
     const TTL: Duration = Duration::from_secs(24 * 60 * 60);
     for ns in [MARKETPLACE_STAGING_NS, MARKETPLACE_TRASH_NS] {
@@ -2762,6 +2898,13 @@ fn cleanup_stale_workdirs(home: &Path) {
             if meta.is_dir() {
                 if rollback_failed_marker_present(&path) {
                     if is_plugin_backup {
+                        if external_plugin_backup_marker_retained(&path) {
+                            tracing::warn!(
+                                namespace = ns,
+                                "stale workdir cleanup skipped: external plugin backup retained after explicit rollback failure (manual recovery required)"
+                            );
+                            continue;
+                        }
                         // 备份的「创建时间」取 marker mtime（目录自身继承旧源 mtime，不可用于 TTL）。
                         let marker_stale = rollback_failed_marker_path(&path)
                             .and_then(|m| std::fs::symlink_metadata(m).ok())
@@ -3739,6 +3882,84 @@ async fn refresh_marketplace_working_copy_classified(
     refresh_working_copy_via_staged_clone(name, source, home, baseline, timeout, env).await
 }
 
+/// 将旧 clone 的 untracked 文件保全到 staged 新树（#325 九次复审 🟡2）。
+///
+/// `git ls-files --others -z` 列出全部 untracked（含被 ignore 的 `.DS_Store` 等）；无路径碰撞时复制到
+/// staged 树（随后 swap 进新树），碰撞（上游新增同路径 / 父路径被 symlink 占用）或复制失败则返回 Err，
+/// 调用方 fail-closed 放弃 swap、保留旧 clone 与用户文件（不得静默丢弃）。旧目录非 git 仓库时无
+/// untracked 语义、直接跳过。
+async fn preserve_untracked_files_into_staged(
+    old_clone: &Path,
+    staged: &Path,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Result<(), SkillStagingError> {
+    if !old_clone.exists() {
+        return Ok(());
+    }
+    if !is_git_repo_root(old_clone, timeout, env).await {
+        return Ok(());
+    }
+    let dir_s = old_clone.to_string_lossy().into_owned();
+    let out = run_git(&["-C", &dir_s, "ls-files", "--others", "-z"], timeout, env).await?;
+    for raw in out.split('\0').filter(|s| !s.is_empty()) {
+        let rel = Path::new(raw);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(SkillStagingError::new(format!(
+                "unsafe untracked path: {raw}"
+            )));
+        }
+        let src = old_clone.join(rel);
+        let dst = staged.join(rel);
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            return Err(SkillStagingError::new(format!(
+                "untracked file collides with refreshed content: {raw}"
+            )));
+        }
+        let mut ancestor = dst.parent();
+        while let Some(parent) = ancestor {
+            if parent == staged {
+                break;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(parent) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(SkillStagingError::new(format!(
+                        "untracked path parent collides with refreshed content: {raw}"
+                    )));
+                }
+            }
+            ancestor = parent.parent();
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(io_err)?;
+        }
+        let meta = std::fs::symlink_metadata(&src).map_err(io_err)?;
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&src).map_err(io_err)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &dst).map_err(io_err)?;
+            #[cfg(not(unix))]
+            {
+                let _ = target;
+                return Err(SkillStagingError::new(format!(
+                    "cannot preserve untracked symlink on this platform: {raw}"
+                )));
+            }
+        } else if meta.is_file() {
+            std::fs::copy(&src, &dst).map_err(io_err)?;
+        } else {
+            return Err(SkillStagingError::new(format!(
+                "untracked entry is not a regular file or symlink: {raw}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// staged clone 回退路径：clone → 校验 → swap（未物化）/ Fallback refresh via a staged clone.
 async fn refresh_working_copy_via_staged_clone(
     name: &str,
@@ -3766,6 +3987,24 @@ async fn refresh_working_copy_via_staged_clone(
         },
     };
     let decision = apply_manifest_policy(name, baseline, &load)?;
+    // #325 九次复审 🟡2：swap 会替换整棵旧 clone；先保全旧 clone 的 untracked 文件（无碰撞迁移，碰撞/
+    // 复制失败 fail-closed 保留旧 clone 与用户文件）。
+    if clone_dir.exists() {
+        if let Err(e) =
+            preserve_untracked_files_into_staged(&clone_dir, &staged.dir, timeout, env).await
+        {
+            tracing::warn!(
+                marketplace = name,
+                error = %e,
+                "refresh: untracked file collision or copy failure; keeping old clone"
+            );
+            return Err(ClassifiedStageError::plain(
+                MarketplaceStageError::WorkDirIo {
+                    marketplace: name.to_string(),
+                },
+            ));
+        }
+    }
     let committed =
         swap_staged_into_place(staged, home, name).map_err(ClassifiedStageError::plain)?;
     let after_sha = git_head_sha(&committed.dir, timeout, env).await;
@@ -7466,6 +7705,7 @@ mod tests {
         fs::create_dir_all(&clone).unwrap();
         git(&["init", "-q"], &clone);
         git(&["remote", "add", "origin", &url], &clone);
+        fs::write(clone.join("KEEP.local"), "untracked-u").unwrap();
 
         let source = serde_json::json!({"type": "git", "url": url});
         let copy = refresh_marketplace_working_copy(
@@ -7486,6 +7726,11 @@ mod tests {
         assert!(
             copy.dir.join(".tfrobot-plugin/marketplace.json").is_file(),
             "自愈后新 catalog 应含清单"
+        );
+        assert_eq!(
+            fs::read_to_string(copy.dir.join("KEEP.local")).unwrap(),
+            "untracked-u",
+            "head=None staged swap 自愈必须保留旧 clone untracked 文件"
         );
         copy.discard_trash();
         let trash = marketplace_work_dir(&home, MARKETPLACE_TRASH_NS, "");
@@ -7893,5 +8138,216 @@ mod tests {
                 .is_file(),
             "new catalog remains in place"
         );
+    }
+
+    /// #325 九次复审 🟡2：staged swap 回退前迁移旧 clone untracked 文件；与上游新路径碰撞时 fail-closed
+    /// 保留旧 clone 与用户文件（不静默删除）。
+    #[tokio::test]
+    async fn refresh_working_copy_untracked_collision_fails_closed_and_preserves_old_325() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(home.join("marketplace")).unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".tfrobot-plugin")).unwrap();
+        fs::write(
+            repo.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"acme","plugins":[]}"#,
+        )
+        .unwrap();
+        fs::write(repo.join("base.txt"), "base").unwrap();
+        git(&["init", "-q"], &repo);
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "init"], &repo);
+        let url = format!("file://{}", repo.display());
+        let clone = marketplace_skill_dir(&home, "acme", &[]);
+        git(&["clone", "-q", &url, clone.to_str().unwrap()], &home);
+        let old_head = rev_parse(&clone, "HEAD");
+        fs::write(clone.join("collide.txt"), "user-local").unwrap();
+        // 上游新增同名路径：ff 被 untracked 碰撞阻止 → 回落 staged swap → 碰撞 fail-closed。
+        fs::write(repo.join("collide.txt"), "upstream").unwrap();
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "add-collide"], &repo);
+
+        let source = serde_json::json!({"type": "git", "url": url});
+        let err = refresh_marketplace_working_copy(
+            "acme",
+            &source,
+            &home,
+            Some("acme"),
+            Duration::from_secs(30),
+            None,
+        )
+        .await
+        .expect_err("untracked 碰撞必须 fail-closed");
+        assert!(
+            matches!(err, MarketplaceStageError::WorkDirIo { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(clone.join("collide.txt")).unwrap(),
+            "user-local",
+            "碰撞时不得删除用户 untracked 文件"
+        );
+        assert_eq!(rev_parse(&clone, "HEAD"), old_head, "旧 clone 必须保留");
+        assert!(clone.join("base.txt").is_file(), "旧 clone 内容必须保留");
+        let trash = marketplace_work_dir(&home, MARKETPLACE_TRASH_NS, "");
+        assert!(
+            !trash.exists() || fs::read_dir(&trash).unwrap().next().is_none(),
+            "碰撞 fail-closed 不得产生 swap trash/marker"
+        );
+    }
+
+    /// #325 九次复审 🟡3：显式 rollback 失败保留的唯一旧树备份 marker 升级 retained，超过 24h TTL
+    /// 也不会被 cleanup 删除（crash 遗留仍按 TTL 回收见 backup marker 测试）。
+    #[cfg(unix)]
+    #[test]
+    fn external_plugin_rollback_failed_backup_retained_never_ttl_expires_325() {
+        use std::os::unix::fs::symlink;
+        fn touch_old(path: &Path) {
+            let status = std::process::Command::new("touch")
+                .args(["-t", "202001010000", path.to_str().unwrap()])
+                .status()
+                .expect("touch available");
+            assert!(status.success());
+        }
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let old = external_plugin_dir(&home, "acme", "audit");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("KEEP"), b"only-old-copy").unwrap();
+        let mut tx = ExternalPluginTx::new(&home);
+        tx.begin_replace(&old).unwrap();
+        let backup = staging_plugin_backups(&home)
+            .into_iter()
+            .next()
+            .expect("backup dir");
+        // 使新树无法被 remove_workdir_entry 删除（symlink → 拒绝）→ 显式 rollback 失败，备份保留。
+        let outside = tmp.path().join("outside-new");
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, &old).unwrap();
+        let err = tx
+            .rollback()
+            .expect_err("remove new symlink 应失败并保留备份");
+        assert!(err.to_string().contains("rollback"), "{err}");
+        assert!(backup.exists());
+        assert!(
+            external_plugin_backup_marker_retained(&backup),
+            "rollback 失败备份 marker 必须升级 retained"
+        );
+        touch_old(&backup);
+        if let Some(marker) = rollback_failed_marker_path(&backup) {
+            touch_old(&marker);
+        }
+        cleanup_stale_workdirs(&home);
+        assert!(
+            backup.exists(),
+            "显式 rollback 失败保留的备份超过 TTL 也不得被清理"
+        );
+        assert_eq!(
+            fs::read(backup.join("KEEP")).unwrap(),
+            b"only-old-copy",
+            "唯一旧树副本必须保留"
+        );
+        assert!(external_plugin_backup_marker_retained(&backup));
+    }
+
+    /// #325 九次复审 🟡4：HEAD 指向缺失对象/非 commit 对象（或 sha-pin 文本匹配但对象缺失）时不复用，
+    /// 必须走 guarded re-clone。
+    #[tokio::test]
+    async fn external_plugin_reuse_rejects_corrupt_or_non_commit_head_objects_325() {
+        let tmp = TempDir::new().unwrap();
+        let plugin_repo = tmp.path().join("plugin-a");
+        let url = make_plugin_git_repo(&plugin_repo, "from A");
+        let sha_a = rev_parse(&plugin_repo, "HEAD");
+        let home = tmp.path().join("home");
+        let catalog = marketplace_skill_dir(&home, "acme", &[]);
+        fs::create_dir_all(&catalog).unwrap();
+        let timeout = Duration::from_secs(30);
+
+        // 1) sha-pin 文本匹配但 HEAD 指向的对象在本地缺失（损坏 clone）→ 不复用，re-clone A。
+        let ext1 = external_plugin_dir(&home, "acme", "audit");
+        let fake1 = ext1.join("skills/code-review");
+        fs::create_dir_all(&fake1).unwrap();
+        fs::write(
+            fake1.join("SKILL.md"),
+            "---\nname: code-review\ndescription: corrupt-sha-pin\n---\nbody",
+        )
+        .unwrap();
+        fs::write(ext1.join("OLD-FAKE"), b"fake").unwrap();
+        git(&["init", "-q"], &ext1);
+        git(&["remote", "add", "origin", &url], &ext1);
+        fs::create_dir_all(ext1.join(".git/refs/heads")).unwrap();
+        fs::write(ext1.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(ext1.join(".git/refs/heads/main"), format!("{sha_a}\n")).unwrap();
+        let entry1 = serde_json::json!({
+            "name": "audit",
+            "source": {"source": "url", "url": url, "sha": sha_a}
+        });
+        let (root1, head1) = locate_plugin_root(
+            "acme",
+            "audit",
+            entry1.as_object().unwrap(),
+            &catalog,
+            ".",
+            &home,
+            None,
+            false,
+            timeout,
+            None,
+        )
+        .await
+        .expect("损坏 sha-pin clone 应 re-clone A");
+        assert_eq!(root1, ext1);
+        assert_eq!(head1.as_deref(), Some(sha_a.as_str()));
+        assert!(
+            !ext1.join("OLD-FAKE").exists(),
+            "sha-pin 文本匹配但对象缺失不得复用残缺工作树"
+        );
+        assert!(fs::read_to_string(ext1.join("skills/code-review/SKILL.md"))
+            .unwrap()
+            .contains("from A"));
+
+        // 2) HEAD 指向非 commit 对象（blob）→ 不复用，re-clone A。
+        let ext2 = external_plugin_dir(&home, "acme", "other");
+        let fake2 = ext2.join("skills/code-review");
+        fs::create_dir_all(&fake2).unwrap();
+        fs::write(
+            fake2.join("SKILL.md"),
+            "---\nname: code-review\ndescription: non-commit-head\n---\nbody",
+        )
+        .unwrap();
+        fs::write(ext2.join("OLD-FAKE"), b"fake").unwrap();
+        git(&["init", "-q"], &ext2);
+        git(&["remote", "add", "origin", &url], &ext2);
+        fs::write(ext2.join("blob.txt"), b"not-a-commit").unwrap();
+        git(&["add", "blob.txt"], &ext2);
+        let blob_sha = rev_parse(&ext2, ":blob.txt");
+        fs::write(ext2.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(ext2.join(".git/refs/heads/main"), format!("{blob_sha}\n")).unwrap();
+        let entry2 = serde_json::json!({"name": "other", "source": {"source": "url", "url": url}});
+        let (root2, head2) = locate_plugin_root(
+            "acme",
+            "other",
+            entry2.as_object().unwrap(),
+            &catalog,
+            ".",
+            &home,
+            None,
+            false,
+            timeout,
+            None,
+        )
+        .await
+        .expect("非 commit HEAD 应 re-clone A");
+        assert_eq!(root2, ext2);
+        assert_eq!(head2.as_deref(), Some(sha_a.as_str()));
+        assert!(
+            !ext2.join("OLD-FAKE").exists(),
+            "HEAD 指向 blob 不得复用残缺工作树"
+        );
+        assert!(fs::read_to_string(ext2.join("skills/code-review/SKILL.md"))
+            .unwrap()
+            .contains("from A"));
     }
 }
