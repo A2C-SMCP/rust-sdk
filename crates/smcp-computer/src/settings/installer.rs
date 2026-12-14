@@ -66,7 +66,7 @@ use crate::settings::scope::{
 };
 use crate::settings::store::{
     self, load_installed_plugins, load_installed_plugins_intent, load_installed_plugins_strict_gc,
-    load_known_marketplaces, update_installed_plugins, update_installed_plugins_intent,
+    load_known_marketplaces_strict, update_installed_plugins, update_installed_plugins_intent,
     update_known_marketplaces, InstalledPluginsFile, SettingsStoreError,
 };
 use crate::skills::home::{marketplace_skill_dir, SOURCE_MARKETPLACE};
@@ -1064,7 +1064,8 @@ fn resolve_marketplace_source(
     home: &Path,
     env: Option<&EnvMap>,
 ) -> Result<ResolvedMarketplaceSource, PluginInstallError> {
-    let known = load_known_marketplaces(Some(home), env);
+    // #326 七轮 🔴1：strict 只读——损坏 known 不得被 loose 读取改名 `.corrupt-*` 或静默清空。
+    let known = load_known_marketplaces_strict(Some(home), env)?;
     let record = known.account.marketplaces.get(marketplace).ok_or_else(|| {
         PluginInstallError::Precondition(format!(
             "marketplace {marketplace:?} not added (run 'marketplace add' first)"
@@ -1667,11 +1668,17 @@ async fn install_plugin_inner(
                         }
                     }
                 }
-                if let Some((kind, message)) = &copy.advisory {
+                if let Some(line) = crate::skills::staging::format_manifest_advisory(
+                    "install",
+                    &marketplace,
+                    &copy.advisory,
+                    copy.applied_baseline.as_deref(),
+                ) {
                     tracing::warn!(
                         marketplace = %marketplace,
-                        advisory = ?kind,
-                        message = %message,
+                        advisory = ?copy.advisory,
+                        applied_baseline = copy.applied_baseline.as_deref(),
+                        message = %line,
                         "install: legacy manifest-name advisory"
                     );
                 }
@@ -2630,8 +2637,11 @@ pub fn discard_legacy_bundled_mcp_servers(home: &Path, env: Option<&EnvMap>) -> 
         return 0;
     }
     for (pid, v) in &stale {
+        // #326 七轮 🟡9：strict_gc 允许手编/凭据形态 pid key，日志同样必须经展示脱敏漏斗。
+        let shown_pid = crate::settings::redaction::redact_plugin_id_for_display(pid);
+        let shown_value = legacy_bundled_servers_for_log(v);
         tracing::warn!(
-            plugin = %pid, discarded = %v,
+            plugin = %shown_pid, discarded = %shown_value,
             "#139 migration: discarding legacy 'bundledMcpServers' ledger record (display-name array); the ledger \
              now stores 'mcpServers' as bundle_ids. No name→bundle_id mapping is performed by design — the whole \
              record is dropped and rebuilt from the installedPlugins intent (§4.9.1-4)."
@@ -2650,6 +2660,30 @@ pub fn discard_legacy_bundled_mcp_servers(home: &Path, env: Option<&EnvMap>) -> 
         env,
     );
     n
+}
+
+/// 旧 `bundledMcpServers` 数组的安全日志呈现（逐字符串经展示脱敏；非字符串不打印原值）。
+fn legacy_bundled_servers_for_log(value: &Value) -> String {
+    match value {
+        Value::Array(items) => {
+            let shown: Vec<String> = items
+                .iter()
+                .map(|item| match item.as_str() {
+                    Some(s) => format!(
+                        "{:?}",
+                        crate::settings::redaction::untrusted_name_for_display(s)
+                    ),
+                    None => "<non-string>".to_string(),
+                })
+                .collect();
+            format!("[{}]", shown.join(", "))
+        }
+        Value::String(s) => format!(
+            "{:?}",
+            crate::settings::redaction::untrusted_name_for_display(s)
+        ),
+        _ => "<non-string>".to_string(),
+    }
 }
 
 pub fn migrate_ledger_to_intent_once(
@@ -8958,6 +8992,7 @@ mod tests {
 
         let mut reg = SkillRegistry::new();
         rename_manifest(&repo, "acme-v2");
+        let (logs, subscriber) = capture_subscriber();
         install_plugin(
             "audit@acme",
             &mut reg,
@@ -8969,10 +9004,17 @@ mod tests {
             },
             None,
         )
+        .with_subscriber(subscriber)
         .await
         .expect("legacy 首次观测改名应接受（保留旧注册名）");
+        let logs_text = logs.contents();
+        assert!(
+            logs_text.contains("install: legacy manifest-name advisory")
+                && logs_text.contains("mismatch, applied_baseline=Some(\"acme-v2\")"),
+            "install refresh legacy advisory 须经 helper 含 applied_baseline: {logs_text}"
+        );
 
-        let entry = load_known_marketplaces(Some(&home), Some(&env))
+        let entry = crate::settings::store::load_known_marketplaces(Some(&home), Some(&env))
             .account
             .marketplaces
             .get("acme")
@@ -10513,16 +10555,15 @@ mod tests {
         let logs_text = logs.contents();
         assert!(
             logs_text.contains("legacy manifest-name advisory")
-                && logs_text.contains("baseline not persisted")
-                && logs_text.contains("acme-v2"),
-            "legacy 改名 advisory 必须可见: {logs_text}"
+                && logs_text.contains("mismatch, applied_baseline=Some(\"acme-v2\")"),
+            "legacy 改名 advisory 必须含 helper 文案与 applied_baseline: {logs_text}"
         );
         assert_eq!(
             fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap(),
             known_before,
             "ensure 不写 known；legacy baseline 保持 None（不 pin）"
         );
-        let known = load_known_marketplaces(Some(&home), Some(&env));
+        let known = crate::settings::store::load_known_marketplaces(Some(&home), Some(&env));
         assert!(
             known.account.marketplaces["acme"]
                 .manifest_name_baseline
@@ -10752,5 +10793,125 @@ mod tests {
             "{saved}"
         );
         assert!(saved["plugins"].get("bad key@mp").is_some(), "{saved}");
+    }
+    /// #326 七轮 🟡9：discard legacy 日志经展示脱敏（敏感 pid/值不得回显），清理语义不变。
+    #[tokio::test]
+    async fn discard_legacy_logs_redacted_for_sensitive_pid_and_value_326() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let env = xdg_only(&tmp);
+        let ledger = installed_plugins_path(Some(&home), Some(&env));
+        let raw = serde_json::json!({
+            "version": 1,
+            "plugins": {
+                "alice%3Apw%40host@mp": [{
+                    "installPath": "/z",
+                    "bundledMcpServers": ["https://u:secret@example.com/r"]
+                }],
+                "bad key@mp": [{"installPath": "/x", "mcpServers": []}],
+                "audit@acme": [{
+                    "installPath": "/y",
+                    "bundledMcpServers": ["legacy-name"]
+                }]
+            }
+        });
+        fs::write(&ledger, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        let (logs, subscriber) = capture_subscriber();
+        let n = tracing::subscriber::with_default(subscriber, || {
+            discard_legacy_bundled_mcp_servers(&home, Some(&env))
+        });
+        assert_eq!(n, 2);
+        let logs_text = logs.contents();
+        assert!(logs_text.contains("discarding legacy"), "{logs_text}");
+        assert!(
+            !logs_text.contains("secret") && !logs_text.contains("u:secret"),
+            "discarded 值凭据不得回显: {logs_text}"
+        );
+        assert!(
+            !logs_text.contains("alice%3Apw") && !logs_text.contains("pw%40"),
+            "敏感 pid 不得回显: {logs_text}"
+        );
+        assert!(logs_text.contains("legacy-name"), "{logs_text}");
+        let saved: Value = serde_json::from_str(
+            std::fs::read_to_string(&ledger)
+                .unwrap()
+                .lines()
+                .skip_while(|l| l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .as_str(),
+        )
+        .unwrap();
+        assert!(saved["plugins"].get("audit@acme").is_none(), "{saved}");
+        assert!(saved["plugins"].get("bad key@mp").is_some(), "{saved}");
+    }
+
+    /// #326 七轮 🟡10/🟡14：strict_gc 畸形记录值 → discard fail-closed（零写、无备份、字节不变）。
+    #[tokio::test]
+    async fn discard_legacy_malformed_record_fails_closed_zero_write_326() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let env = xdg_only(&tmp);
+        let ledger = installed_plugins_path(Some(&home), Some(&env));
+        let raw = serde_json::json!({
+            "version": 1,
+            "plugins": {
+                "bad key@mp": "not-an-array",
+                "audit@acme": [{
+                    "installPath": "/y",
+                    "bundledMcpServers": ["legacy-name"]
+                }]
+            }
+        });
+        let bytes = serde_json::to_string_pretty(&raw).unwrap();
+        fs::write(&ledger, &bytes).unwrap();
+        let (logs, subscriber) = capture_subscriber();
+        let n = tracing::subscriber::with_default(subscriber, || {
+            discard_legacy_bundled_mcp_servers(&home, Some(&env))
+        });
+        assert_eq!(n, 0, "malformed record must fail closed");
+        let logs_text = logs.contents();
+        assert!(
+            logs_text.contains("installed_plugins.json strict read failed"),
+            "{logs_text}"
+        );
+        assert_eq!(fs::read_to_string(&ledger).unwrap(), bytes);
+        let names: Vec<String> = fs::read_dir(&home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+            "{names:?}"
+        );
+    }
+
+    /// #326 七轮 🟡12：advisory helper 文案契约（含 scope/kind/applied_baseline/message）。
+    #[test]
+    fn format_manifest_advisory_exact_contract_326() {
+        let advisory = Some((
+            crate::skills::staging::ManifestAdvisory::Mismatch,
+            "manifest top-level name differs".to_string(),
+        ));
+        let line = crate::skills::staging::format_manifest_advisory(
+            "install",
+            "acme",
+            &advisory,
+            Some("acme-v2"),
+        )
+        .expect("advisory present");
+        assert_eq!(
+            line,
+            "install: marketplace \"acme\" legacy manifest-name advisory (mismatch, applied_baseline=Some(\"acme-v2\")): manifest top-level name differs"
+        );
+        assert!(
+            crate::skills::staging::format_manifest_advisory("install", "acme", &None, None)
+                .is_none()
+        );
     }
 }

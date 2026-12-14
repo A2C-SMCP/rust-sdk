@@ -763,3 +763,159 @@ fn repl_marketplace_remove_uses_config_env_and_protects_injected_server_326() {
         "ambient HOME/XDG 不得被写"
     );
 }
+
+/// 子进程 helper：真实 REPL `dispatch_settings` 使用注入 config_env（set/show/get）。
+#[tokio::test]
+#[ignore]
+async fn helper_repl_settings_env_326() {
+    use smcp_computer::cli::repl::dispatch_settings;
+    use smcp_computer::computer::{Computer, SilentSession};
+
+    let skill_home = PathBuf::from(std::env::var("T326_SKILL_HOME").unwrap());
+    let injected_home = PathBuf::from(std::env::var("T326_INJECTED_HOME").unwrap());
+    let injected_xdg = PathBuf::from(std::env::var("T326_INJECTED_XDG").unwrap());
+    let env = path_env_map(&skill_home, &injected_home, &injected_xdg);
+    let comp = Computer::new(
+        "c326replsettings",
+        SilentSession::new("s"),
+        None,
+        None,
+        false,
+        false,
+    )
+    .with_skill_home(skill_home.clone())
+    .with_config_env(env)
+    .with_blob_cache_root(skill_home.join("blob"));
+
+    println!("@@BEGIN:set@@");
+    dispatch_settings(
+        &comp,
+        &[
+            "settings",
+            "set",
+            "enabledPlugins.alpha@mp",
+            "true",
+            "--json",
+        ],
+        None,
+    );
+    println!("@@END:set@@");
+    println!("@@BEGIN:show@@");
+    dispatch_settings(
+        &comp,
+        &["settings", "show", "--scope", "user", "--json"],
+        None,
+    );
+    println!("@@END:show@@");
+    println!("@@BEGIN:get@@");
+    dispatch_settings(
+        &comp,
+        &[
+            "settings",
+            "get",
+            "enabledPlugins.alpha@mp",
+            "--scope",
+            "user",
+            "--json",
+        ],
+        None,
+    );
+    println!("@@END:get@@");
+}
+
+#[test]
+fn repl_settings_uses_injected_config_env_326() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let skill_home = root.join("skill-home");
+    let injected_home = root.join("injected-home");
+    let injected_xdg = root.join("injected-xdg");
+    let ambient_home = root.join("ambient-home");
+    let ambient_xdg = root.join("ambient-xdg");
+    let proj = root.join("proj");
+    for d in [
+        &skill_home,
+        &injected_home,
+        &injected_xdg,
+        &ambient_home,
+        &ambient_xdg,
+        &proj,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    // ambient 放相反值：若 REPL settings 回归传 env=None，show/get 会读到 false。
+    let ambient_settings = ambient_xdg.join("a2c/settings.json");
+    fs::create_dir_all(ambient_settings.parent().unwrap()).unwrap();
+    let ambient_raw = r#"{"enabledPlugins":{"alpha@mp":false}}"#;
+    fs::write(&ambient_settings, ambient_raw).unwrap();
+
+    let envs = [
+        ("T326_SKILL_HOME", skill_home.to_string_lossy().into_owned()),
+        (
+            "T326_INJECTED_HOME",
+            injected_home.to_string_lossy().into_owned(),
+        ),
+        (
+            "T326_INJECTED_XDG",
+            injected_xdg.to_string_lossy().into_owned(),
+        ),
+        ("HOME", ambient_home.to_string_lossy().into_owned()),
+        (
+            "XDG_CONFIG_HOME",
+            ambient_xdg.to_string_lossy().into_owned(),
+        ),
+        (
+            "A2C_SKILL_HOME",
+            root.join("ambient-skill-home")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    ];
+    let out = run_child("helper_repl_settings_env_326", &proj, &envs);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "child failed: stdout={stdout}\nstderr={stderr}"
+    );
+    let case_window = |case: &str| -> &str {
+        let begin = format!("@@BEGIN:{case}@@");
+        let end = format!("@@END:{case}@@");
+        let after = stdout
+            .split(&begin)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {begin}: {stdout}"));
+        after
+            .split(&end)
+            .next()
+            .unwrap_or_else(|| panic!("missing {end}: {stdout}"))
+    };
+    for case in ["show", "get"] {
+        let body = case_window(case);
+        assert!(
+            body.contains("alpha@mp") && body.contains("true") && !body.contains("false"),
+            "{case} 必须读取注入 config_env 的 true（非 ambient false）: {body}"
+        );
+    }
+    let injected_settings = injected_xdg.join("a2c/settings.json");
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(&injected_settings).unwrap_or_else(|e| {
+            panic!("set 须写注入 XDG settings: {e}; stdout={stdout} stderr={stderr}")
+        }))
+        .unwrap();
+    // `settings set <key>` 将点路径作为写入键（与既有 raw RMW 语义一致）。
+    assert_eq!(
+        settings["enabledPlugins.alpha@mp"],
+        json!(true),
+        "{settings}"
+    );
+    assert_eq!(
+        fs::read_to_string(&ambient_settings).unwrap(),
+        ambient_raw,
+        "ambient settings 不得被写"
+    );
+    assert!(
+        !ambient_home.join(".config/a2c/settings.json").exists(),
+        "ambient HOME 不得被写"
+    );
+}

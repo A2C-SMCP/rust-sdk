@@ -1157,4 +1157,93 @@ mod tests {
             .manifest_name_baseline
             .is_none());
     }
+    /// #326 七轮 🟡8：rebuild 离线复用既有 clone 时缺失外部 Git plugin 树不得 clone（逐 plugin 降级）。
+    #[tokio::test]
+    async fn rebuild_registry_offline_does_not_clone_missing_external_git_plugin_326() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let env = isolated_env(home);
+        let plugin_repo = home.join("plugin-repo");
+        let skill = plugin_repo.join("skills/code-review");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: code-review\ndescription: from git plugin\n---\nbody",
+        )
+        .unwrap();
+        git(&["init", "-q"], &plugin_repo);
+        git(&["add", "-A"], &plugin_repo);
+        git(&["commit", "-qm", "init"], &plugin_repo);
+
+        let repo = home.join("repo");
+        let url = build_marketplace_repo_with_plugins(&repo, "acme", &[("audit", "local")]);
+        let manifest_path = repo.join(".tfrobot-plugin/marketplace.json");
+        let mut manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest["plugins"].as_array_mut().unwrap().push(json!({
+            "name": "gitplug",
+            "source": {
+                "source": "url",
+                "url": format!("file://{}", plugin_repo.display())
+            }
+        }));
+        std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "add git plugin"], &repo);
+
+        std::fs::create_dir_all(home.join("marketplace")).unwrap();
+        git(
+            &[
+                "clone",
+                "-q",
+                repo.to_str().unwrap(),
+                home.join("marketplace/acme").to_str().unwrap(),
+            ],
+            home,
+        );
+
+        update_known_marketplaces(
+            move |f| {
+                f.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::reconciler::KnownMarketplaceEntry {
+                        manifest_name_baseline: Some("acme".to_string()),
+                        source: json!({"type": "git", "url": url}),
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        update_installed_plugins_intent(
+            |f| {
+                f.account.installed_plugins.insert("audit@acme".to_string());
+                f.account
+                    .installed_plugins
+                    .insert("gitplug@acme".to_string());
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        write_enabled_plugins(&env, &[("audit@acme", true), ("gitplug@acme", true)]);
+
+        let rebuilt = rebuild_registry_with_context(home, Some(&env), None, Some(home)).await;
+        assert!(
+            rebuilt.registry.resolve("audit:code-review").is_some(),
+            "本地源 plugin 应注册: {:?}",
+            rebuilt.registry.all_refs()
+        );
+        assert!(
+            rebuilt.registry.resolve("gitplug:code-review").is_none(),
+            "缺失外部 Git 树离线不得 clone 注册: {:?}",
+            rebuilt.registry.all_refs()
+        );
+        assert!(
+            !home.join("marketplace/.plugins/acme/gitplug").exists(),
+            "offline rebuild must not create/clone external plugin tree"
+        );
+    }
 }

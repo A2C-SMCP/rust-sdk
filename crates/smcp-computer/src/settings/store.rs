@@ -646,9 +646,9 @@ fn coerce_installed_plugins_strict(
     coerce_installed_plugins_strict_with_key_policy(data, path, true)
 }
 
-/// gc 运行期严格读取的规整：JSON/结构/记录类型严格（损坏 → Err、不改名备份），但**不**校验
-/// pid key 合法性——手编 ledger 的凭据形态/编码 orphan pid 必须可被列出并脱敏清理（#314）；
-/// 迁移预检仍使用严格 key 校验的 [`coerce_installed_plugins_strict`]。
+/// gc 运行期严格读取的规整：JSON/结构/记录类型严格（损坏 → Err、不改名备份，**整文件 fail-closed**，
+/// 不逐 key 跳过畸形记录值），但**不**校验 pid key 合法性——手编 ledger 的凭据形态/编码 orphan pid
+/// 必须可被列出并脱敏清理（#314）；迁移预检仍使用严格 key 校验的 [`coerce_installed_plugins_strict`]。
 fn coerce_installed_plugins_strict_gc(
     data: &Map<String, Value>,
     path: &Path,
@@ -759,8 +759,9 @@ pub(crate) fn load_installed_plugins_strict(
     }
 }
 
-/// gc 运行期严格加载 `installed_plugins.json`（#325 六次复审 🟡9）：损坏 JSON/结构 → Err 且不改名
-/// 备份；但允许手编 ledger 的非标准 / 凭据形态 orphan pid key（#314 展示脱敏与清理语义）。
+/// gc 运行期严格加载 `installed_plugins.json`（#325 六次复审 🟡9）：损坏 JSON/结构/记录值 → Err 且不改名
+/// 备份（整文件 fail-closed，不逐 key 跳过畸形记录）；但允许手编 ledger 的非标准 / 凭据形态 orphan pid
+/// key（#314 展示脱敏与清理语义）。
 pub(crate) fn load_installed_plugins_strict_gc(
     home: Option<&Path>,
     env: Option<&EnvMap>,
@@ -1975,5 +1976,34 @@ mod tests {
             .account
             .marketplaces
             .contains_key("acme"));
+    }
+
+    /// #326 七轮 🟡10：strict_gc 只放宽 pid key 合法性，畸形记录值整文件 fail-closed（不改名/无备份）。
+    #[test]
+    fn strict_gc_fails_closed_on_malformed_record_value_without_backup_326() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        let path = installed_plugins_path(Some(home), None);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let raw = br#"{"version":1,"plugins":{"nonstandard key@mp":[{"installPath":"/tmp/x"}],"audit@acme":"not-an-array"}}"#;
+        std::fs::write(&path, raw).unwrap();
+        let err = load_installed_plugins_strict_gc(Some(home), None)
+            .expect_err("malformed record value must fail closed");
+        assert!(
+            err.to_string().contains("plugins entry"),
+            "error should identify malformed record: {err}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        let names: Vec<String> = std::fs::read_dir(home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+            "no backup/corrupt rename: {names:?}"
+        );
     }
 }

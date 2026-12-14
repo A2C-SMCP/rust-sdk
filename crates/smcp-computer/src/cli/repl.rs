@@ -447,11 +447,13 @@ pub fn dispatch_settings<S: Session>(comp: &Computer<S>, parts: &[&str], flag_pa
     let scope = flag_value(&args, "--scope");
     // #98：project/local scope 锚定进程 cwd（`Computer` 不再持有 workspace）。
     let cwd = std::env::current_dir().ok();
+    // #326 七轮 🟡4：REPL settings 与 marketplace/plugin 同源使用本实例 config_env。
+    let env = comp.config_env();
 
     match sub.as_str() {
         "show" => {
             settings_show(
-                None,
+                env,
                 scope.as_deref().unwrap_or("merged"),
                 cwd.as_deref(),
                 flag_path,
@@ -466,7 +468,7 @@ pub fn dispatch_settings<S: Session>(comp: &Computer<S>, parts: &[&str], flag_pa
                 return;
             };
             settings_get(
-                None,
+                env,
                 key,
                 scope.as_deref().unwrap_or("merged"),
                 cwd.as_deref(),
@@ -484,7 +486,7 @@ pub fn dispatch_settings<S: Session>(comp: &Computer<S>, parts: &[&str], flag_pa
             let key = &pos[0];
             let value = pos[1..].join(" ");
             let code = settings_set(
-                None,
+                env,
                 key,
                 &value,
                 scope.as_deref().unwrap_or("user"),
@@ -497,7 +499,7 @@ pub fn dispatch_settings<S: Session>(comp: &Computer<S>, parts: &[&str], flag_pa
         }
         "edit" => {
             let code = settings_edit(
-                None,
+                env,
                 scope.as_deref().unwrap_or("user"),
                 cwd.as_deref(),
                 None,

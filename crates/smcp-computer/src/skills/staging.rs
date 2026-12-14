@@ -1759,6 +1759,7 @@ async fn stage_one_plugin(
     timeout: Duration,
     env: Option<&EnvMap>,
     tx: &mut ExternalPluginTx,
+    offline: bool,
 ) -> Result<Vec<String>, SkillStagingError> {
     let (plugin_root, version_fallback) = locate_plugin_root_tx(
         marketplace,
@@ -1772,7 +1773,7 @@ async fn stage_one_plugin(
         timeout,
         env,
         tx,
-        true,
+        !offline,
     )
     .await?;
     let plugin_manifest = read_plugin_metadata_checked(&plugin_root).map_err(|e| {
@@ -1904,6 +1905,9 @@ pub struct MarketplaceStageOptions<'a> {
     pub env: Option<&'a EnvMap>,
     /// `known_marketplaces.json` 记录器（`None` → 跳过记录，#67 注入）/ store recorder。
     pub recorder: Option<&'a dyn KnownMarketplaceRecorder>,
+    /// `true` → 严格离线复用：缺失/不可用的外部 Git plugin 树不得 clone（逐 plugin 降级），仅本地树可复用。
+    /// #326 七轮 🟡8：rebuild/recovery/reconcile 离线分支必须置 true；默认 false（显式 refresh/install 在线路径）。
+    pub offline: bool,
 }
 
 /// clone/refresh **单个** marketplace 并物化其 plugin SKILL → 注册进 Registry / Stage one marketplace's SKILLs。
@@ -2113,6 +2117,7 @@ async fn stage_marketplace_skills_inner(
         options.refresh,
         timeout,
         env,
+        options.offline,
     )
     .await;
     // #325 五次复审 🟡7：守卫/清单失败不写账本记录（fail-closed）；仅健康 stage 记录。
@@ -2150,6 +2155,7 @@ async fn stage_plugins_from_manifest(
     refresh: bool,
     timeout: Duration,
     env: Option<&EnvMap>,
+    offline: bool,
 ) -> (Vec<String>, Option<MarketplaceStageError>) {
     let mut registered: Vec<String> = Vec::new();
     let Some(plugins) = manifest_plugins_array(manifest) else {
@@ -2196,6 +2202,7 @@ async fn stage_plugins_from_manifest(
             timeout,
             env,
             &mut tx,
+            offline,
         )
         .await
         {
@@ -3256,6 +3263,23 @@ fn swap_staged_into_place(
             marketplace: name.to_string(),
         });
     }
+    // #326 七轮 🔴2：既有非 git 非空目录不是托管的 marketplace clone——fail-closed 保留用户内容，
+    // 不得经 add staged swap / commit 静默覆盖（空目录仍允许自愈）。
+    if final_dir.exists() {
+        let git_present = std::fs::symlink_metadata(final_dir.join(".git")).is_ok();
+        let non_empty = std::fs::read_dir(&final_dir)
+            .map(|mut rd| rd.next().is_some())
+            .unwrap_or(true);
+        if !git_present && non_empty {
+            tracing::error!(
+                marketplace = name,
+                "swap target exists, is not a git repository, and contains files; refusing swap (preserve user content)"
+            );
+            return Err(MarketplaceStageError::WorkDirIo {
+                marketplace: name.to_string(),
+            });
+        }
+    }
     if let Some(parent) = final_dir.parent() {
         std::fs::create_dir_all(parent).map_err(|_| MarketplaceStageError::WorkDirIo {
             marketplace: name.to_string(),
@@ -3389,6 +3413,7 @@ pub(crate) async fn materialize_marketplace_clone(
         options.refresh,
         timeout,
         options.env,
+        false,
     )
     .await;
     // #325 五次复审 🟡7：失败（守卫拒绝 / 清单坏 / plugins 非数组）不写账本元数据，直接 fail-closed。
@@ -4248,6 +4273,7 @@ pub(crate) async fn stage_marketplace_offline_or_clone_guarded(
                 timeout: Some(timeout),
                 env,
                 recorder,
+                offline: true,
             },
         )
         .await;
@@ -7383,6 +7409,8 @@ mod tests {
         fn setup_old(home: &Path) -> PathBuf {
             let final_dir = marketplace_skill_dir(home, "acme", &[]);
             fs::create_dir_all(&final_dir).unwrap();
+            // #326 七轮 🔴2：swap 对非 git 非空旧目录 fail-closed；本夹具模拟既有托管 clone。
+            fs::create_dir_all(final_dir.join(".git")).unwrap();
             fs::write(final_dir.join("OLD"), b"old").unwrap();
             final_dir
         }

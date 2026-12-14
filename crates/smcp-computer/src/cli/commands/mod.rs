@@ -457,6 +457,9 @@ pub async fn run_governance_remount<S: Session>(comp: &Computer<S>, flag_path: O
             "⚠ marketplace {marketplace:?} degraded during governance recovery (skills/servers not restored)"
         ));
     }
+    for failure in &report.store_read_failures {
+        msg_warn(&governance_store_read_failure_line(failure));
+    }
     // #295：声明面换源被拒（§5.14）——注册源保持生效，故与上面的 degraded 文案分开。
     for conflict in &report.marketplace_source_conflicts {
         msg_warn(&marketplace_source_conflict_line(conflict));
@@ -465,6 +468,17 @@ pub async fn run_governance_remount<S: Session>(comp: &Computer<S>, flag_path: O
     for error in &report.marketplace_declaration_errors {
         msg_warn(&marketplace_declaration_error_line(error));
     }
+}
+
+/// #326 七轮 🟡5：治理状态文件 strict 读失败提示行（纯格式化，供 CLI 呈现与单测契约）。
+fn governance_store_read_failure_line(
+    failure: &crate::settings::GovernanceStoreReadFailure,
+) -> String {
+    format!(
+        "⚠ governance state read failed ({}): {} — recovery degraded; file left untouched for manual repair/retry",
+        crate::settings::redaction::untrusted_name_for_display(&failure.file),
+        crate::settings::redaction::untrusted_name_for_display(&failure.reason)
+    )
 }
 
 /// #295 声明面换源被拒（§5.14）的 CLI 提示行（纯格式化，供单测——呈现半程的可断言守护同 #143）/
@@ -1031,5 +1045,25 @@ mod tests {
         hooks.inject_inputs(&beta_root).await.unwrap();
         assert!(comp.get_input("alpha@m1/tok").await.unwrap().is_some());
         assert!(comp.get_input("beta@m2/tok").await.unwrap().is_some());
+    }
+    /// #326 七轮 🟡5：治理状态 strict 读失败提示行走显式字段文案（非 sentinel），并对原因脱敏。
+    #[test]
+    fn governance_store_read_failure_line_contract_326() {
+        let failure = crate::settings::GovernanceStoreReadFailure {
+            file: "known_marketplaces.json".to_string(),
+            reason: "parse error at https://u:secret@example.com/repo.git".to_string(),
+        };
+        let line = governance_store_read_failure_line(&failure);
+        assert!(line.contains("known_marketplaces.json"), "{line}");
+        assert!(line.contains("recovery degraded"), "{line}");
+        assert!(line.contains("left untouched"), "{line}");
+        assert!(
+            !line.contains("<governance-store-read-failed>"),
+            "不得泄露内部 sentinel: {line}"
+        );
+        assert!(
+            !line.contains("u:secret") && !line.contains("secret"),
+            "原因必须脱敏: {line}"
+        );
     }
 }

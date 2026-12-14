@@ -4054,4 +4054,55 @@ mod tests {
         assert_eq!(rev_parse(&clone, "HEAD"), old_head, "旧 clone 必须保留");
         assert!(read_marketplace_manifest(&clone).is_ok());
     }
+    /// #326 七轮 🔴2：`marketplace add` staged swap 遇既有非 git 非空目录必须 fail-closed 保留内容。
+    #[tokio::test]
+    async fn add_over_existing_non_git_nonempty_dir_fails_closed_preserves_files_326() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let repo = dir.path().join("repo");
+        let src = build_repo(&repo, "acme");
+        let existing = home.join("marketplace/acme");
+        std::fs::create_dir_all(&existing).unwrap();
+        let sentinel = existing.join("USER-KEEP.txt");
+        std::fs::write(&sentinel, b"important user content").unwrap();
+        let mut registry = SkillRegistry::new();
+        let env = test_env(home);
+        let err = add_marketplace(
+            &mut registry,
+            home,
+            Some(&env),
+            src["url"].as_str().unwrap(),
+            AddMarketplaceParams {
+                name: Some("acme"),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("non-git non-empty existing catalog must fail closed");
+        assert!(
+            matches!(err, GovernanceError::Validation(_)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"important user content",
+            "用户内容必须保留"
+        );
+        assert!(
+            !existing.join(".tfrobot-plugin/marketplace.json").exists(),
+            "不得半写入/替换既有目录"
+        );
+        assert!(
+            !home.join("marketplace/.trash").exists()
+                || std::fs::read_dir(home.join("marketplace/.trash"))
+                    .map(|mut rd| rd.next().is_none())
+                    .unwrap_or(true),
+            "fail-closed 不应留下 trash 副本"
+        );
+        assert!(registry.is_empty());
+        assert!(load_known_marketplaces(Some(home), Some(&env))
+            .account
+            .marketplaces
+            .is_empty());
+    }
 }

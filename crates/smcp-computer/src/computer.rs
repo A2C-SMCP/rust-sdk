@@ -1563,19 +1563,24 @@ impl<S: Session> Computer<S> {
             policy_settings: Some(&policy_settings),
             ..params
         };
+        let env = self.config_env();
         let (res, conflicts) = {
             let mut reg = self.skill_registry.write().await;
-            let res = crate::settings::lifecycle::add_marketplace(
-                &mut reg,
-                &home,
-                self.config_env(),
-                git_url,
-                params,
-            )
-            .await;
+            let res =
+                crate::settings::lifecycle::add_marketplace(&mut reg, &home, env, git_url, params)
+                    .await;
             // #275：add 阶段被跨源守卫拒绝的 SKILL 不静默——即时写结构化诊断（仅发仍成立的冲突；
-            // 保留记录供 reconcile 复核，不在此 drain）。
-            let known = crate::settings::store::load_known_marketplaces(Some(&home), None).account;
+            // 保留记录供 reconcile 复核，不在此 drain）。#326 七轮：known strict + 实例 env。
+            let known = match crate::settings::store::load_known_marketplaces_strict(
+                Some(&home),
+                env,
+            ) {
+                Ok(file) => file.account,
+                Err(e) => {
+                    tracing::warn!(error = %e, "add_marketplace: known_marketplaces.json strict read failed; keeping source conflicts conservative");
+                    crate::settings::reconciler::KnownMarketplaces::default()
+                }
+            };
             let conflicts = live_skill_source_conflicts(&reg, &known, reg.source_conflicts());
             (res, conflicts)
         };
@@ -1597,13 +1602,25 @@ impl<S: Session> Computer<S> {
     /// `target == "all"` → 全部已知 marketplace；否则单个目标。未知目标 → `missing` 行（不整体报错）。
     pub async fn refresh_marketplace(&self, target: &str) -> Vec<MarketplaceRefreshRow> {
         let home = self.skill_home();
+        // #326 七轮 🟡3：公开 API 与 CLI/REPL 同源——lifecycle 与冲突诊断都使用本实例 env。
+        let env = self.config_env();
         let (rows, conflicts) = {
             let mut reg = self.skill_registry.write().await;
             let rows =
-                crate::settings::lifecycle::refresh_marketplaces(&mut reg, &home, None, target)
+                crate::settings::lifecycle::refresh_marketplaces(&mut reg, &home, env, target)
                     .await;
-            let known = crate::settings::store::load_known_marketplaces(Some(&home), None).account;
-            let conflicts = live_skill_source_conflicts(&reg, &known, reg.source_conflicts());
+            let conflicts = match crate::settings::store::load_known_marketplaces_strict(
+                Some(&home),
+                env,
+            ) {
+                Ok(file) => {
+                    live_skill_source_conflicts(&reg, &file.account, reg.source_conflicts())
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "refresh_marketplace: known_marketplaces.json strict read failed; preserving recorded source conflicts");
+                    reg.source_conflicts().to_vec()
+                }
+            };
             (rows, conflicts)
         };
         // #275：refresh 阶段被跨源守卫拒绝的 SKILL 即时写结构化诊断（记录保留给 reconcile 复核）。
@@ -1630,13 +1647,14 @@ impl<S: Session> Computer<S> {
         let home = self.skill_home();
         // #139：全集回收判据数据源（durable + flag + embed + 实例 config_dir/config_env）——marketplace 级联
         // 卸载 MUST 用全集，否则连坐用户/宿主自有 server（同 uninstall/disable）。
-        let non_plugin = self.non_plugin_declared_bundle_ids(&home, self.config_env());
+        let env = self.config_env();
+        let non_plugin = self.non_plugin_declared_bundle_ids(&home, env);
         let res = {
             let mut reg = self.skill_registry.write().await;
             crate::settings::lifecycle::remove_marketplace_detailed(
                 &mut reg,
                 &home,
-                None,
+                env,
                 name,
                 params,
                 &non_plugin,
@@ -1691,6 +1709,9 @@ impl<S: Session> Computer<S> {
         hooks: Option<&dyn McpInstallHooks>,
     ) -> Result<InstalledPluginRecord, PluginInstallError> {
         let home = self.skill_home();
+        // #326 七轮 🟡3：options.env 缺省时回退本实例 config_env（显式传入仍优先）。
+        let env = options.env.or_else(|| self.config_env());
+        let options = InstallOptions { env, ..options };
         let res = {
             let mut reg = self.skill_registry.write().await;
             crate::settings::installer::install_plugin(plugin_id, &mut reg, &home, options, hooks)
@@ -1997,8 +2018,10 @@ impl<S: Session> Computer<S> {
         hooks: Option<&dyn McpInstallHooks>,
     ) -> Result<bool, PluginInstallError> {
         let home = self.skill_home();
-        let non_plugin =
-            self.non_plugin_declared_bundle_ids(&home, options.env.or_else(|| self.config_env()));
+        // #326 七轮 🟡3：缺省 env 回退本实例 config_env，并令 detailed 与 non_plugin 同源。
+        let env = options.env.or_else(|| self.config_env());
+        let non_plugin = self.non_plugin_declared_bundle_ids(&home, env);
+        let options = UninstallOptions { env, ..options };
         let res = {
             let mut reg = self.skill_registry.write().await;
             crate::settings::installer::uninstall_plugin_detailed(
@@ -2040,43 +2063,46 @@ impl<S: Session> Computer<S> {
         conflicts: &[SkillSourceConflict],
     ) {
         // 1) installedPlugins 意图：同裸名第二个及之后的 pid → PluginNameConflict。
-        // #326 六轮：strict 只读（损坏 intent 不得被 loose 改名）；读失败跳过冲突记录。
+        // #326 七轮 🟡6：strict 读失败只跳过本段（仍须记录 SKILL 源冲突）。
         let intent = match crate::settings::store::load_installed_plugins_intent_strict(
             Some(home),
             env,
         ) {
-            Ok(file) => file,
+            Ok(file) => Some(file),
             Err(e) => {
                 warn!(error = %e, "governance: installed_plugins_intent.json strict read failed; skipping name-conflict diagnostics");
-                return;
+                None
             }
         };
-        let mut first_by_plugin: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        for pid in &intent.account.installed_plugins {
-            let Some((plugin, _)) = crate::settings::schema::split_enabled_plugin_key(pid) else {
-                continue;
-            };
-            match first_by_plugin.get(plugin) {
-                Some(first) => {
-                    if first == pid {
-                        continue;
+        if let Some(intent) = intent {
+            let mut first_by_plugin: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for pid in &intent.account.installed_plugins {
+                let Some((plugin, _)) = crate::settings::schema::split_enabled_plugin_key(pid)
+                else {
+                    continue;
+                };
+                match first_by_plugin.get(plugin) {
+                    Some(first) => {
+                        if first == pid {
+                            continue;
+                        }
+                        self.status.record_diagnostic(RuntimeDiagnostic::new(
+                            DiagnosticCode::PluginNameConflict,
+                            DiagnosticSeverity::Degraded,
+                            DiagnosticSource::Governance,
+                            DiagnosticOperation::CheckPluginNameUniqueness,
+                            DiagnosticTarget::Plugin(pid.clone()),
+                            format!(
+                                "plugin name conflict: {plugin:?} is installed from multiple marketplaces \
+                                 ({first} and {pid}); keep exactly one and uninstall the rest before \
+                                 switching sources"
+                            ),
+                        ));
                     }
-                    self.status.record_diagnostic(RuntimeDiagnostic::new(
-                        DiagnosticCode::PluginNameConflict,
-                        DiagnosticSeverity::Degraded,
-                        DiagnosticSource::Governance,
-                        DiagnosticOperation::CheckPluginNameUniqueness,
-                        DiagnosticTarget::Plugin(pid.clone()),
-                        format!(
-                            "plugin name conflict: {plugin:?} is installed from multiple marketplaces \
-                             ({first} and {pid}); keep exactly one and uninstall the rest before \
-                             switching sources"
-                        ),
-                    ));
-                }
-                None => {
-                    first_by_plugin.insert(plugin.to_string(), pid.clone());
+                    None => {
+                        first_by_plugin.insert(plugin.to_string(), pid.clone());
+                    }
                 }
             }
         }
@@ -2249,13 +2275,17 @@ impl<S: Session> Computer<S> {
                 Some(&home),
                 env,
             ) {
-                Ok(file) => file.account,
+                Ok(file) => Some(file.account),
                 Err(e) => {
-                    warn!(error = %e, "governance: known_marketplaces.json strict read failed; keeping source-conflict diagnostics conservative");
-                    crate::settings::reconciler::KnownMarketplaces::default()
+                    warn!(error = %e, "governance: known_marketplaces.json strict read failed; preserving prior source-conflict diagnostics");
+                    None
                 }
             };
-            let retained = live_skill_source_conflicts(&reg, &known, &prior);
+            // #326 七轮 🟡7：strict known 失败时不得用空 known 过滤 prior 后重写为空——保留 prior 并合并本轮。
+            let retained = match &known {
+                Some(known) => live_skill_source_conflicts(&reg, known, &prior),
+                None => prior.clone(),
+            };
             let mut conflicts = reg.drain_source_conflicts();
             for conflict in retained {
                 if !conflicts.contains(&conflict) {
@@ -2281,14 +2311,7 @@ impl<S: Session> Computer<S> {
         .await;
 
         // #162：治理降级进结构化诊断（Degraded 级 + Governance 源；marketplace 键 / plugin 键）。
-        // #326 六轮：recovery strict 读失败以内部标识回报 → 单条 Runtime 级 Governance Degraded 诊断
-        // （不伪装成 marketplace/plugin 目标）。
-        let mut governance_store_read_failed = false;
         for mp in &report.failed_marketplaces {
-            if mp == crate::settings::recovery::GOVERNANCE_STORE_ERROR {
-                governance_store_read_failed = true;
-                continue;
-            }
             self.status.record_diagnostic(RuntimeDiagnostic::new(
                 DiagnosticCode::MarketplaceSyncFailed,
                 DiagnosticSeverity::Degraded,
@@ -2299,10 +2322,6 @@ impl<S: Session> Computer<S> {
             ));
         }
         for pid in &report.failed_rematerialize {
-            if pid == crate::settings::recovery::GOVERNANCE_STORE_ERROR {
-                governance_store_read_failed = true;
-                continue;
-            }
             self.status.record_diagnostic(RuntimeDiagnostic::new(
                 DiagnosticCode::LedgerRematerializeFailed,
                 DiagnosticSeverity::Degraded,
@@ -2312,14 +2331,22 @@ impl<S: Session> Computer<S> {
                 format!("ledger rematerialize failed for enabled plugin: {pid}"),
             ));
         }
-        if governance_store_read_failed {
+        // #326 七轮 🟡5：strict 读失败走显式字段，不伪装成 marketplace/plugin 失败；去重后发 Runtime 级诊断。
+        let mut seen_store_files = std::collections::HashSet::new();
+        for failure in &report.store_read_failures {
+            if !seen_store_files.insert(failure.file.as_str()) {
+                continue;
+            }
             self.status.record_diagnostic(RuntimeDiagnostic::new(
                 DiagnosticCode::LedgerRematerializeFailed,
                 DiagnosticSeverity::Degraded,
                 DiagnosticSource::Governance,
                 DiagnosticOperation::LedgerRematerialize,
                 DiagnosticTarget::Runtime,
-                "governance state strict read failed; recovery degraded (corrupt files left untouched for manual repair/retry)".to_string(),
+                format!(
+                    "governance state strict read failed ({}): {}; recovery degraded (corrupt files left untouched for manual repair/retry)",
+                    failure.file, failure.reason
+                ),
             ));
         }
         // #275：存量双装（同裸名多 marketplace）与 SKILL 源冲突 → 结构化诊断（Degraded / Governance）。
@@ -15503,5 +15530,391 @@ mod tests {
             );
             computer.shutdown().await.unwrap();
         }
+    }
+    /// #326 七轮 🔴1/🟡13：有效 intent + 缺账本 + 损坏 known 的 boot/reconcile——rematerialize 走 strict
+    /// resolve（不得 loose 改名 .corrupt）；known 字节不变、无备份、无账本写入，注入 HOME/XDG 零写入。
+    #[tokio::test]
+    async fn boot_up_valid_intent_missing_ledger_corrupt_known_no_rewrite_326() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("skill-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env_home = tmp.path().join("env-home");
+        let env_xdg = tmp.path().join("env-xdg");
+        std::fs::create_dir_all(&env_home).unwrap();
+        std::fs::create_dir_all(&env_xdg).unwrap();
+        let env: EnvMap = [
+            ("HOME".to_string(), env_home.to_string_lossy().into_owned()),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                env_xdg.to_string_lossy().into_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        // 有效安装意图（触发 rematerialize/materialize_plugin_record）。
+        std::fs::write(
+            home.join("installed_plugins_intent.json"),
+            r#"{"version":1,"installedPlugins":["audit@acme"]}"#,
+        )
+        .unwrap();
+        let known = home.join("known_marketplaces.json");
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&known, corrupt).unwrap();
+        let ledger = home.join("installed_plugins.json");
+        assert!(!ledger.exists());
+
+        let computer = Computer::new(
+            "c326boot7",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_blob_cache_root(tmp.path().join("blob"))
+        .with_config_dir(tmp.path().join("config"))
+        .with_config_env(env);
+        computer.boot_up().await.unwrap();
+
+        assert_eq!(
+            std::fs::read(&known).unwrap(),
+            corrupt,
+            "损坏 known 必须逐字节不变（strict resolve 不得 loose 改名/清空）"
+        );
+        assert!(
+            !ledger.exists(),
+            "rematerialize 因 known strict 失败不得写账本"
+        );
+        let names: Vec<String> = std::fs::read_dir(&home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+            "不得产生 .corrupt-*.bak 备份: {names:?}"
+        );
+        let snap = computer.status().await;
+        assert_eq!(snap.lifecycle, LifecycleState::Degraded);
+        assert!(
+            snap.diagnostics.iter().any(|d| {
+                d.code == DiagnosticCode::LedgerRematerializeFailed
+                    && d.severity == DiagnosticSeverity::Degraded
+                    && d.source == DiagnosticSource::Governance
+                    && d.target == DiagnosticTarget::Runtime
+            }),
+            "须写 Governance Degraded 诊断: {:?}",
+            snap.diagnostics
+        );
+        assert!(
+            std::fs::read_dir(&env_home).unwrap().next().is_none(),
+            "注入 HOME 必须零写入"
+        );
+        assert!(
+            std::fs::read_dir(&env_xdg).unwrap().next().is_none(),
+            "注入 XDG 必须零写入"
+        );
+        computer.shutdown().await.unwrap();
+    }
+
+    /// #326 七轮 🟡3：公开 `Computer::remove_marketplace` 级联卸载必须使用注入 config_env 清理
+    /// enabledPlugins（不写宿主 ambient settings）。
+    #[tokio::test]
+    async fn computer_remove_marketplace_uses_injected_config_env_326() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let injected_home = tmp.path().join("injected-home");
+        let injected_xdg = tmp.path().join("injected-xdg");
+        let ambient_home = tmp.path().join("ambient-home");
+        let ambient_xdg = tmp.path().join("ambient-xdg");
+        for d in [&injected_home, &injected_xdg, &ambient_home, &ambient_xdg] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let env: EnvMap = [
+            (
+                "HOME".to_string(),
+                injected_home.to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                injected_xdg.to_string_lossy().into_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let injected_settings = injected_xdg.join("a2c/settings.json");
+        std::fs::create_dir_all(injected_settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &injected_settings,
+            r#"{"enabledPlugins":{"audit@acme":true}}"#,
+        )
+        .unwrap();
+        let ambient_settings = ambient_xdg.join("a2c/settings.json");
+        std::fs::create_dir_all(ambient_settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &ambient_settings,
+            r#"{"enabledPlugins":{"audit@acme":true}}"#,
+        )
+        .unwrap();
+        let ambient_before = std::fs::read(&ambient_settings).unwrap();
+
+        crate::settings::store::update_known_marketplaces(
+            |f| {
+                f.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::reconciler::KnownMarketplaceEntry {
+                        manifest_name_baseline: Some("acme".to_string()),
+                        source: serde_json::json!({"type": "git", "url": "file:///nonexistent"}),
+                        extra: serde_json::Map::new(),
+                    },
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins_intent(
+            |f| {
+                f.account.installed_plugins.insert("audit@acme".to_string());
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins(
+            |f| {
+                f.account.plugins.insert(
+                    "audit@acme".to_string(),
+                    vec![crate::settings::InstalledPluginRecord {
+                        install_path: None,
+                        mcp_servers: Vec::new(),
+                        extra: serde_json::Map::from_iter([(
+                            "scope".to_string(),
+                            serde_json::json!("user"),
+                        )]),
+                    }],
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+
+        let computer = Computer::new(
+            "c326envrm",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_config_env(env)
+        .with_blob_cache_root(tmp.path().join("blob"));
+        let outcome = computer
+            .remove_marketplace(
+                "acme",
+                crate::settings::lifecycle::RemoveMarketplaceParams::default(),
+            )
+            .await
+            .expect("remove via injected env");
+        assert_eq!(outcome.uninstalled_plugins, vec!["audit@acme".to_string()]);
+        let injected: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&injected_settings).unwrap()).unwrap();
+        assert!(
+            injected["enabledPlugins"].get("audit@acme").is_none(),
+            "级联卸载须清理注入 env enabled 键: {injected}"
+        );
+        assert_eq!(
+            std::fs::read(&ambient_settings).unwrap(),
+            ambient_before,
+            "ambient settings 不得被写"
+        );
+    }
+
+    /// #326 七轮 🟡3：公开 `Computer::uninstall_plugin` 在 options.env 缺省时回退注入 config_env。
+    #[tokio::test]
+    async fn computer_uninstall_plugin_uses_injected_config_env_326() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let injected_home = tmp.path().join("injected-home");
+        let injected_xdg = tmp.path().join("injected-xdg");
+        let ambient_home = tmp.path().join("ambient-home");
+        let ambient_xdg = tmp.path().join("ambient-xdg");
+        for d in [&injected_home, &injected_xdg, &ambient_home, &ambient_xdg] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let env: EnvMap = [
+            (
+                "HOME".to_string(),
+                injected_home.to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                injected_xdg.to_string_lossy().into_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let injected_settings = injected_xdg.join("a2c/settings.json");
+        std::fs::create_dir_all(injected_settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &injected_settings,
+            r#"{"enabledPlugins":{"audit@acme":true}}"#,
+        )
+        .unwrap();
+        let ambient_settings = ambient_xdg.join("a2c/settings.json");
+        std::fs::create_dir_all(ambient_settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &ambient_settings,
+            r#"{"enabledPlugins":{"audit@acme":true}}"#,
+        )
+        .unwrap();
+        let ambient_before = std::fs::read(&ambient_settings).unwrap();
+
+        crate::settings::store::update_installed_plugins_intent(
+            |f| {
+                f.account.installed_plugins.insert("audit@acme".to_string());
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        crate::settings::store::update_installed_plugins(
+            |f| {
+                f.account.plugins.insert(
+                    "audit@acme".to_string(),
+                    vec![crate::settings::InstalledPluginRecord {
+                        install_path: None,
+                        mcp_servers: Vec::new(),
+                        extra: serde_json::Map::from_iter([(
+                            "scope".to_string(),
+                            serde_json::json!("user"),
+                        )]),
+                    }],
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+
+        let computer = Computer::new(
+            "c326envun",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home)
+        .with_config_env(env)
+        .with_blob_cache_root(tmp.path().join("blob"));
+        let removed = computer
+            .uninstall_plugin("audit@acme", UninstallOptions::default(), None)
+            .await
+            .expect("uninstall via injected env");
+        assert!(removed);
+        let injected: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&injected_settings).unwrap()).unwrap();
+        assert!(
+            injected["enabledPlugins"].get("audit@acme").is_none(),
+            "uninstall 须清理注入 env enabled 键: {injected}"
+        );
+        assert_eq!(
+            std::fs::read(&ambient_settings).unwrap(),
+            ambient_before,
+            "ambient settings 不得被写"
+        );
+    }
+
+    /// #326 七轮 🟡7：known strict 失败时 reconcile 保留 prior 源冲突记录而非重写为空。
+    #[tokio::test]
+    async fn reconcile_corrupt_known_preserves_prior_source_conflicts_326() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let known = home.join("known_marketplaces.json");
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&known, corrupt).unwrap();
+        let computer = Computer::new(
+            "c326conflict7",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_blob_cache_root(tmp.path().join("blob"));
+        let prior = crate::skills::SkillSourceConflict {
+            name: "alpha:code-review".to_string(),
+            kept_source: "marketplace:mp-a".to_string(),
+            rejected_source: "marketplace:mp-b".to_string(),
+        };
+        computer
+            .skill_registry_arc()
+            .write()
+            .await
+            .record_source_conflicts([prior.clone()]);
+        let report = computer.reconcile_governance(None, None).await;
+        assert!(
+            report
+                .store_read_failures
+                .iter()
+                .any(|f| f.file == "known_marketplaces.json"),
+            "{report:?}"
+        );
+        let arc = computer.skill_registry_arc();
+        let reg = arc.read().await;
+        assert!(
+            reg.source_conflicts().contains(&prior),
+            "prior 源冲突必须保留: {:?}",
+            reg.source_conflicts()
+        );
+        assert_eq!(std::fs::read(&known).unwrap(), corrupt);
+    }
+
+    /// #326 七轮 🟡6：corrupt intent 只跳过 name-conflict 段，SKILL 源冲突诊断仍须记录。
+    #[tokio::test]
+    async fn record_cross_marketplace_conflicts_corrupt_intent_still_records_source_conflicts_326()
+    {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let intent_path = home.join("installed_plugins_intent.json");
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&intent_path, corrupt).unwrap();
+        let computer = Computer::new(
+            "c326conflict6",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_blob_cache_root(tmp.path().join("blob"));
+        let conflict = crate::skills::SkillSourceConflict {
+            name: "alpha:code-review".to_string(),
+            kept_source: "marketplace:mp-a".to_string(),
+            rejected_source: "marketplace:mp-b".to_string(),
+        };
+        computer.record_cross_marketplace_conflicts(&home, None, &[conflict]);
+        let snap = computer.status().await;
+        assert!(
+            snap.diagnostics.iter().any(|d| {
+                d.code == DiagnosticCode::SkillSourceConflict
+                    && d.target == DiagnosticTarget::Plugin("alpha@mp-b".to_string())
+            }),
+            "SKILL 源冲突诊断不得被 intent 读失败吞掉: {:?}",
+            snap.diagnostics
+        );
+        assert_eq!(std::fs::read(&intent_path).unwrap(), corrupt);
     }
 }

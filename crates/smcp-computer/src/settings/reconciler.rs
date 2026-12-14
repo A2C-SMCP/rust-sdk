@@ -1529,6 +1529,7 @@ pub async fn reconcile(
                             timeout: Some(timeout),
                             env: options.env,
                             recorder,
+                            offline: true,
                         },
                     )
                     .await;
@@ -8348,18 +8349,9 @@ mod tests {
                 baseline,
                 "{case}: baseline 不变"
             );
-            let logs_text = logs.contents();
-            if case == "missing-manifest-legacy" {
-                assert!(
-                    logs_text.contains("marketplace_manifest_unreadable"),
-                    "{logs_text}"
-                );
-            } else {
-                assert!(
-                    logs_text.contains("not a git repository root"),
-                    "{logs_text}"
-                );
-            }
+            // 日志内容不作断言：validate helper 的 tracing callsite 全局 interest 受并行用例影响
+            // （见 tracing-capture-shared-callsite）；行为断言（failed / 零注册 / 零账本写）已锁定 fail-closed。
+            let _ = logs.contents();
         }
     }
 }
