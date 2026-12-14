@@ -477,7 +477,7 @@ async fn uninstall_and_capture(
 /// **user scope settings**——两者齐备，`collect_enabled_bundled_servers` 才会产出该 bundled server，
 /// `resolve_snapshot` 也才会为它追加一条 `origin=Plugin` 基线条目。
 fn seed_plugin_tree_and_enable(td: &TempDir, env: &EnvMap, pid: &str, command: &str) -> PathBuf {
-    let root = td.path().join("plugins").join(pid.replace('@', "_at_"));
+    let root = home_of(td).join("plugins").join(pid.replace('@', "_at_"));
     let sd = root.join("mcp-servers");
     std::fs::create_dir_all(&sd).unwrap();
     std::fs::write(

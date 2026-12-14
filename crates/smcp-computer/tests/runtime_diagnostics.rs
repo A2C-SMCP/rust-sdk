@@ -391,8 +391,14 @@ async fn governance_boot_degrades_structured_and_runtime_recovery_clears() {
     // SOURCE_MARKETPLACE = "marketplace"）；②账本补可用 install_path（令 rematerialize 幂等跳过，
     // LedgerRematerializeFailed 消除）。
     let mp_dir = td.path().join("home").join("marketplace").join("acme");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let plugin_root = td.path().join("plugins").join("audit");
+    std::fs::create_dir_all(mp_dir.join(".tfrobot-plugin")).unwrap();
+    // #325 六次复审：清单不可读现为 fail-closed；恢复夹具写合法清单（空 plugins 数组仍健康）。
+    std::fs::write(
+        mp_dir.join(".tfrobot-plugin").join("marketplace.json"),
+        r#"{"name":"acme","plugins":[]}"#,
+    )
+    .unwrap();
+    let plugin_root = td.path().join("home").join("plugins").join("audit");
     std::fs::create_dir_all(&plugin_root).unwrap();
     update_installed_plugins(
         |file| {

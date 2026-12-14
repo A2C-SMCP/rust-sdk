@@ -30,7 +30,7 @@
 //! 「已安装（`installedPlugins` 意图）」∧「`enabledPlugins` 合并为 `true`」，与
 //! [`reconcile`](crate::settings::reconciler::reconcile) 侧 `enabled_plugin_names_for`（`== true`）语义一致。
 //! 本模块 install-set 取自 `installedPlugins` 意图（账本 `installed_plugins.json` 仅供 `installPath` 等
-//! materialization 细节），复用 reconcile 的**后端原语**（[`stage_marketplace_skills`] /
+//! materialization 细节），复用 reconcile 的**后端原语**（[`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills) /
 //! [`load_bundled_servers`] / store），**不**重写后端、**不**经 `reconcile()` 入口。
 //!
 //! ## 恢复语义（#95 范围）
@@ -79,7 +79,8 @@ use crate::skills::home::marketplace_skill_dir;
 use crate::skills::manifest::load_bundled_servers;
 use crate::skills::registry::SkillRegistry;
 use crate::skills::staging::{
-    stage_marketplace_skills, MarketplaceStageOptions, DEFAULT_GIT_TIMEOUT,
+    dir_resolves_within, stage_marketplace_skills_checked, MarketplaceStageOptions,
+    DEFAULT_GIT_TIMEOUT,
 };
 use crate::skills::{compare_marketplace_sources, MarketplaceSourceRelation};
 
@@ -141,10 +142,11 @@ pub struct MarketplaceDeclarationError {
 pub struct GovernanceRecoveryReport {
     /// **marketplace clone 树存在（可达）故已尝试重挂**的启用 plugin id（`<plugin>@<mp>`）/ attempted plugins。
     ///
-    /// ⚠️ 语义为「**clone 可达 + 已尝试 stage**」，**非**「保证注册了 skill」：成功判定以 clone 树存在为代理
-    /// （[`stage_marketplace_skills`] 失败降级吞错）。clone 存在但 manifest 损坏 / 条目非法时，pid 仍计入此处、
-    /// 但 [`restored_skills`](Self::restored_skills) 可能不含其 skill。**`restored_skills` 才是已注册 skill 的
-    /// 权威清单**（亦含合法但无 SKILL.md、仅带 bundled server 的 plugin → 不在 restored_skills 但在此）。
+    /// #325 六次复审 🟡7：recovery 使用结构化 stage 结果——**路径守卫拒绝 / clone 失败 / 清单不可读
+    /// 均 fail-closed**（回滚本次 registry 快照、计入 [`failed_marketplaces`](Self::failed_marketplaces)、
+    /// 不报 restored）。仅健康 stage（clone 可达且清单可读）的 pid 才计入此处；**`restored_skills` 才是
+    /// 已注册 skill 的权威清单**（亦含合法但无 SKILL.md、仅带 bundled server 的 plugin → 不在 restored_skills
+    /// 但在此）。
     pub restored_plugins: Vec<String>,
     /// 本次重新注册的全部 marketplace SKILL 名（**已注册 skill 的权威清单**）/ all SKILL names re-registered。
     pub restored_skills: Vec<String>,
@@ -298,7 +300,7 @@ pub fn plugin_enabled_origin(
 /// 从 ledger 重挂**已装且启用**的 marketplace plugin skills（additive、离线优先、降级）/ Restage skills。
 ///
 /// 读 `installed_plugins.json`（哪些 plugin 已装）+ `known_marketplaces.json`（marketplace git 源）；按
-/// marketplace 分组启用 plugin，逐 marketplace 经 [`stage_marketplace_skills`]（`refresh = false`、
+/// marketplace 分组启用 plugin，逐 marketplace 经 [`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills)（`refresh = false`、
 /// `plugin_filter = 启用 plugin 名`、`recorder = None` 不改账本）重挂。enabled 门控见模块文档。
 ///
 /// **声明面换源检测（#295，§5.14）**：`declared` 中的 `extraKnownMarketplaces` 与 `known_marketplaces`
@@ -393,7 +395,8 @@ pub async fn recover_marketplace_skills(
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let names = stage_marketplace_skills(
+        let snapshot = registry.clone();
+        let staged = stage_marketplace_skills_checked(
             marketplace,
             &record.source,
             registry,
@@ -408,6 +411,19 @@ pub async fn recover_marketplace_skills(
             },
         )
         .await;
+        // #325 五次复审 🟡7：stage 守卫拒绝 / clone 失败 / 清单不可读必须 fail-closed——不得把空
+        // 返回当健康上报 restored（不写账本/意图，recovery 报告 failed）；回滚部分注册。
+        if let Some(failure) = &staged.failure {
+            *registry = snapshot;
+            tracing::error!(
+                marketplace = %marketplace,
+                error = %failure,
+                "recover: marketplace staging guard/precondition failed; skipping (fail-closed)"
+            );
+            report.failed_marketplaces.push(marketplace.clone());
+            continue;
+        }
+        let names = staged.registered;
 
         // 降级判定（对齐 reconcile）：stage 吞错降级 → clone 树仍缺失即视为失败（源不可达 / 缺失且 clone 失败）。
         if !marketplace_skill_dir(home, marketplace, &[]).exists() {
@@ -489,6 +505,15 @@ pub fn collect_enabled_bundled_servers(
             let Some(install_path) = rec.install_path.as_deref().filter(|s| !s.is_empty()) else {
                 continue;
             };
+            // #325 五次复审 🔴4：账本 installPath 读取前先过路径边界守卫（symlink/越界 → 拒绝读取
+            // 盘外 bundled server 配置）。
+            if !dir_resolves_within(Path::new(install_path), home) {
+                tracing::warn!(
+                    plugin = %pid,
+                    "recover: installPath escapes SKILL Home or is symlink; skipping bundled servers"
+                );
+                continue;
+            }
             match load_bundled_servers(Path::new(install_path)) {
                 Ok(servers) => {
                     for cfg in servers {
@@ -1708,9 +1733,9 @@ mod tests {
         root.to_path_buf()
     }
 
-    // ---- 🟡7：clone 存在但 manifest 损坏 → pid 计入 restored_plugins 但 restored_skills 空（钉记文档语义）----
+    // ---- 六次复审 🟡7：clone 存在但 manifest 损坏 → fail-closed（failed_marketplaces，不报 restored）----
     #[tokio::test]
-    async fn recover_present_clone_broken_manifest_overcounts_plugins() {
+    async fn recover_present_clone_broken_manifest_fails_closed_325() {
         let tmp = TempDir::new().unwrap();
         let (home, _src) = setup_installed(&tmp).await;
         // 损坏 clone 的 marketplace.json（保留 clone 树存在）。
@@ -1722,13 +1747,17 @@ mod tests {
         let report =
             recover_marketplace_skills(&mut fresh, &home, None, &declared_enabled(&["audit@acme"]))
                 .await;
-        // clone 树存在 → 不算 failed；pid 计入 restored_plugins；但无 skill 注册。
-        assert_eq!(report.restored_plugins, vec!["audit@acme".to_string()]);
-        assert!(report.failed_marketplaces.is_empty(), "clone 存在不算降级");
         assert!(
-            report.restored_skills.is_empty(),
-            "manifest 损坏 → 无 skill 注册（restored_skills 才是权威）"
+            report.restored_plugins.is_empty(),
+            "manifest 损坏必须 fail-closed，不报 restored_plugins: {report:?}"
         );
+        assert_eq!(
+            report.failed_marketplaces,
+            vec!["acme".to_string()],
+            "manifest 损坏归 failed_marketplaces: {report:?}"
+        );
+        assert!(report.restored_skills.is_empty());
+        assert!(fresh.all_refs().is_empty());
     }
 
     // ---- 🟡8a：显式 enabledPlugins=true → 恢复（三态之 true）----------------------
@@ -1770,9 +1799,9 @@ mod tests {
         let home = tmp.path().join("home");
         fs::create_dir_all(&home).unwrap();
 
-        let good = plugin_root_with_server(&tmp.path().join("good"), "good-mcp");
+        let good = plugin_root_with_server(&home.join("good"), "good-mcp");
         // 损坏 bundled JSON：mcp-servers/bad.json 非法。
-        let bad = tmp.path().join("bad");
+        let bad = home.join("bad");
         fs::create_dir_all(bad.join("mcp-servers")).unwrap();
         fs::write(bad.join("mcp-servers/bad.json"), b"{ not json").unwrap();
 
@@ -1800,10 +1829,10 @@ mod tests {
         let home = tmp.path().join("home");
         fs::create_dir_all(&home).unwrap();
         // 本地-only pid（无 '@'）虽带 bundled server，亦不采集——非 marketplace plugin，归属不涉及。
-        let local = plugin_root_with_server(&tmp.path().join("local"), "local-mcp");
+        let local = plugin_root_with_server(&home.join("local"), "local-mcp");
         seed_install_record(&home, "local-only", Some(&local));
         // 对照：正常 marketplace pid 仍采集。
-        let good = plugin_root_with_server(&tmp.path().join("good"), "good-mcp");
+        let good = plugin_root_with_server(&home.join("good"), "good-mcp");
         seed_install_record(&home, "good@acme", Some(&good));
 
         let servers =
@@ -1828,8 +1857,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         fs::create_dir_all(&home).unwrap();
-        let a = plugin_root_with_server(&tmp.path().join("a"), "shared-mcp");
-        let b = plugin_root_with_server(&tmp.path().join("b"), "shared-mcp");
+        let a = plugin_root_with_server(&home.join("a"), "shared-mcp");
+        let b = plugin_root_with_server(&home.join("b"), "shared-mcp");
         seed_install_record(&home, "a@acme", Some(&a));
         seed_install_record(&home, "b@acme", Some(&b));
 
@@ -1862,8 +1891,8 @@ mod tests {
         let home = tmp.path().join("home");
         fs::create_dir_all(&home).unwrap();
         // 同 display 名 "shared"，两 plugin 根不同 ⇒ 文件名不碰撞；显式异 bundle_id ⇒ 两个不同身份的 server。
-        let a = plugin_root_with_server_bid(&tmp.path().join("a"), "shared", Some("shared-a"));
-        let b = plugin_root_with_server_bid(&tmp.path().join("b"), "shared", Some("shared-b"));
+        let a = plugin_root_with_server_bid(&home.join("a"), "shared", Some("shared-a"));
+        let b = plugin_root_with_server_bid(&home.join("b"), "shared", Some("shared-b"));
         seed_install_record(&home, "a@acme", Some(&a));
         seed_install_record(&home, "b@acme", Some(&b));
 
@@ -1981,5 +2010,37 @@ mod tests {
         );
         assert_eq!(report.skipped_disabled, vec!["audit@acme".to_string()]);
         assert!(fresh.resolve("audit:code-review").is_none());
+    }
+
+    /// #325 五次复审 🟡7/🔴4：home/marketplace 为逃逸 symlink → stage 守卫拒绝结构化 failure →
+    /// recovery fail-closed：不报 restored_plugins/skills，marketplace 入 failed，盘外树不动。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_marketplace_skills_symlink_home_fails_closed_325() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let (home, _src) = setup_installed(&tmp).await;
+        let outside = tmp.path().join("outside-marketplace");
+        fs::rename(home.join("marketplace"), &outside).unwrap();
+        symlink(&outside, home.join("marketplace")).unwrap();
+
+        let mut fresh = SkillRegistry::new();
+        let declared = declared_enabled(&["audit@acme"]);
+        let report = recover_marketplace_skills(&mut fresh, &home, None, &declared).await;
+        assert!(
+            report.restored_plugins.is_empty(),
+            "守卫拒绝不得报告 restored_plugins: {report:?}"
+        );
+        assert!(
+            report.restored_skills.is_empty(),
+            "守卫拒绝不得报告 restored_skills: {report:?}"
+        );
+        assert_eq!(
+            report.failed_marketplaces,
+            vec!["acme".to_string()],
+            "marketplace 必须计入 failed: {report:?}"
+        );
+        assert!(fresh.all_refs().is_empty(), "不得注册盘外 SKILL");
+        assert!(outside.join("acme").exists(), "盘外 clone 不得被改动");
     }
 }

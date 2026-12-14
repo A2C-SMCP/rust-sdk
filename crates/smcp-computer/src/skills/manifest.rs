@@ -26,6 +26,7 @@ use serde_json::{Map, Value};
 use smcp::utils::path::{is_within, normalize_lexical};
 
 use crate::mcp_clients::model::MCPServerConfig;
+use crate::skills::path_guard::path_walk_within_root;
 use crate::skills::sources::DEFAULT_PLUGIN_ROOT;
 
 // manifest 布局常量（marketplace-v1 §2.1/§3.1 + mcp-servers §1）/ manifest layout constants。
@@ -117,6 +118,57 @@ pub fn parse_marketplace_manifest(text: &str) -> Result<Map<String, Value>, Plug
     }
 }
 
+/// 读取 marketplace 清单的失败分类（#325 七次复审 🟡15）：路径不安全 / 缺失 / 内容不可读分离，
+/// 供 refresh 区分路径/结构失败与内容损坏，同时保持公开 [`read_marketplace_manifest`] 签名不变。
+#[derive(Debug)]
+pub(crate) enum MarketplaceManifestReadError {
+    /// manifest（或其祖先 `.tfrobot-plugin`）为 symlink/逃逸 → 路径守卫拒绝。
+    PathUnsafe(PluginManifestError),
+    /// 文件缺失。
+    Missing(PluginManifestError),
+    /// 存在但读取/JSON 解析失败（内容损坏）。
+    Unreadable(PluginManifestError),
+}
+
+impl MarketplaceManifestReadError {
+    pub(crate) fn into_error(self) -> PluginManifestError {
+        match self {
+            Self::PathUnsafe(e) | Self::Missing(e) | Self::Unreadable(e) => e,
+        }
+    }
+}
+
+/// 读 `<catalog>/.tfrobot-plugin/marketplace.json`（分类版本；crate 内部消费方）。
+pub(crate) fn read_marketplace_manifest_classified(
+    catalog_dir: &Path,
+) -> Result<Map<String, Value>, MarketplaceManifestReadError> {
+    let path = catalog_dir
+        .join(MARKETPLACE_MANIFEST_DIR)
+        .join(MARKETPLACE_MANIFEST);
+    // #325 六次复审 🔴3：catalog 内被消费路径统一 no-follow 校验（`.tfrobot-plugin` / manifest 为 symlink
+    // 或逃逸 → 拒绝，不读盘外文件）。
+    path_walk_within_root(&path, catalog_dir, false, true).map_err(|e| {
+        MarketplaceManifestReadError::PathUnsafe(PluginManifestError::new(format!(
+            "marketplace manifest path is unsafe (symlink or escape): {e}"
+        )))
+    })?;
+    if !path.is_file() {
+        return Err(MarketplaceManifestReadError::Missing(
+            PluginManifestError::new(format!(
+                "marketplace manifest not found: {}",
+                path.display()
+            )),
+        ));
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        MarketplaceManifestReadError::Unreadable(PluginManifestError::new(format!(
+            "marketplace manifest unreadable/invalid at {}: {e}",
+            path.display()
+        )))
+    })?;
+    parse_marketplace_manifest(&text).map_err(MarketplaceManifestReadError::Unreadable)
+}
+
 /// 读 `<catalog>/.tfrobot-plugin/marketplace.json`（缺失/损坏 → 抛）/ Read the marketplace manifest。
 ///
 /// # Errors
@@ -124,22 +176,8 @@ pub fn parse_marketplace_manifest(text: &str) -> Result<Map<String, Value>, Plug
 pub fn read_marketplace_manifest(
     catalog_dir: &Path,
 ) -> Result<Map<String, Value>, PluginManifestError> {
-    let path = catalog_dir
-        .join(MARKETPLACE_MANIFEST_DIR)
-        .join(MARKETPLACE_MANIFEST);
-    if !path.is_file() {
-        return Err(PluginManifestError::new(format!(
-            "marketplace manifest not found: {}",
-            path.display()
-        )));
-    }
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        PluginManifestError::new(format!(
-            "marketplace manifest unreadable/invalid at {}: {e}",
-            path.display()
-        ))
-    })?;
-    parse_marketplace_manifest(&text)
+    read_marketplace_manifest_classified(catalog_dir)
+        .map_err(MarketplaceManifestReadError::into_error)
 }
 
 /// 清单顶层 `name` 校验失败（结构化，便于上层区分缺失/非法）/ Manifest name validation errors.
@@ -207,18 +245,39 @@ pub fn plugin_root_base(manifest: &Map<String, Value>) -> String {
 }
 
 // ── plugin.json（plugin 级，仅元数据）/ plugin-level metadata ──────────────────
-/// 读 `<plugin>/.tfrobot-plugin/plugin.json`（best-effort，缺失/损坏 → 空 map）/ Read plugin.json best-effort。
-pub fn read_plugin_metadata(plugin_root: &Path) -> Map<String, Value> {
+/// 读 `<plugin>/.tfrobot-plugin/plugin.json` 的**路径安全**版本（#325 六次复审 🔴3）。
+///
+/// 路径守卫失败（symlink/逃逸）→ `Err`（调用方必须拒绝该 plugin，不得继续读取盘外元数据）；
+/// 缺失 → `Ok(empty)`；存在但损坏 → 保留既有 best-effort 语义（WARN + 空 map）。
+pub(crate) fn read_plugin_metadata_checked(
+    plugin_root: &Path,
+) -> Result<Map<String, Value>, PluginManifestError> {
     let path = plugin_root
         .join(MARKETPLACE_MANIFEST_DIR)
         .join(PLUGIN_MANIFEST);
+    path_walk_within_root(&path, plugin_root, false, true).map_err(|e| {
+        PluginManifestError::new(format!(
+            "plugin manifest path is unsafe (symlink or escape): {e}"
+        ))
+    })?;
     if !path.is_file() {
-        return Map::new();
+        return Ok(Map::new());
     }
     match read_json_object(&path, "plugin manifest") {
-        Ok(m) => m,
+        Ok(m) => Ok(m),
         Err(e) => {
             tracing::warn!(error = %e, "plugin manifest ignored");
+            Ok(Map::new())
+        }
+    }
+}
+
+/// 读 `<plugin>/.tfrobot-plugin/plugin.json`（best-effort，缺失/损坏 → 空 map）/ Read plugin.json best-effort。
+pub fn read_plugin_metadata(plugin_root: &Path) -> Map<String, Value> {
+    match read_plugin_metadata_checked(plugin_root) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(error = %e, "plugin manifest path unsafe; ignored");
             Map::new()
         }
     }
@@ -303,14 +362,14 @@ fn as_str_path_list(value: Option<&Value>) -> Vec<String> {
 
 /// 解析 `skills` 组件路径覆写为**容器目录**列表（§4.3，追加进约定 `skills/` 之外）/ Resolve skills override dirs。
 ///
-/// 源 = `entry.skills`（恒取）+ `plugin_manifest.skills`（仅 strict=true）。每项相对 `plugin_root` 解析后
-/// `is_within` 防穿越（越界记 ERROR 跳过、**不**抛），非目录记 WARNING 跳过；按解析后路径去重保序。
-pub fn resolve_skill_override_dirs(
+/// #325 六次复审 🔴3：可失败版本。越界 / 任何 symlink 组件 → `Err`（调用方拒绝，不读盘外）；
+/// 非目录（缺失）保留既有 WARNING 跳过语义；按解析后路径去重保序。
+pub(crate) fn resolve_skill_override_dirs_checked(
     entry: &Map<String, Value>,
     plugin_manifest: &Map<String, Value>,
     plugin_root: &Path,
     strict: bool,
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>, PluginManifestError> {
     let mut raw = as_str_path_list(entry.get("skills"));
     if strict {
         raw.extend(as_str_path_list(plugin_manifest.get("skills")));
@@ -322,47 +381,113 @@ pub fn resolve_skill_override_dirs(
     for rel in raw {
         let cand = normalize_lexical(&plugin_root.join(&rel));
         if !is_within(&cand, &plugin_root_norm) {
-            tracing::error!(rel = %rel, plugin_root = %plugin_root.display(),
-                "skills override path escapes plugin root, skipped");
-            continue;
+            return Err(PluginManifestError::new(
+                "skills override path escapes plugin root",
+            ));
         }
         if seen.contains(&cand) {
             continue;
         }
+        path_walk_within_root(&cand, plugin_root, false, false).map_err(|e| {
+            PluginManifestError::new(format!(
+                "skills override path is unsafe (symlink or escape): {e}"
+            ))
+        })?;
         if !cand.is_dir() {
-            tracing::warn!(rel = %rel, path = %cand.display(),
-                "skills override path is not a directory, skipped");
+            tracing::warn!("skills override path is not a directory, skipped");
             continue;
         }
         seen.insert(cand.clone());
         out.push(cand);
     }
-    out
+    Ok(out)
+}
+
+/// 解析 `skills` 组件路径覆写为**容器目录**列表（公开兼容 wrapper；不安全项 → 空列表）。
+pub fn resolve_skill_override_dirs(
+    entry: &Map<String, Value>,
+    plugin_manifest: &Map<String, Value>,
+    plugin_root: &Path,
+    strict: bool,
+) -> Vec<PathBuf> {
+    match resolve_skill_override_dirs_checked(entry, plugin_manifest, plugin_root, strict) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, "skills override path rejected, skipped");
+            Vec::new()
+        }
+    }
 }
 
 // ── mcp-servers/<n>.json（plugin 携带 MCP server，文件式）/ bundled MCP server files ──────────
+/// 列 `<plugin>/mcp-servers/*.json` 的**路径安全**版本（#325 六次复审 🔴3）。
+///
+/// 拒绝 `mcp-servers` 目录或任一 json/条目为 symlink/逃逸；缺失/非目录 → 空。
+pub(crate) fn enumerate_bundled_server_files_checked(
+    plugin_root: &Path,
+) -> Result<Vec<PathBuf>, PluginManifestError> {
+    match std::fs::symlink_metadata(plugin_root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(PluginManifestError::new(format!(
+                "plugin root unreadable: {e}"
+            )))
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(PluginManifestError::new(
+                "plugin root is a symlink (refused)",
+            ))
+        }
+        Ok(meta) if !meta.is_dir() => return Ok(Vec::new()),
+        Ok(_) => {}
+    }
+    let dir = plugin_root.join(MCP_SERVERS_SUBDIR);
+    path_walk_within_root(&dir, plugin_root, false, false).map_err(|e| {
+        PluginManifestError::new(format!(
+            "bundled server directory is unsafe (symlink or escape): {e}"
+        ))
+    })?;
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let rd = std::fs::read_dir(&dir)
+        .map_err(|e| PluginManifestError::new(format!("bundled server dir unreadable: {e}")))?;
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in rd.filter_map(Result::ok) {
+        let p = entry.path();
+        let meta = std::fs::symlink_metadata(&p).map_err(|e| {
+            PluginManifestError::new(format!("bundled server entry stat failed: {e}"))
+        })?;
+        path_walk_within_root(&p, plugin_root, false, true).map_err(|e| {
+            PluginManifestError::new(format!(
+                "bundled server entry is unsafe (symlink or escape): {e}"
+            ))
+        })?;
+        if !meta.is_file() {
+            continue;
+        }
+        if p.extension().and_then(|x| x.to_str()) == Some("json")
+            && p.file_name().and_then(|n| n.to_str()) != Some(MCP_INPUTS_FILENAME)
+        {
+            files.push(p);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
 /// 列 `<plugin>/mcp-servers/*.json`（一级，排除 `inputs.json`，排序）/ List bundled server files。
 ///
-/// 无 `mcp-servers/` 目录 → 空（plugin 不携带 MCP server，合法）。
+/// 无 `mcp-servers/` 目录 → 空（plugin 不携带 MCP server，合法）；不安全路径 → 记 ERROR 返回空
+/// （内部消费方使用 checked 版本以 fail-closed）。
 pub fn enumerate_bundled_server_files(plugin_root: &Path) -> Vec<PathBuf> {
-    let dir = plugin_root.join(MCP_SERVERS_SUBDIR);
-    if !dir.is_dir() {
-        return Vec::new();
+    match enumerate_bundled_server_files_checked(plugin_root) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, "bundled server enumeration rejected");
+            Vec::new()
+        }
     }
-    let mut files: Vec<PathBuf> = match std::fs::read_dir(&dir) {
-        Ok(rd) => rd
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension().and_then(|x| x.to_str()) == Some("json")
-                    && p.file_name().and_then(|n| n.to_str()) != Some(MCP_INPUTS_FILENAME)
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    files.sort();
-    files
 }
 
 /// 解析单个 `mcp-servers/<name>.json` → 校验后的 [`MCPServerConfig`] / Parse one bundled server file。
@@ -384,6 +509,11 @@ pub fn enumerate_bundled_server_files(plugin_root: &Path) -> Vec<PathBuf> {
 /// # Errors
 /// 解析/校验失败（含畸形 `bundle_id`）或文件名 stem 与 `name` 不一致 → [`PluginManifestError`]。
 pub fn parse_bundled_server(path: &Path) -> Result<MCPServerConfig, PluginManifestError> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(PluginManifestError::new(
+            "bundled MCP server path is a symlink (refused)",
+        ));
+    }
     let data = read_json_object(path, "bundled MCP server")?;
     let cfg: MCPServerConfig = serde_json::from_value(Value::Object(data)).map_err(|e| {
         PluginManifestError::new(format!(
@@ -414,7 +544,7 @@ pub fn parse_bundled_server(path: &Path) -> Result<MCPServerConfig, PluginManife
 pub fn load_bundled_servers(
     plugin_root: &Path,
 ) -> Result<Vec<MCPServerConfig>, PluginManifestError> {
-    enumerate_bundled_server_files(plugin_root)
+    enumerate_bundled_server_files_checked(plugin_root)?
         .iter()
         .map(|p| parse_bundled_server(p))
         .collect()

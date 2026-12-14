@@ -26,6 +26,7 @@ pub mod frontmatter;
 pub mod home;
 pub mod manifest;
 pub mod naming;
+pub(crate) mod path_guard;
 pub mod refresh;
 pub mod registry;
 pub mod resource;

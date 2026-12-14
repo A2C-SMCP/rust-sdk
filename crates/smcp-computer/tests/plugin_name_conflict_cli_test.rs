@@ -136,7 +136,7 @@ fn plugin_enable_duplicate_installed_plugin_reports_plugin_name_conflict() {
     let skill_home = dir.path().join("skill-home");
     fs::create_dir_all(&skill_home).unwrap();
     seed_intent(&skill_home, &["alpha@mp-a", "alpha@mp-b"]);
-    let install = dir.path().join("installed-alpha-b");
+    let install = skill_home.join("plugins").join("alpha-b");
     fs::create_dir_all(&install).unwrap();
     seed_ledger(&skill_home, "alpha@mp-b", &install);
     // 有效 prior-true → 失败包装 `EnableFailedRetained`；CLI 剥壳后 error_code 不变。
@@ -169,7 +169,7 @@ fn plugin_enable_prior_true_content_unavailable_reports_retained() {
     let skill_home = dir.path().join("skill-home");
     fs::create_dir_all(&skill_home).unwrap();
     seed_intent(&skill_home, &["gamma@mp"]);
-    let install = dir.path().join("installed-gamma");
+    let install = skill_home.join("plugins").join("gamma");
     fs::create_dir_all(&install).unwrap();
     // 账本声明 figma-mcp，但安装根内没有该 server 文件 → 预检 ContentUnavailable。
     update_installed_plugins(
@@ -215,7 +215,7 @@ fn plugin_enable_prior_true_cwd_project_false_does_not_report_retained() {
     let skill_home = dir.path().join("skill-home");
     fs::create_dir_all(&skill_home).unwrap();
     seed_intent(&skill_home, &["gamma@mp"]);
-    let install = dir.path().join("installed-gamma");
+    let install = skill_home.join("plugins").join("gamma");
     fs::create_dir_all(&install).unwrap();
     update_installed_plugins(
         |f| {
@@ -271,7 +271,7 @@ fn plugin_enable_diagnostic_anchor_uses_record_project_path() {
     fs::create_dir_all(&pa).unwrap();
     fs::create_dir_all(&pb).unwrap();
     seed_intent(&skill_home, &["gamma@mp"]);
-    let install = dir.path().join("installed-gamma");
+    let install = skill_home.join("plugins").join("gamma");
     fs::create_dir_all(&install).unwrap();
     seed_project_ledger(&skill_home, "gamma@mp", &install, &pa);
     let a_settings = pa.join(".tfrobot/settings.json");
@@ -331,7 +331,7 @@ fn plugin_enable_prior_true_flag_only_reports_retained() {
     let skill_home = dir.path().join("skill-home");
     fs::create_dir_all(&skill_home).unwrap();
     seed_intent(&skill_home, &["gamma@mp"]);
-    let install = dir.path().join("installed-gamma");
+    let install = skill_home.join("plugins").join("gamma");
     fs::create_dir_all(&install).unwrap();
     update_installed_plugins(
         |f| {
@@ -386,8 +386,8 @@ fn plugin_enable_prior_true_mcp_conflict_reports_retained() {
     let skill_home = dir.path().join("skill-home");
     fs::create_dir_all(&skill_home).unwrap();
     seed_intent(&skill_home, &["gamma@mp"]);
-    let root_a = dir.path().join("gamma-a");
-    let root_b = dir.path().join("gamma-b");
+    let root_a = skill_home.join("plugins").join("gamma-a");
+    let root_b = skill_home.join("plugins").join("gamma-b");
     write_server(&root_a, "node");
     write_server(&root_b, "npx");
     update_installed_plugins(

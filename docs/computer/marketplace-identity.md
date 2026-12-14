@@ -52,9 +52,19 @@ marketplace add <git-url> [--name <expected>] [--trust] [--auto-update] [--no-cl
   既有 `<plugin>@<old-name>` 引用不被静默重写。CLI 报 `rejected` + 诊断；reconcile 归 `failed` 并输出
   `reason=marketplace_manifest_name_changed` / `_name_missing` / `_name_invalid`；install 返回
   `PluginInstallError::Staging` 并输出同一 `reason` 日志（发生在任何物化之前）。
-- **清单存在但不可读 / 损坏** → 同样在提交前拒绝、旧内容保留；CLI 的行状态为 `unchanged` + 诊断
-  （`manifest_unreadable`，不是 `rejected`）；reconcile 归 `failed`（`_manifest_unreadable`）；install 返回
-  `Staging`。
+- **清单路径不安全**（`.tfrobot-plugin` 或 `marketplace.json` 为 symlink / 逃逸）→ 提交前拒绝、旧内容
+  保留；CLI 的行状态为 `failed` + 诊断 `manifest_path_unsafe`（独立于 `rejected` / `unchanged`）；
+  reconcile 归 `failed`（reason `marketplace_manifest_unreadable`）；install 返回 `Staging`（零变更）。
+- **清单结构非法**（`plugins` 缺失或非数组）→ 提交前拒绝、旧内容保留；CLI 的行状态为 `rejected` + 诊断
+  `manifest_structure_invalid`；reconcile 归 `failed`（reason `marketplace_manifest_unreadable`）；install
+  返回 `Staging`（零变更）。
+- **清单存在但内容损坏 / 不可读**（非路径/结构错误）→ 同样在提交前拒绝、旧内容保留；CLI 的行状态为
+  `unchanged` + 诊断 `manifest_unreadable`（不是 `rejected`）；reconcile 归 `failed`
+  （`_manifest_unreadable`）；install 返回 `Staging`。
+
+> API 说明（v0.5.3）：`RefreshDiagnosticCode` 已标记 `#[non_exhaustive]`，并新增
+> `ManifestPathUnsafe`（`manifest_path_unsafe`）/ `ManifestStructureInvalid`（`manifest_structure_invalid`）；
+> 下游穷举 `match` 需保留通配分支。
 - legacy（无 `manifestNameBaseline`）首次成功 refresh → 记录基线（来料清单名）并保留旧名，给 advisory；
   之后再次改名才拒绝。**三个入口都会钉基线**（CLI/reconcile 经 recorder，install 预校验路径显式回写）。
 - 工作树清单同样受校验，但**本地不合法不等于永久失败**：上游来料合法时经 staged swap 强制替换工作树
@@ -73,6 +83,8 @@ marketplace add <git-url> [--name <expected>] [--trust] [--auto-update] [--no-cl
 | 同一仓库重复 add | 幂等成功，无第二份注册 |
 | 同一仓库换个写法（ssh vs https）再 add | fail-closed 拒绝（无法证明同源） |
 | 上游把清单 name 改成 `team-tools-v2` 后 `marketplace refresh` | `rejected`，旧名与旧内容保留 |
+| 上游把 `.tfrobot-plugin` 换成 symlink 后 `marketplace refresh` | `failed` + `manifest_path_unsafe`，旧名与旧内容保留 |
+| 上游把 `plugins` 改成非数组后 `marketplace refresh` | `rejected` + `manifest_structure_invalid`，旧名与旧内容保留 |
 | 上游改名后 reconcile 的 `autoUpdate` / clone 缺失重克隆 | 归 `failed` + `reason=marketplace_manifest_name_changed`，旧内容/能力保留 |
 | 上游改名后 `install_plugin{refresh:true}` | `Staging` 错误，零变更（不改 catalog / 外部 plugin clone / registry / 账本） |
 | legacy 注册（旧名 `plugins`）首次任意 refresh | 记录基线 `team-tools`，仍以 `plugins` 注册 |
