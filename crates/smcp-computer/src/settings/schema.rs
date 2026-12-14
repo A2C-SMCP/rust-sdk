@@ -326,6 +326,13 @@ pub(crate) fn split_enabled_plugin_key(key: &str) -> Option<(&str, &str)> {
     key.split_once('@')
 }
 
+/// 非法 plugin id 的统一错误文案（installer / CLI handler / REPL 共用，#326）。
+pub(crate) fn invalid_plugin_id_message(plugin_id: &str) -> String {
+    format!(
+        "invalid plugin id {plugin_id:?} (expect '<plugin>@<marketplace>', strict kebab, each ≤64)"
+    )
+}
+
 /// 合并 `enabledPlugins` map 是否显式启用某合法 plugin id（absent / false / 非法 key → false）。
 pub(crate) fn is_plugin_enabled_in(
     enabled_plugins: Option<&Map<String, Value>>,
@@ -992,7 +999,19 @@ mod tests {
     #[test]
     fn test_enabled_plugin_key_helpers_and_intersections_326() {
         // 非法 key 表驱动：helper 一律拒绝（split None / 不启用 / 不归属）。
-        for invalid in ["foo", "foo@", "@mp", "Bad_Name@mp", "a@b@c", "foo@Bad", ""] {
+        let too_long_plugin = format!("{}@mp", "a".repeat(65));
+        let too_long_mp = format!("alpha@{}", "m".repeat(65));
+        for invalid in [
+            "foo",
+            "foo@",
+            "@mp",
+            "Bad_Name@mp",
+            "a@b@c",
+            "foo@Bad",
+            "",
+            too_long_plugin.as_str(),
+            too_long_mp.as_str(),
+        ] {
             assert!(
                 split_enabled_plugin_key(invalid).is_none(),
                 "invalid key: {invalid:?}"

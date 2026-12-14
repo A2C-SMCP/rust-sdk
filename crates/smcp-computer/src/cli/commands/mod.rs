@@ -185,23 +185,17 @@ pub(crate) fn enabled_plugins_map_from_settings(
     }
 }
 
-/// 五层合并视图的 `enabledPlugins` 映射（显式传 flag 路径；#326）。
-pub(crate) fn enabled_plugins_view_with_flag(
-    cwd: Option<&Path>,
-    env: Option<&EnvMap>,
-    flag_path: Option<&Path>,
-) -> Map<String, Value> {
-    enabled_plugins_map_from_settings(&resolved_settings(cwd, env, flag_path))
-}
-
 /// 解析 enabledPlugins 并把校验错误格式化为可展示诊断（#326：plugin/skill CLI 视图共用，避免静默吞错）。
+///
+/// #326 复审：只调用一次 [`resolved_settings_with_errors`]，enabled 视图与诊断来自同一份解析结果
+/// （禁止先 view 再 errors 二次解析）。
 pub(crate) fn enabled_plugins_with_diagnostics(
     cwd: Option<&Path>,
     env: Option<&EnvMap>,
     flag_path: Option<&Path>,
 ) -> (Map<String, Value>, Vec<String>) {
-    let enabled = enabled_plugins_view_with_flag(cwd, env, flag_path);
     let resolved = resolved_settings_with_errors(cwd, env, flag_path);
+    let enabled = enabled_plugins_map_from_settings(&resolved.settings);
     let diagnostics = format_settings_errors(&resolved.errors);
     (enabled, diagnostics)
 }

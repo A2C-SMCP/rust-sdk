@@ -79,8 +79,9 @@ use crate::skills::manifest::{
 use crate::skills::registry::{SkillRegistry, SkillSourceConflict};
 use crate::skills::staging::{
     dir_resolves_within, has_projectable_skill, locate_plugin_root_tx, plugin_skill_container_dirs,
-    refresh_marketplace_working_copy, stage_marketplace_skills_checked, ExternalPluginTx,
-    MarketplaceStageOptions, MarketplaceWorkingCopy, SkillStagingError, DEFAULT_GIT_TIMEOUT,
+    refresh_marketplace_clone, refresh_marketplace_working_copy, stage_marketplace_skills_checked,
+    ExternalPluginTx, MarketplaceStageOptions, MarketplaceWorkingCopy, SkillStagingError,
+    DEFAULT_GIT_TIMEOUT,
 };
 
 // ---------------------------------------------------------------------------
@@ -412,9 +413,9 @@ pub struct DisableOptions<'a> {
 /// `<plugin>@<marketplace>` → `(plugin, marketplace)`；非法 key → [`PluginInstallError::Precondition`]。
 fn split_plugin_id(plugin_id: &str) -> Result<(String, String), PluginInstallError> {
     let Some((plugin, marketplace)) = split_enabled_plugin_key(plugin_id) else {
-        return Err(PluginInstallError::Precondition(format!(
-            "invalid plugin id {plugin_id:?} (expect '<plugin>@<marketplace>', strict kebab, each ≤64)"
-        )));
+        return Err(PluginInstallError::Precondition(
+            crate::settings::schema::invalid_plugin_id_message(plugin_id),
+        ));
     };
     Ok((plugin.to_string(), marketplace.to_string()))
 }
@@ -1084,6 +1085,96 @@ fn resolve_marketplace_source(
     })
 }
 
+/// 共享「目标 marketplace catalog 缺失时物化」helper（#326）：install/enable/recovery 同源，不再由 CLI
+/// 私有 `rebuild_registry` 兜底。
+///
+/// - catalog 已存在（且路径守卫通过）→ no-op（不触网）。
+/// - 缺失 → 经 **guarded** [`refresh_marketplace_clone`] 物化 catalog（`plugin_filter` 空集只 clone 不注册 SKILL）。
+/// - baseline / §5.14 来料清单名校验与 staged swap 复用 guarded 路径；`recorder=None` 不写 known/ledger/intent/settings。
+/// - 任何失败（离线 / 清单改名 / 路径守卫 / 未添加）→ 可见错误上抛，绝不降级为 tracing-only 或静默成功。
+async fn ensure_marketplace_catalog_present_with_resolved(
+    marketplace: &str,
+    resolved: &ResolvedMarketplaceSource,
+    home: &Path,
+    env: Option<&EnvMap>,
+    timeout: Duration,
+) -> Result<(), PluginInstallError> {
+    let catalog_dir = marketplace_skill_dir(home, marketplace, &[]);
+    if !dir_resolves_within(&catalog_dir, home) {
+        tracing::error!(
+            marketplace = %marketplace,
+            "catalog ensure: catalog path escapes SKILL Home or is symlink; refusing"
+        );
+        return Err(PluginInstallError::Precondition(format!(
+            "marketplace {marketplace:?} catalog escapes SKILL Home or is symlink"
+        )));
+    }
+    if catalog_dir.is_dir() {
+        return Ok(());
+    }
+    let empty_filter: HashSet<String> = HashSet::new();
+    let mut scratch = SkillRegistry::new();
+    let outcome = refresh_marketplace_clone(
+        marketplace,
+        &resolved.source,
+        &mut scratch,
+        home,
+        resolved.manifest_name_baseline.as_deref(),
+        false,
+        timeout,
+        env,
+        None,
+        Some(&empty_filter),
+        false,
+    )
+    .await;
+    if let Some(failure) = outcome.failure {
+        tracing::error!(
+            marketplace = %marketplace,
+            error = %failure,
+            "catalog ensure: guarded marketplace clone/refresh failed"
+        );
+        return Err(PluginInstallError::Staging(SkillStagingError(format!(
+            "marketplace {marketplace:?} catalog ensure failed: {failure}"
+        ))));
+    }
+    if !catalog_dir.is_dir() || !dir_resolves_within(&catalog_dir, home) {
+        tracing::error!(
+            marketplace = %marketplace,
+            "catalog ensure: catalog missing after guarded materialize"
+        );
+        return Err(PluginInstallError::Precondition(format!(
+            "marketplace {marketplace:?} catalog missing after ensure"
+        )));
+    }
+    Ok(())
+}
+
+/// 解析 known source + 共享 catalog ensure（调用方尚未解析 source 时使用）。
+async fn ensure_marketplace_catalog_present(
+    marketplace: &str,
+    home: &Path,
+    env: Option<&EnvMap>,
+    timeout: Duration,
+) -> Result<(), PluginInstallError> {
+    let catalog_dir = marketplace_skill_dir(home, marketplace, &[]);
+    if !dir_resolves_within(&catalog_dir, home) {
+        tracing::error!(
+            marketplace = %marketplace,
+            "catalog ensure: catalog path escapes SKILL Home or is symlink; refusing"
+        );
+        return Err(PluginInstallError::Precondition(format!(
+            "marketplace {marketplace:?} catalog escapes SKILL Home or is symlink"
+        )));
+    }
+    if catalog_dir.is_dir() {
+        return Ok(());
+    }
+    let resolved = resolve_marketplace_source(marketplace, home, env)?;
+    ensure_marketplace_catalog_present_with_resolved(marketplace, &resolved, home, env, timeout)
+        .await
+}
+
 /// bundled server 依赖模型预检（#139/D3，§7.2/§10.6）/ Bundled-server dependency-model precheck。
 ///
 /// **心智转变（D3）**：plugin ↔ MCP server 是**依赖关系**（以 bundle_id 声明），非所有关系。故：
@@ -1176,6 +1267,10 @@ async fn materialize_plugin(
 ) -> Result<MaterializedPlugin, PluginInstallError> {
     let (plugin, marketplace) = split_plugin_id(plugin_id)?;
     let resolved = resolve_marketplace_source(&marketplace, home, env)?;
+    // #326：install / materialize_plugin_record 共享 guarded catalog ensure（缺失 clone 时按 known baseline
+    // 经 `refresh_marketplace_clone` 物化；失败可见、不写 known/ledger/recorder）。
+    ensure_marketplace_catalog_present_with_resolved(&marketplace, &resolved, home, env, timeout)
+        .await?;
     let (source, commit_sha) = (resolved.source, resolved.commit_sha);
 
     let catalog_dir = marketplace_skill_dir(home, &marketplace, &[]);
@@ -2153,6 +2248,18 @@ pub(crate) async fn enable_plugin_with_reclaim(
         return Err(wrap_enable_failure(e, plugin_id, scope, retained));
     }
 
+    // ①' #326：已确认 installed 后再确保目标 marketplace catalog 已物化（缺失 clone 经共享 guarded
+    //    ensure 路径重建；失败 fail-closed、不写 known/ledger/recorder）。未安装不会触达此处（零网络）。
+    if let Err(e) = ensure_marketplace_catalog_present(&marketplace, home, env, timeout).await {
+        let retained = plugin_effectively_enabled(
+            plugin_id,
+            ctx.gate_project_path,
+            ctx.resolved_settings,
+            env,
+        );
+        return Err(wrap_enable_failure(e, plugin_id, scope, retained));
+    }
+
     // ① 内容预检（纯读、零写盘）：∀ 记录安装根存在 ∧ 声明内容可投影；任一记录不可物化 → 整体失败
     //    （#274：不得留 `enabled=true` 空投影，runtime-contract §2.4）。
     //    **预检失败零写**：raw pre-state 未被触碰、registry / hook 均未动——按 §2.4「回滚基线 = 操作前
@@ -2426,7 +2533,9 @@ pub fn migrate_ledger_to_intent_once(
     if store::installed_plugins_intent_path(Some(home), env).exists() {
         return Ok(false);
     }
-    let ledger = load_installed_plugins(Some(home), env).account;
+    // #326：严格只读——损坏账本不得经 loose loader 改名 `.corrupt-*.bak` 后落空 intent 标记（那会
+    // 永久跳过迁移）；损坏 → Err（调用方告警、零写入），修复/可写后下次重试。
+    let ledger = store::load_installed_plugins_strict(Some(home), env)?.account;
     let pids: Vec<String> = ledger.plugins.keys().cloned().collect();
 
     // ① 回填意图（即使账本为空，也落一个空意图文件以标记「迁移已跑」，避免下次 boot 重判）。
@@ -2473,7 +2582,9 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::TempDir;
 
-    use crate::settings::store::{installed_plugins_path, update_known_marketplaces};
+    use crate::settings::store::{
+        installed_plugins_path, known_marketplaces_path, update_known_marketplaces,
+    };
     use crate::skills::staging::{stage_marketplace_skills, stage_marketplace_skills_unguarded};
     use tracing::instrument::WithSubscriber;
 
@@ -9736,5 +9847,408 @@ mod tests {
             .find(|(r, _)| r.name == "alpha:code-review")
             .expect("alpha:code-review registered");
         assert_eq!(skill_ref.description, "v2-current-content");
+    }
+
+    // ── #326 复审：共享 guarded catalog ensure（install/enable/恢复同源）──────────────────────────
+    fn seed_known_entry(
+        home: &Path,
+        env: &EnvMap,
+        name: &str,
+        source: Value,
+        baseline: Option<&str>,
+    ) {
+        let source_for = source;
+        let baseline = baseline.map(str::to_string);
+        let mp = name.to_string();
+        update_known_marketplaces(
+            move |file| {
+                file.account.marketplaces.insert(
+                    mp,
+                    crate::settings::reconciler::KnownMarketplaceEntry {
+                        manifest_name_baseline: baseline,
+                        source: source_for,
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(home),
+            Some(env),
+        )
+        .unwrap();
+    }
+
+    fn setup_known_without_catalog(tmp: &TempDir, baseline: Option<&str>) -> (PathBuf, EnvMap) {
+        let repo = tmp.path().join("repo");
+        let source = build_source_repo_with_servers(&repo, &[]);
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = tmp.path().join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let env: EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            cfg.to_string_lossy().into_owned(),
+        ))
+        .collect();
+        seed_known_entry(&home, &env, "acme", source, baseline);
+        (home, env)
+    }
+
+    #[tokio::test]
+    async fn ensure_catalog_success_uses_guarded_clone_and_writes_no_known_ledger_recorder_326() {
+        let tmp = TempDir::new().unwrap();
+        let (home, env) = setup_known_without_catalog(&tmp, None);
+        let known_before = fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap();
+        let ledger_path = installed_plugins_path(Some(&home), Some(&env));
+        let intent_path =
+            crate::settings::store::installed_plugins_intent_path(Some(&home), Some(&env));
+        assert!(!ledger_path.exists());
+        assert!(!intent_path.exists());
+        assert!(!home.join("marketplace/acme").exists());
+
+        ensure_marketplace_catalog_present("acme", &home, Some(&env), Duration::from_secs(30))
+            .await
+            .expect("guard ensure should clone missing catalog");
+        assert!(
+            home.join("marketplace/acme/.tfrobot-plugin/marketplace.json")
+                .is_file(),
+            "catalog 必须物化就位"
+        );
+        assert_eq!(
+            fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap(),
+            known_before,
+            "ensure 必须不写 known_marketplaces.json（recorder=None；legacy baseline 不被钉住）"
+        );
+        assert!(!ledger_path.exists(), "ensure 不得写 ledger");
+        assert!(!intent_path.exists(), "ensure 不得写 intent");
+    }
+
+    #[tokio::test]
+    async fn ensure_catalog_offline_failure_is_visible_and_zero_write_326() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = tmp.path().join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let env: EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            cfg.to_string_lossy().into_owned(),
+        ))
+        .collect();
+        seed_known_entry(
+            &home,
+            &env,
+            "acme",
+            serde_json::json!({"type": "git", "url": "file:///definitely/missing/t326-repo"}),
+            Some("acme"),
+        );
+        let known_before = fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap();
+        let ledger_path = installed_plugins_path(Some(&home), Some(&env));
+        let intent_path =
+            crate::settings::store::installed_plugins_intent_path(Some(&home), Some(&env));
+
+        let err =
+            ensure_marketplace_catalog_present("acme", &home, Some(&env), Duration::from_secs(10))
+                .await
+                .expect_err("offline clone failure must surface as error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("clone/refresh failed") && msg.contains("acme"),
+            "离线失败错误必须可见: {msg}"
+        );
+        assert!(!home.join("marketplace/acme").exists());
+        assert_eq!(
+            fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap(),
+            known_before,
+            "失败不得写 known"
+        );
+        assert!(!ledger_path.exists(), "失败不得写 ledger");
+        assert!(!intent_path.exists(), "失败不得写 intent");
+    }
+
+    #[tokio::test]
+    async fn ensure_catalog_manifest_name_changed_rejected_and_zero_write_326() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let source = build_source_repo_with_servers(&repo, &[]);
+        let manifest = repo.join(".tfrobot-plugin/marketplace.json");
+        let renamed = fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("\"acme\"", "\"acme-v2\"");
+        fs::write(&manifest, renamed).unwrap();
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "rename"], &repo);
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = tmp.path().join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let env: EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            cfg.to_string_lossy().into_owned(),
+        ))
+        .collect();
+        seed_known_entry(&home, &env, "acme", source, Some("acme"));
+        let known_before = fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap();
+
+        let err =
+            ensure_marketplace_catalog_present("acme", &home, Some(&env), Duration::from_secs(30))
+                .await
+                .expect_err("baseline manifest name change must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("manifest name changed"), "{msg}");
+        assert!(
+            !home.join("marketplace/acme").exists(),
+            "改名拒绝不得留下 clone"
+        );
+        assert_eq!(
+            fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap(),
+            known_before
+        );
+        assert!(!installed_plugins_path(Some(&home), Some(&env)).exists());
+        assert!(
+            !crate::settings::store::installed_plugins_intent_path(Some(&home), Some(&env))
+                .exists()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_catalog_symlink_guard_rejects_and_zero_write_326() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let source = build_source_repo_with_servers(&repo, &[]);
+        let outside = tmp.path().join("outside-home");
+        fs::create_dir_all(outside.join("marketplace")).unwrap();
+        git(
+            &[
+                "clone",
+                "-q",
+                source["url"].as_str().unwrap(),
+                outside.join("marketplace/acme").to_str().unwrap(),
+            ],
+            tmp.path(),
+        );
+        let home = tmp.path().join("home");
+        fs::create_dir_all(home.join("marketplace")).unwrap();
+        symlink(
+            outside.join("marketplace/acme"),
+            home.join("marketplace/acme"),
+        )
+        .unwrap();
+        let cfg = tmp.path().join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let env: EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            cfg.to_string_lossy().into_owned(),
+        ))
+        .collect();
+        seed_known_entry(&home, &env, "acme", source, Some("acme"));
+        let known_before = fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap();
+        let outside_manifest = outside.join("marketplace/acme/.tfrobot-plugin/marketplace.json");
+        let outside_before = fs::read(&outside_manifest).unwrap();
+
+        let err =
+            ensure_marketplace_catalog_present("acme", &home, Some(&env), Duration::from_secs(30))
+                .await
+                .expect_err("symlink catalog must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("escapes SKILL Home or is symlink"), "{msg}");
+        assert_eq!(fs::read(&outside_manifest).unwrap(), outside_before);
+        assert_eq!(
+            fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap(),
+            known_before
+        );
+        assert!(!installed_plugins_path(Some(&home), Some(&env)).exists());
+        assert!(
+            !crate::settings::store::installed_plugins_intent_path(Some(&home), Some(&env))
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_catalog_unknown_marketplace_rejected_without_clone_326() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let env = xdg_only(&tmp);
+        let err =
+            ensure_marketplace_catalog_present("ghost", &home, Some(&env), Duration::from_secs(5))
+                .await
+                .expect_err("unknown marketplace must fail");
+        assert!(
+            matches!(&err, PluginInstallError::Precondition(msg) if msg.contains("not added")),
+            "{err:?}"
+        );
+        assert!(!home.join("marketplace/ghost").exists());
+        assert!(!installed_plugins_path(Some(&home), Some(&env)).exists());
+        assert!(
+            !crate::settings::store::installed_plugins_intent_path(Some(&home), Some(&env))
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn install_plugin_missing_catalog_ensures_catalog_direct_library_326() {
+        let tmp = TempDir::new().unwrap();
+        let (home, env) = setup_known_without_catalog(&tmp, None);
+        let known_before = fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap();
+        let mut reg = SkillRegistry::new();
+        let record = install_plugin(
+            "audit@acme",
+            &mut reg,
+            &home,
+            InstallOptions {
+                env: Some(&env),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("direct library install must self-heal missing catalog");
+        let root = plugin_root(&home, "acme", "audit");
+        assert_eq!(
+            Path::new(record.install_path.as_deref().expect("installPath")),
+            root.as_path()
+        );
+        assert!(home.join("marketplace/acme").is_dir());
+        assert_eq!(
+            fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap(),
+            known_before,
+            "install ensure 不得写 known"
+        );
+        assert!(load_installed_plugins_intent(Some(&home), Some(&env))
+            .account
+            .installed_plugins
+            .contains("audit@acme"));
+    }
+
+    #[tokio::test]
+    async fn enable_plugin_missing_catalog_ensures_after_installed_direct_library_326() {
+        let tmp = TempDir::new().unwrap();
+        let (home, env) = setup_known_without_catalog(&tmp, None);
+        let root = plugin_root(&home, "acme", "audit");
+        seed_ledger_record_with_path(&home, &env, "audit@acme", &root);
+        let known_before = fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap();
+        let ledger_path = installed_plugins_path(Some(&home), Some(&env));
+        let ledger_before = fs::read(&ledger_path).unwrap();
+        assert!(!root.exists());
+
+        let mut reg = SkillRegistry::new();
+        let changed = enable_plugin(
+            "audit@acme",
+            &mut reg,
+            &home,
+            EnableOptions {
+                env: Some(&env),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("direct library enable must self-heal missing catalog");
+        assert!(changed, "absent → true 应报告 changed");
+        assert!(
+            root.is_dir(),
+            "catalog 经共享 ensure 物化后 installPath 存在"
+        );
+        assert!(reg.contains("audit:code-review"), "enable 应注册 skill");
+        assert_eq!(enabled_flag(&env, "audit@acme"), Some(true));
+        assert_eq!(
+            fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap(),
+            known_before,
+            "enable ensure 不得写 known"
+        );
+        assert_eq!(
+            fs::read(&ledger_path).unwrap(),
+            ledger_before,
+            "enable 不得写 ledger"
+        );
+    }
+
+    #[tokio::test]
+    async fn enable_installed_plugin_unknown_marketplace_rejected_by_shared_ensure_326() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let env = xdg_only(&tmp);
+        let root = plugin_root(&home, "acme", "audit");
+        seed_ledger_record_with_path(&home, &env, "audit@acme", &root);
+        let ledger_path = installed_plugins_path(Some(&home), Some(&env));
+        let ledger_before = fs::read(&ledger_path).unwrap();
+        let known_path = known_marketplaces_path(Some(&home), Some(&env));
+        assert!(!known_path.exists());
+        assert!(!root.exists());
+
+        let mut reg = SkillRegistry::new();
+        let err = enable_plugin(
+            "audit@acme",
+            &mut reg,
+            &home,
+            EnableOptions {
+                env: Some(&env),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("missing catalog + unknown marketplace must fail ensure");
+        assert!(
+            matches!(&err, PluginInstallError::Precondition(msg) if msg.contains("not added")),
+            "{err:?}"
+        );
+        assert!(!home.join("marketplace/acme").exists());
+        assert_eq!(
+            fs::read(&ledger_path).unwrap(),
+            ledger_before,
+            "不得写 ledger"
+        );
+        assert!(!known_path.exists(), "不得写 known");
+        assert!(
+            !crate::settings::store::installed_plugins_intent_path(Some(&home), Some(&env))
+                .exists()
+        );
+        assert!(reg.is_empty());
+        assert!(enabled_flag(&env, "audit@acme").is_none());
+    }
+
+    #[tokio::test]
+    async fn enable_uninstalled_plugin_does_not_ensure_or_touch_network_326() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let env = xdg_only(&tmp);
+        seed_known_entry(
+            &home,
+            &env,
+            "acme",
+            serde_json::json!({"type": "git", "url": "file:///definitely/missing/t326-repo"}),
+            Some("acme"),
+        );
+        let known_before = fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap();
+        let mut reg = SkillRegistry::new();
+        let err = enable_plugin(
+            "audit@acme",
+            &mut reg,
+            &home,
+            EnableOptions {
+                env: Some(&env),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("uninstalled plugin enable must fail before ensure");
+        let msg = err.to_string();
+        assert!(msg.contains("not installed"), "{msg}");
+        assert!(
+            !msg.contains("clone/refresh failed"),
+            "未安装不得触网/ensure: {msg}"
+        );
+        assert!(!home.join("marketplace/acme").exists());
+        assert_eq!(
+            fs::read(known_marketplaces_path(Some(&home), Some(&env))).unwrap(),
+            known_before
+        );
+        assert!(!installed_plugins_path(Some(&home), Some(&env)).exists());
     }
 }

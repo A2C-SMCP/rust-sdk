@@ -769,9 +769,10 @@ fn derive_decision(trusted: bool, blocked: bool, strict: bool) -> GovernanceDeci
     }
 }
 
-/// `<plugin>@<marketplace>` 拆分（无 `@` → marketplace 为空串）/ split plugin id。
+/// `<plugin>@<marketplace>` 拆分：严格治理 key 解析（`settings::schema` 单一权威）；畸形 key 防御性
+/// 回退 `(id, "")`（正常路径 intent / catalog 已保证合法 key）。
 fn split_plugin_id(id: &str) -> (&str, &str) {
-    id.split_once('@').unwrap_or((id, ""))
+    crate::settings::schema::split_enabled_plugin_key(id).unwrap_or((id, ""))
 }
 
 /// 已物化 plugin 的 `plugin.json` 健康：**存在但非合法 JSON 对象** → diagnostic（缺失属正常 → `None`）。
@@ -1115,6 +1116,16 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    /// #326：governance plugin id 拆分收敛到严格治理 key 解析（畸形不拆出伪 marketplace）。
+    #[test]
+    fn governance_split_plugin_id_is_strict_326() {
+        assert_eq!(split_plugin_id("alpha@mp-a"), ("alpha", "mp-a"));
+        assert_eq!(split_plugin_id("Bad_Name@mp"), ("Bad_Name@mp", ""));
+        assert_eq!(split_plugin_id("no-at"), ("no-at", ""));
+        let long = format!("{}@mp", "a".repeat(65));
+        assert_eq!(split_plugin_id(&long), (long.as_str(), ""));
+    }
 
     fn xdg_env(td: &TempDir) -> EnvMap {
         std::iter::once((

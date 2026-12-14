@@ -166,39 +166,49 @@ pub fn skill_info(registry: &SkillRegistry, name: &str, json_output: bool) -> i3
 /// 所属 marketplace 做 stage（`plugin_filter` 非空）；空 filter 的 marketplace（纯 add-only / 全禁用）
 /// 直接跳过——不读清单、不校验、不 clone（缺 clone 也不会触网/超时）。已物化 clone 走 `refresh=false`
 /// 复用本地树（不触网）；仅当已装∧启用 plugin 的 catalog clone 缺失时，stage 才按既有语义 clone 源。
-/// `ensure_marketplace` 显式请求时（mutation 入口 install/enable）即使 filter 为空也 stage 目标 marketplace
-/// 以物化缺失 catalog（不注册未启用技能）。**mcp 源不在此**（需运行中 MCP 服务器，仅 REPL 可见）。
+/// mutation 入口（install/enable/recovery）的缺失 catalog 自愈在共享 installer 入口，不在此处。
+/// **mcp 源不在此**（需运行中 MCP 服务器，仅 REPL 可见）。
 ///
 /// #326：按 plugin 粒度过滤避免 mixed marketplace 同名 plugin 抢注后 `skill list/info` 展示错误
 /// source/path；与 boot 活跃集及 REPL 过滤口径一致。**首次读取 legacy home 会触发一次性幂等
-/// `migrate_ledger_to_intent_once` 迁移**（写 intent/enabledPlugins；空账本也落空 intent 标记）。
+/// `migrate_ledger_to_intent_once` 迁移**（写 intent/enabledPlugins；空账本也落空 intent 标记；
+/// 损坏账本严格只读失败 → 诊断告警、不写 intent 标记，可写/修复后下次重试）。
 ///
 /// 公开入口**不向宿主 stderr 写诊断**（静默 + `tracing::warn!`）；CLI dispatch 使用
 /// `rebuild_registry_with_context` 取诊断并输出 stderr。
 pub async fn rebuild_registry(home: &Path, env: Option<&EnvMap>) -> SkillRegistry {
-    let (registry, diagnostics) = rebuild_registry_with_context(home, env, None, None, None).await;
-    for line in diagnostics {
+    let rebuilt = rebuild_registry_with_context(home, env, None, None).await;
+    for line in &rebuilt.diagnostics {
         tracing::warn!(diagnostic = %line, "rebuild_registry diagnostic");
     }
-    registry
+    rebuilt.registry
 }
 
-/// 带 CLI 上下文（flag settings 路径 + cwd 锚点 + mutation ensure 目标）的重建变体（#326；公开
-/// `rebuild_registry` 签名保持兼容）。返回 `(registry, diagnostics)`——库层不写宿主 stderr，由调用方呈现。
+/// 带 CLI 上下文（flag settings 路径 + cwd 锚点）的重建结果（#326；公开 `rebuild_registry` 签名保持兼容）。
+///
+/// `diagnostics` 含迁移失败 + settings 校验错误；`enabled_plugins` 为同一次 settings 解析的启用视图，
+/// 供 `plugin list/info` handler 复用（避免二次解析/重复打印）。
+pub(crate) struct RebuiltRegistryContext {
+    pub registry: SkillRegistry,
+    pub diagnostics: Vec<String>,
+    pub enabled_plugins: Map<String, Value>,
+}
+
+/// 带 CLI 上下文（flag settings 路径 + cwd 锚点）的重建变体（#326）。库层不写宿主 stderr，由调用方呈现。
 pub(crate) async fn rebuild_registry_with_context(
     home: &Path,
     env: Option<&EnvMap>,
     flag_settings_path: Option<&Path>,
     cwd: Option<&Path>,
-    ensure_marketplace: Option<&str>,
-) -> (SkillRegistry, Vec<String>) {
+) -> RebuiltRegistryContext {
     let mut registry = SkillRegistry::new();
     let mut diagnostics: Vec<String> = Vec::new();
     // #326：public `rebuild_registry` 同样处理 legacy home（不再只在 CLI dispatch 迁移）；幂等。
+    // 迁移失败只返回诊断（caller 呈现一次；此处不重复 tracing）。
     if let Err(e) = crate::settings::installer::migrate_ledger_to_intent_once(home, env) {
-        let msg = format!("v0.3.0 ledger-to-intent migration failed (non-blocking): {e}");
-        tracing::warn!("{msg}");
-        diagnostics.push(msg);
+        diagnostics.push(format!(
+            "v0.3.0 ledger-to-intent migration failed (non-blocking): {e}"
+        ));
     }
     let known = load_known_marketplaces(Some(home), env).account;
     let installed = load_installed_plugins_intent(Some(home), env)
@@ -227,10 +237,8 @@ pub(crate) async fn rebuild_registry_with_context(
             &installed,
             Some(&enabled),
         );
-        let force_stage = ensure_marketplace == Some(name.as_str());
-        if filter.is_empty() && !force_stage {
-            // #326：未安装/未启用 plugin 的 marketplace 不 stage（无需校验/不触发缺失 clone 的网络拉取）；
-            // mutation ensure 目标例外（install/enable 需物化 catalog，绝不注册未启用技能）。
+        if filter.is_empty() {
+            // #326：未安装/未启用 plugin 的 marketplace 不 stage（无需校验/不触发缺失 clone 的网络拉取）。
             continue;
         }
         let auto_update = rec
@@ -255,7 +263,11 @@ pub(crate) async fn rebuild_registry_with_context(
         .await;
     }
     stage_user_skills(&mut registry, home);
-    (registry, diagnostics)
+    RebuiltRegistryContext {
+        registry,
+        diagnostics,
+        enabled_plugins: enabled,
+    }
 }
 
 #[cfg(test)]
@@ -482,7 +494,7 @@ mod tests {
             )
             .await;
         }
-        // known 载入顺序：add-only mp-c → mp-a → mp-b（与 intent 优先序相反）。
+        // known 重载字典序：mp-a → mp-b → mp-c（serde_json Map 排序；与 intent 优先序 mp-b→mp-a 相反）。
         update_known_marketplaces(
             |f| {
                 for (name, url) in [("mp-c", &url_c), ("mp-a", &url_a), ("mp-b", &url_b)] {
@@ -891,7 +903,8 @@ mod tests {
             intent.contains("alpha@mp-a"),
             "迁移须回填 intent: {intent:?}"
         );
-        let enabled = crate::cli::commands::enabled_plugins_view_with_flag(None, Some(&env), None);
+        let (enabled, _) =
+            crate::cli::commands::enabled_plugins_with_diagnostics(None, Some(&env), None);
         assert_eq!(
             enabled.get("alpha@mp-a"),
             Some(&Value::Bool(true)),
@@ -909,56 +922,70 @@ mod tests {
         std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
         std::fs::write(&settings, r#"{"enabledPlugins":[]}"#).unwrap();
 
-        let (registry, diagnostics) =
-            rebuild_registry_with_context(home, Some(&env), None, None, None).await;
-        assert!(registry.is_empty());
+        let rebuilt = rebuild_registry_with_context(home, Some(&env), None, None).await;
+        assert!(rebuilt.registry.is_empty());
         assert!(
-            diagnostics
+            rebuilt
+                .diagnostics
                 .iter()
                 .any(|line| line.contains("settings.json") && line.contains("enabledPlugins")),
-            "诊断须返回给调用方呈现: {diagnostics:?}"
+            "诊断须返回给调用方呈现: {:?}",
+            rebuilt.diagnostics
         );
         // 公开入口同样不崩溃（诊断经 tracing.warn!，库层不写宿主 stderr）。
         let registry = rebuild_registry(home, Some(&env)).await;
         assert!(registry.is_empty());
     }
 
-    /// #326：`ensure_marketplace` 强制 stage 目标 marketplace 以物化缺失 catalog（mutation 入口），
-    /// 但不注册未启用技能；无 ensure 时空 filter 仍跳过不 clone。
+    /// #326：公开 `rebuild_registry` 遇损坏 legacy `installed_plugins.json`（无 intent）：
+    /// 严格只读失败 → 诊断（tracing）且**不**改名 `.corrupt-*.bak`、**不**落空 intent 标记
+    /// （避免永久跳过迁移）；registry 降级为空，修复后下次重试可迁移。
     #[tokio::test]
-    async fn rebuild_registry_ensure_marketplace_materializes_without_skills_326() {
+    async fn rebuild_registry_public_corrupt_legacy_ledger_does_not_mark_migrated_326() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let env = isolated_env(home);
-        let url = build_marketplace_repo_with_plugins(
-            &home.join("repo-addonly"),
-            "mp-addonly",
-            &[("alpha", "from add-only")],
-        );
-        update_known_marketplaces(
-            |f| {
-                f.account.marketplaces.insert(
-                    "mp-addonly".to_string(),
-                    crate::settings::reconciler::KnownMarketplaceEntry {
-                        manifest_name_baseline: None,
-                        source: json!({"type": "git", "url": url}),
-                        extra: Map::new(),
-                    },
-                );
-            },
-            Some(home),
-            Some(&env),
-        )
-        .unwrap();
-        let (registry, _) =
-            rebuild_registry_with_context(home, Some(&env), None, None, Some("mp-addonly")).await;
+        let ledger_path = crate::settings::store::installed_plugins_path(Some(home), Some(&env));
+        let intent_path =
+            crate::settings::store::installed_plugins_intent_path(Some(home), Some(&env));
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&ledger_path, corrupt).unwrap();
+
+        let rebuilt = rebuild_registry_with_context(home, Some(&env), None, None).await;
+        assert!(rebuilt.registry.is_empty());
         assert!(
-            home.join("marketplace/mp-addonly").is_dir(),
-            "ensure 目标应物化缺失 catalog"
+            rebuilt
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("migration failed")),
+            "损坏 legacy 账本须返回迁移失败诊断: {:?}",
+            rebuilt.diagnostics
+        );
+        assert_eq!(
+            std::fs::read(&ledger_path).unwrap(),
+            corrupt,
+            "损坏账本必须逐字节不变（不得 loose 读取改名备份）"
+        );
+        let files: Vec<String> = std::fs::read_dir(home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            files
+                .iter()
+                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+            "不得产生 .corrupt-*.bak 备份: {files:?}"
         );
         assert!(
-            registry.is_empty(),
-            "ensure 只物化 catalog，不得注册未安装/未启用技能"
+            !intent_path.exists(),
+            "损坏账本迁移失败不得写入空 intent 标记（否则永久跳过迁移）"
         );
+
+        // 公开入口同样不 panic；库层不写宿主 stderr。
+        let registry = rebuild_registry(home, Some(&env)).await;
+        assert!(registry.is_empty());
+        assert_eq!(std::fs::read(&ledger_path).unwrap(), corrupt);
+        assert!(!intent_path.exists());
     }
 }

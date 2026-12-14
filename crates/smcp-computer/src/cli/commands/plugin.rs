@@ -25,7 +25,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::mcp_clients::model::BundleId;
 
@@ -159,7 +159,7 @@ pub async fn plugin_install(
     let json_output = opts.json_output;
     if split_plugin_id(plugin_id).is_none() {
         return plugin_err(
-            &format!("invalid plugin id {plugin_id:?} (expected '<plugin>@<marketplace>')"),
+            &crate::settings::schema::invalid_plugin_id_message(plugin_id),
             json_output,
             EXIT_USER_ERROR,
             None,
@@ -499,7 +499,8 @@ pub async fn plugin_disable(
 
 /// 列出 installed plugin（默认 enabled；`available` 含 disabled）/ list installed plugins。
 ///
-/// 公开签名保持兼容；flag-aware 调用方使用 `plugin_list_with_settings`。
+/// 公开库入口不向宿主 stderr 写诊断（仅 `tracing::warn!`）；CLI dispatch 渲染诊断，REPL 经
+/// `plugin_list_with_settings` 呈现。#326 复审。
 pub fn plugin_list(
     home: &Path,
     env: Option<&EnvMap>,
@@ -507,10 +508,15 @@ pub fn plugin_list(
     available: bool,
     json_output: bool,
 ) -> i32 {
-    plugin_list_with_settings(home, env, cwd, None, available, json_output)
+    let (enabled_map, diagnostics) = enabled_plugins_with_diagnostics(cwd, env, None);
+    for line in &diagnostics {
+        tracing::warn!(diagnostic = %line, "plugin_list settings diagnostic");
+    }
+    plugin_list_with_enabled(home, env, &enabled_map, available, json_output)
 }
 
-/// flag-aware [`plugin_list`]（#326）：`--settings` flag 层参与 enabled 视图，settings 校验错误输出 stderr。
+/// flag-aware REPL [`plugin_list`]（#326）：`--settings` flag 层参与 enabled 视图；诊断输出 stderr（REPL
+/// 无外层 dispatch 呈现）。
 pub(crate) fn plugin_list_with_settings(
     home: &Path,
     env: Option<&EnvMap>,
@@ -519,12 +525,24 @@ pub(crate) fn plugin_list_with_settings(
     available: bool,
     json_output: bool,
 ) -> i32 {
-    let installed = load_installed_plugins(Some(home), env).account;
-    let intent = load_installed_plugins_intent(Some(home), env).account;
     let (enabled_map, diagnostics) = enabled_plugins_with_diagnostics(cwd, env, flag_settings_path);
-    for line in diagnostics {
+    for line in &diagnostics {
         eprintln!("{line}");
     }
+    plugin_list_with_enabled(home, env, &enabled_map, available, json_output)
+}
+
+/// 预解析 enabled 视图的列表渲染（CLI dispatch 复用 `rebuild_registry_with_context` 的同一次 settings
+/// 解析结果，诊断由 dispatch 单一呈现；#326 复审）。
+pub(crate) fn plugin_list_with_enabled(
+    home: &Path,
+    env: Option<&EnvMap>,
+    enabled_map: &Map<String, Value>,
+    available: bool,
+    json_output: bool,
+) -> i32 {
+    let installed = load_installed_plugins(Some(home), env).account;
+    let intent = load_installed_plugins_intent(Some(home), env).account;
 
     let mut rows: Vec<Value> = Vec::new();
     for (pid, records) in &installed.plugins {
@@ -533,7 +551,7 @@ pub(crate) fn plugin_list_with_settings(
             continue;
         }
         // v0.3.0：仅 enabledPlugins==true 视为启用（absent / false 均未启用，installed_disabled）。
-        let enabled = crate::settings::schema::is_plugin_enabled_in(Some(&enabled_map), pid);
+        let enabled = crate::settings::schema::is_plugin_enabled_in(Some(enabled_map), pid);
         if !enabled && !available {
             continue;
         }
@@ -609,7 +627,7 @@ fn redact_record_mcp_servers(records: &mut Value) {
 
 /// plugin 详情：scope / installPath / version / commitSha / enabled / bundledMcpServers / installedAt。
 ///
-/// 公开签名保持兼容；flag-aware 调用方使用 `plugin_info_with_settings`。
+/// 公开库入口不向宿主 stderr 写诊断（仅 `tracing::warn!`）。#326 复审。
 pub fn plugin_info(
     home: &Path,
     env: Option<&EnvMap>,
@@ -617,16 +635,36 @@ pub fn plugin_info(
     cwd: Option<&Path>,
     json_output: bool,
 ) -> i32 {
-    plugin_info_with_settings(home, env, plugin_id, cwd, None, json_output)
+    let (enabled_map, diagnostics) = enabled_plugins_with_diagnostics(cwd, env, None);
+    for line in &diagnostics {
+        tracing::warn!(diagnostic = %line, "plugin_info settings diagnostic");
+    }
+    plugin_info_with_enabled(home, env, plugin_id, &enabled_map, json_output)
 }
 
-/// flag-aware [`plugin_info`]（#326）：flag 层参与 enabled 判定，settings 校验错误输出 stderr。
+/// flag-aware REPL [`plugin_info`]（#326）：flag 层参与 enabled 判定；诊断输出 stderr。
 pub(crate) fn plugin_info_with_settings(
     home: &Path,
     env: Option<&EnvMap>,
     plugin_id: &str,
     cwd: Option<&Path>,
     flag_settings_path: Option<&Path>,
+    json_output: bool,
+) -> i32 {
+    let (enabled_map, diagnostics) = enabled_plugins_with_diagnostics(cwd, env, flag_settings_path);
+    for line in &diagnostics {
+        eprintln!("{line}");
+    }
+    plugin_info_with_enabled(home, env, plugin_id, &enabled_map, json_output)
+}
+
+/// 预解析 enabled 视图的详情渲染（CLI dispatch 复用同一次 settings 解析结果；诊断由 dispatch 单一呈现；
+/// #326 复审）。
+pub(crate) fn plugin_info_with_enabled(
+    home: &Path,
+    env: Option<&EnvMap>,
+    plugin_id: &str,
+    enabled_map: &Map<String, Value>,
     json_output: bool,
 ) -> i32 {
     // v0.3.0：权威「已安装」= installedPlugins 意图（账本记录仅供详情展示）。
@@ -641,11 +679,7 @@ pub(crate) fn plugin_info_with_settings(
     }
     let records = installed_records(home, env, plugin_id);
     // v0.3.0：仅 enabledPlugins==true 视为启用（absent / false 均未启用）。
-    let (enabled_map, diagnostics) = enabled_plugins_with_diagnostics(cwd, env, flag_settings_path);
-    for line in diagnostics {
-        eprintln!("{line}");
-    }
-    let enabled = crate::settings::schema::is_plugin_enabled_in(Some(&enabled_map), plugin_id);
+    let enabled = crate::settings::schema::is_plugin_enabled_in(Some(enabled_map), plugin_id);
 
     if json_output {
         let mut records_json = serde_json::to_value(&records).unwrap_or(Value::Null);
@@ -839,7 +873,6 @@ mod tests {
     use crate::cli::commands::test_env;
     use crate::settings::scope::user_settings_path;
     use crate::settings::store::update_installed_plugins;
-    use serde_json::Map;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use tempfile::tempdir;
@@ -1467,7 +1500,8 @@ mod tests {
             serde_json::to_string(&json!({ "enabledPlugins": { "figma@acme": false } })).unwrap(),
         )
         .unwrap();
-        let view = crate::cli::commands::enabled_plugins_view_with_flag(cwd, Some(&env), None);
+        let (view, _) =
+            crate::cli::commands::enabled_plugins_with_diagnostics(cwd, Some(&env), None);
         assert_eq!(view.get("figma@acme"), Some(&Value::Bool(false)));
     }
 

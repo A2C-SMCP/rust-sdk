@@ -521,4 +521,8 @@ marketplace migrate --rollback <timestamp>            # 按备份回滚
   可覆盖 user 层；畸形 settings 输出 stderr 诊断（退出码不变、不崩溃）。
 - `skill list/info` 是查询命令，但首次读取 pre-v0.3.0 legacy home（只有账本、无 intent）会触发**一次性
   幂等迁移**：回填 `installed_plugins_intent.json` 并对 absent 的 `enabledPlugins` 写 `true`（空账本
-  也会落空 intent 标记）。迁移失败（如只读 home）仅输出告警、不崩溃；后续读取继续可用。
+  也会落空 intent 标记）。
+- 迁移失败（如只读 home 锁不可得，或账本损坏）仅输出**一次**告警、不崩溃；这是**降级**而非半迁移：
+  - 不写空 intent 标记（损坏 legacy 账本也不会被 loose 改名 `.corrupt-*.bak`），下次读取会**重试**；
+  - 失败期间没有权威 intent，已装集合视为空（`skill list/plugin list` 暂不展示 legacy 插件）；
+  - 修复账本或恢复可写后再次读取即可成功迁移并恢复展示。

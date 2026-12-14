@@ -35,8 +35,8 @@ use commands::marketplace::{
     marketplace_remove, marketplace_set, MarketplaceAddOptions, MarketplaceRemoveOptions,
 };
 use commands::plugin::{
-    plugin_disable, plugin_enable_with_paths, plugin_gc, plugin_info_with_settings, plugin_install,
-    plugin_list_with_settings, plugin_uninstall, PluginInstallOptions,
+    plugin_disable, plugin_enable_with_paths, plugin_gc, plugin_info_with_enabled, plugin_install,
+    plugin_list_with_enabled, plugin_uninstall, PluginInstallOptions,
 };
 use commands::settings::{settings_edit, settings_get, settings_set, settings_show};
 use commands::skill::{rebuild_registry_with_context, skill_info, skill_list};
@@ -404,15 +404,6 @@ async fn identity_reset_once_shot(yes: bool) -> i32 {
     }
 }
 
-/// v0.3.0 一次性迁移收口：非交互一次性子命令**不 boot Computer**（故 `boot_up` 的迁移不跑），若 v0.2.x 账本
-/// 尚未迁移，intent 缺失会让已装 plugin 被判「未安装」——`plugin list`/`info` 空、`plugin gc` 更会**静默删光**
-/// 全部已装 plugin。故所有非交互治理入口读 intent 前必须先跑此迁移（idempotent：intent 文件存在即跳过）。
-fn migrate_governance_once(home: &Path) {
-    if let Err(e) = crate::settings::installer::migrate_ledger_to_intent_once(home, None) {
-        eprintln!("v0.3.0 迁移失败（非阻塞，将在下次重试）: {e}");
-    }
-}
-
 /// 将 registry 重建产生的 settings/迁移诊断输出到 CLI stderr（库 API 不写宿主 stderr；#326）。
 fn report_registry_diagnostics(diagnostics: &[String]) {
     for line in diagnostics {
@@ -444,18 +435,13 @@ async fn dispatch_marketplace(action: MarketplaceCmd, root: &RootState) -> i32 {
         }
         other => other,
     };
-    migrate_governance_once(&home);
     let flag_settings_path = normalize_root_flag_path(root);
     let cwd = std::env::current_dir().ok();
-    let (mut registry, diagnostics) = rebuild_registry_with_context(
-        &home,
-        None,
-        flag_settings_path.as_deref(),
-        cwd.as_deref(),
-        None,
-    )
-    .await;
-    report_registry_diagnostics(&diagnostics);
+    let rebuilt =
+        rebuild_registry_with_context(&home, None, flag_settings_path.as_deref(), cwd.as_deref())
+            .await;
+    report_registry_diagnostics(&rebuilt.diagnostics);
+    let mut registry = rebuilt.registry;
     match action {
         MarketplaceCmd::Add {
             git_url,
@@ -542,27 +528,17 @@ async fn dispatch_plugin(action: PluginCmd, root: &RootState) -> i32 {
             return code;
         }
     }
-    migrate_governance_once(&home);
     // #98：project/local scope 锚定进程 cwd（`Computer` 不再持有 workspace）。
     let cwd = std::env::current_dir().ok();
     let flag_settings_path = normalize_root_flag_path(root);
-    // #326：mutation 入口（install/enable）必须确保目标 marketplace catalog 已物化（修复/缓存清理后
-    // clone 缺失时自动自愈 clone）；只读 skill list/info 保持空 filter 跳过、不触网。
-    let ensure_marketplace = match &action {
-        PluginCmd::Install { id, .. } | PluginCmd::Enable { id, .. } => {
-            crate::settings::schema::split_enabled_plugin_key(id).map(|(_, mp)| mp.to_string())
-        }
-        _ => None,
-    };
-    let (mut registry, diagnostics) = rebuild_registry_with_context(
-        &home,
-        None,
-        flag_settings_path.as_deref(),
-        cwd.as_deref(),
-        ensure_marketplace.as_deref(),
-    )
-    .await;
-    report_registry_diagnostics(&diagnostics);
+    // #326 复审：mutation 入口（install/enable/recovery）的缺失 catalog 自愈已收敛到共享 installer
+    // 入口（guarded refresh + baseline 校验）；此处不再有 CLI 私有 ensure。迁移由 rebuild 单一入口执行。
+    let rebuilt =
+        rebuild_registry_with_context(&home, None, flag_settings_path.as_deref(), cwd.as_deref())
+            .await;
+    report_registry_diagnostics(&rebuilt.diagnostics);
+    let mut registry = rebuilt.registry;
+    let enabled_plugins = rebuilt.enabled_plugins;
     match action {
         PluginCmd::Install {
             id,
@@ -642,22 +618,14 @@ async fn dispatch_plugin(action: PluginCmd, root: &RootState) -> i32 {
         PluginCmd::Disable { id, json } => {
             plugin_disable(&mut registry, &home, None, &id, &HashSet::new(), None, json).await
         }
-        PluginCmd::List { available, json } => plugin_list_with_settings(
-            &home,
-            None,
-            cwd.as_deref(),
-            flag_settings_path.as_deref(),
-            available,
-            json,
-        ),
-        PluginCmd::Info { id, json } => plugin_info_with_settings(
-            &home,
-            None,
-            &id,
-            cwd.as_deref(),
-            flag_settings_path.as_deref(),
-            json,
-        ),
+        // #326 复审：list/info 复用 rebuild 的同一次 enabled 解析与诊断（dispatch 已单一输出，不二次解析/
+        // 不重复 stderr）。
+        PluginCmd::List { available, json } => {
+            plugin_list_with_enabled(&home, None, &enabled_plugins, available, json)
+        }
+        PluginCmd::Info { id, json } => {
+            plugin_info_with_enabled(&home, None, &id, &enabled_plugins, json)
+        }
         PluginCmd::Gc { json } => {
             plugin_gc(
                 &mut registry,
@@ -739,20 +707,15 @@ fn dispatch_settings(action: SettingsCmd, root: &RootState) -> i32 {
 
 async fn dispatch_skill(action: SkillCmd, root: &RootState) -> i32 {
     let home = skill_home();
-    // #326：一次性 skill list/info 必须先跑 v0.3.0 账本→intent 迁移（其它 dispatch 已对齐），否则
-    // 未迁移 home（仅 installed_plugins.json 无 intent/enabledPlugins）过滤集为空、全部技能消失。
-    migrate_governance_once(&home);
+    // #326：一次性 skill list/info 的 v0.3.0 迁移由 rebuild_registry_with_context 单一入口执行
+    // （不再 dispatch 额外调用；避免重复迁移尝试/告警）。
     let cwd = std::env::current_dir().ok();
     let flag_settings_path = normalize_root_flag_path(root);
-    let (registry, diagnostics) = rebuild_registry_with_context(
-        &home,
-        None,
-        flag_settings_path.as_deref(),
-        cwd.as_deref(),
-        None,
-    )
-    .await;
-    report_registry_diagnostics(&diagnostics);
+    let rebuilt =
+        rebuild_registry_with_context(&home, None, flag_settings_path.as_deref(), cwd.as_deref())
+            .await;
+    report_registry_diagnostics(&rebuilt.diagnostics);
+    let registry = rebuilt.registry;
     match action {
         SkillCmd::List { source, json } => skill_list(&registry, source.as_deref(), json),
         SkillCmd::Info { name, json } => skill_info(&registry, &name, json),

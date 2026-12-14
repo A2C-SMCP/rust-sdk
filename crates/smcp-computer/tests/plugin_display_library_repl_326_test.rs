@@ -1,0 +1,324 @@
+//! #326 复审：REPL `plugin list/info` 消费 `Computer::config_env()` + `--settings` flag；公开库
+//! `plugin_list`/`plugin_info` 不写宿主 stderr（诊断仅 tracing / CLI/REPL 呈现）。
+#![cfg(feature = "cli")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{json, Value};
+use tempfile::tempdir;
+
+fn write_installed(skill_home: &Path, ids: &[&str]) {
+    fs::create_dir_all(skill_home).unwrap();
+    fs::write(
+        skill_home.join("installed_plugins_intent.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "installedPlugins": ids,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut plugins = serde_json::Map::new();
+    for id in ids {
+        let (plugin, mp) = id.split_once('@').unwrap();
+        plugins.insert(
+            (*id).to_string(),
+            json!([{
+                "installPath": skill_home.join("marketplace").join(mp).join("plugins").join(plugin).display().to_string(),
+                "mcpServers": [],
+                "scope": "user"
+            }]),
+        );
+    }
+    fs::write(
+        skill_home.join("installed_plugins.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "plugins": plugins,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn run_child(helper: &str, cwd: &Path, envs: &[(&str, String)]) -> Output {
+    let exe = std::env::current_exe().expect("current test binary");
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--exact",
+        helper,
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .current_dir(cwd);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("spawn child test helper")
+}
+
+fn extract_case(stdout: &str, case: &str) -> Value {
+    let begin = format!("@@BEGIN:{case}@@");
+    let end = format!("@@END:{case}@@");
+    let after = stdout
+        .split(&begin)
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing {begin} in stdout:\n{stdout}"));
+    let body = after
+        .split(&end)
+        .next()
+        .unwrap_or_else(|| panic!("missing {end} in stdout:\n{stdout}"));
+    serde_json::from_str(body.trim())
+        .unwrap_or_else(|e| panic!("invalid JSON for {case}: {e}\nbody={body}\nstdout={stdout}"))
+}
+
+fn path_env_map(
+    skill_home: &Path,
+    injected_home: &Path,
+    injected_xdg: &Path,
+) -> smcp_computer::settings::scope::EnvMap {
+    [
+        (
+            "HOME".to_string(),
+            injected_home.to_string_lossy().into_owned(),
+        ),
+        (
+            "XDG_CONFIG_HOME".to_string(),
+            injected_xdg.to_string_lossy().into_owned(),
+        ),
+        (
+            "A2C_SKILL_HOME".to_string(),
+            skill_home.to_string_lossy().into_owned(),
+        ),
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// 子进程 helper：真实 REPL `dispatch_plugin` 路径（stdout 由父测试解析）。
+#[tokio::test]
+#[ignore]
+async fn helper_repl_plugin_views_326() {
+    use smcp_computer::cli::repl::dispatch_plugin;
+    use smcp_computer::computer::{Computer, SilentSession};
+
+    let skill_home = PathBuf::from(std::env::var("T326_SKILL_HOME").unwrap());
+    let injected_home = PathBuf::from(std::env::var("T326_INJECTED_HOME").unwrap());
+    let injected_xdg = PathBuf::from(std::env::var("T326_INJECTED_XDG").unwrap());
+    let env = path_env_map(&skill_home, &injected_home, &injected_xdg);
+    let comp = Computer::new(
+        "c326replview",
+        SilentSession::new("s"),
+        None,
+        None,
+        false,
+        false,
+    )
+    .with_skill_home(skill_home.clone())
+    .with_config_env(env)
+    .with_flag_settings_path("~/flag-settings.json")
+    .with_blob_cache_root(skill_home.join("blob"));
+
+    for (case, args) in [
+        ("list", vec!["plugin", "list", "--available", "--json"]),
+        ("info_alpha", vec!["plugin", "info", "alpha@mp-a", "--json"]),
+        ("info_beta", vec!["plugin", "info", "beta@mp-a", "--json"]),
+        ("info_gamma", vec!["plugin", "info", "gamma@mp-a", "--json"]),
+    ] {
+        println!("@@BEGIN:{case}@@");
+        dispatch_plugin(&comp, &args).await;
+        println!("@@END:{case}@@");
+    }
+}
+
+/// 子进程 helper：公开库 `plugin_list`/`plugin_info` 的 stderr 契约。
+#[tokio::test]
+#[ignore]
+async fn helper_plugin_library_stderr_326() {
+    use smcp_computer::cli::commands::plugin::{plugin_info, plugin_list};
+
+    let skill_home = PathBuf::from(std::env::var("T326_SKILL_HOME").unwrap());
+    let injected_home = PathBuf::from(std::env::var("T326_INJECTED_HOME").unwrap());
+    let injected_xdg = PathBuf::from(std::env::var("T326_INJECTED_XDG").unwrap());
+    let proj = PathBuf::from(std::env::var("T326_PROJ").unwrap());
+    let env = path_env_map(&skill_home, &injected_home, &injected_xdg);
+    let c1 = plugin_list(&skill_home, Some(&env), Some(&proj), true, true);
+    let c2 = plugin_info(&skill_home, Some(&env), "alpha@mp-a", Some(&proj), true);
+    println!("@@LIB_CODES:{c1}:{c2}@@");
+}
+
+#[test]
+fn repl_plugin_list_info_uses_config_env_and_flag_326() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let skill_home = root.join("skill-home");
+    let injected_home = root.join("injected-home");
+    let injected_xdg = root.join("injected-xdg");
+    let ambient_home = root.join("ambient-home");
+    let ambient_xdg = root.join("ambient-xdg");
+    let proj = root.join("proj");
+    for d in [
+        &skill_home,
+        &injected_home,
+        &injected_xdg,
+        &ambient_home,
+        &ambient_xdg,
+        &proj,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let ids = ["alpha@mp-a", "beta@mp-a", "gamma@mp-a"];
+    write_installed(&skill_home, &ids);
+
+    // 注入 user 层：alpha=false, beta=true, gamma=true。
+    let injected_settings = injected_xdg.join("a2c/settings.json");
+    fs::create_dir_all(injected_settings.parent().unwrap()).unwrap();
+    fs::write(
+        &injected_settings,
+        serde_json::to_string(&json!({
+            "enabledPlugins": {
+                "alpha@mp-a": false,
+                "beta@mp-a": true,
+                "gamma@mp-a": true
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // flag 层（`~/flag-settings.json` 经 with_config_env 的 HOME 归一）：alpha=true, beta=false；
+    // gamma 缺席 → 必须来自注入 user 层（证明 config_env 真传入 list/info）。
+    fs::write(
+        injected_home.join("flag-settings.json"),
+        serde_json::to_string(&json!({
+            "enabledPlugins": {
+                "alpha@mp-a": true,
+                "beta@mp-a": false
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // 环境层（ambient）空：若 REPL 回归传 env=None，gamma 会变 false。
+    let ambient_settings = ambient_xdg.join("a2c/settings.json");
+    fs::create_dir_all(ambient_settings.parent().unwrap()).unwrap();
+    fs::write(&ambient_settings, "{}").unwrap();
+
+    let envs = [
+        ("T326_SKILL_HOME", skill_home.to_string_lossy().into_owned()),
+        (
+            "T326_INJECTED_HOME",
+            injected_home.to_string_lossy().into_owned(),
+        ),
+        (
+            "T326_INJECTED_XDG",
+            injected_xdg.to_string_lossy().into_owned(),
+        ),
+        ("HOME", ambient_home.to_string_lossy().into_owned()),
+        (
+            "XDG_CONFIG_HOME",
+            ambient_xdg.to_string_lossy().into_owned(),
+        ),
+        (
+            "A2C_SKILL_HOME",
+            root.join("ambient-skill-home")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    ];
+    let out = run_child("helper_repl_plugin_views_326", &proj, &envs);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "child failed: stdout={stdout}\nstderr={stderr}"
+    );
+
+    let list = extract_case(&stdout, "list");
+    let rows = list.as_array().expect("list JSON array");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let enabled_of = |id: &str| -> bool {
+        rows.iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing row {id}: {rows:?}"))["enabled"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(
+        enabled_of("alpha@mp-a"),
+        "flag=true 覆盖 user=false: {rows:?}"
+    );
+    assert!(
+        !enabled_of("beta@mp-a"),
+        "flag=false 覆盖 user=true: {rows:?}"
+    );
+    assert!(
+        enabled_of("gamma@mp-a"),
+        "注入 config_env user=true 必须生效（ambient 不应被读）: {rows:?}"
+    );
+
+    for (case, expected) in [
+        ("info_alpha", true),
+        ("info_beta", false),
+        ("info_gamma", true),
+    ] {
+        let info = extract_case(&stdout, case);
+        assert_eq!(
+            info["enabled"],
+            json!(expected),
+            "{case} 必须与 list 一致（config_env + flag）: {info}"
+        );
+    }
+}
+
+#[test]
+fn plugin_library_display_wrappers_do_not_write_stderr_326() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let skill_home = root.join("skill-home");
+    let injected_home = root.join("injected-home");
+    let injected_xdg = root.join("injected-xdg");
+    let proj = root.join("proj");
+    for d in [&skill_home, &injected_home, &injected_xdg, &proj] {
+        fs::create_dir_all(d).unwrap();
+    }
+    write_installed(&skill_home, &["alpha@mp-a"]);
+    // 畸形 settings（校验错误）——旧实现公开 wrapper 直接 eprintln 诊断。
+    let settings = injected_xdg.join("a2c/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(&settings, r#"{"enabledPlugins":[]}"#).unwrap();
+
+    let envs = [
+        ("T326_SKILL_HOME", skill_home.to_string_lossy().into_owned()),
+        (
+            "T326_INJECTED_HOME",
+            injected_home.to_string_lossy().into_owned(),
+        ),
+        (
+            "T326_INJECTED_XDG",
+            injected_xdg.to_string_lossy().into_owned(),
+        ),
+        ("T326_PROJ", proj.to_string_lossy().into_owned()),
+    ];
+    let out = run_child("helper_plugin_library_stderr_326", &proj, &envs);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "child failed: stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains("@@LIB_CODES:0:0@@"),
+        "public wrappers 应返回 EXIT_OK: stdout={stdout}"
+    );
+    assert!(
+        !stderr.contains("settings.json"),
+        "公开库 wrapper 不得向宿主 stderr 输出 settings 诊断: {stderr}"
+    );
+    assert!(
+        stderr.trim().is_empty(),
+        "公开库 wrapper 的 stderr 契约必须为空: {stderr}"
+    );
+}

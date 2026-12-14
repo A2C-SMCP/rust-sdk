@@ -102,6 +102,29 @@ fn write_server(root: &Path, command: &str) {
     .unwrap();
 }
 
+/// 为「只验证 enable 预检失败」的夹具提供已知 marketplace 与存在的 catalog 目录：
+/// 共享 ensure 检查 catalog 存在即 no-op（不再要求这些外部 installPath 夹具真的克隆源）。
+fn seed_existing_marketplace_catalog(skill_home: &Path, name: &str) {
+    fs::create_dir_all(skill_home.join("marketplace").join(name)).unwrap();
+    let source = json!({"type": "git", "url": "file:///unused-by-preflight-fixture"});
+    let name = name.to_string();
+    update_known_marketplaces(
+        move |f| {
+            f.account.marketplaces.insert(
+                name,
+                KnownMarketplaceEntry {
+                    manifest_name_baseline: None,
+                    source,
+                    extra: Map::new(),
+                },
+            );
+        },
+        Some(skill_home),
+        None,
+    )
+    .unwrap();
+}
+
 #[test]
 fn plugin_install_duplicate_bare_plugin_reports_plugin_name_conflict() {
     let dir = tempdir().unwrap();
@@ -170,6 +193,7 @@ fn plugin_enable_prior_true_content_unavailable_reports_retained() {
     let skill_home = dir.path().join("skill-home");
     fs::create_dir_all(&skill_home).unwrap();
     seed_intent(&skill_home, &["gamma@mp"]);
+    seed_existing_marketplace_catalog(&skill_home, "mp");
     let install = skill_home.join("plugins").join("gamma");
     fs::create_dir_all(&install).unwrap();
     // 账本声明 figma-mcp，但安装根内没有该 server 文件 → 预检 ContentUnavailable。
@@ -216,6 +240,7 @@ fn plugin_enable_prior_true_cwd_project_false_does_not_report_retained() {
     let skill_home = dir.path().join("skill-home");
     fs::create_dir_all(&skill_home).unwrap();
     seed_intent(&skill_home, &["gamma@mp"]);
+    seed_existing_marketplace_catalog(&skill_home, "mp");
     let install = skill_home.join("plugins").join("gamma");
     fs::create_dir_all(&install).unwrap();
     update_installed_plugins(
@@ -272,6 +297,7 @@ fn plugin_enable_diagnostic_anchor_uses_record_project_path() {
     fs::create_dir_all(&pa).unwrap();
     fs::create_dir_all(&pb).unwrap();
     seed_intent(&skill_home, &["gamma@mp"]);
+    seed_existing_marketplace_catalog(&skill_home, "mp");
     let install = skill_home.join("plugins").join("gamma");
     fs::create_dir_all(&install).unwrap();
     seed_project_ledger(&skill_home, "gamma@mp", &install, &pa);
@@ -332,6 +358,7 @@ fn plugin_enable_prior_true_flag_only_reports_retained() {
     let skill_home = dir.path().join("skill-home");
     fs::create_dir_all(&skill_home).unwrap();
     seed_intent(&skill_home, &["gamma@mp"]);
+    seed_existing_marketplace_catalog(&skill_home, "mp");
     let install = skill_home.join("plugins").join("gamma");
     fs::create_dir_all(&install).unwrap();
     update_installed_plugins(
@@ -387,6 +414,7 @@ fn plugin_enable_prior_true_mcp_conflict_reports_retained() {
     let skill_home = dir.path().join("skill-home");
     fs::create_dir_all(&skill_home).unwrap();
     seed_intent(&skill_home, &["gamma@mp"]);
+    seed_existing_marketplace_catalog(&skill_home, "mp");
     let root_a = skill_home.join("plugins").join("gamma-a");
     let root_b = skill_home.join("plugins").join("gamma-b");
     write_server(&root_a, "node");

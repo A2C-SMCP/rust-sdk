@@ -2044,7 +2044,7 @@ impl<S: Session> Computer<S> {
         let mut first_by_plugin: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         for pid in &intent.account.installed_plugins {
-            let Some((plugin, _)) = pid.split_once('@') else {
+            let Some((plugin, _)) = crate::settings::schema::split_enabled_plugin_key(pid) else {
                 continue;
             };
             match first_by_plugin.get(plugin) {
