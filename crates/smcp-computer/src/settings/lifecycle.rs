@@ -229,8 +229,9 @@ pub struct MarketplaceRemoveOutcome {
     pub name: String,
     /// 实际 prune 的 marketplace 名 / actually-pruned marketplace names。
     ///
-    /// #325：合法名但磁盘树删除失败（越界/符号链接逃逸/IO）时为空——此时账本条目与 SKILL **保留**，
-    /// 调用方（CLI/GUI）据此视为失败（CLI 返回用户错且不撤销 trust），重试 remove 可收敛。
+    /// #325：合法名但磁盘树删除失败（越界/符号链接逃逸/IO）时为空——账本条目保留；预检拒绝时 SKILL
+    /// 也保留，clone 已删+外部树失败的部分态则 SKILL 已注销（registry 与磁盘一致）。调用方（CLI/GUI）
+    /// 据此视为失败（CLI 返回用户错且不撤销 trust），重试 remove 可收敛。
     pub pruned: Vec<String>,
     /// 级联卸载的 plugin id / cascaded-uninstalled plugin ids。
     pub uninstalled_plugins: Vec<String>,
@@ -907,8 +908,9 @@ pub async fn refresh_marketplaces(
 ///
 /// trust 撤销由 CLI 在调用后自理（user-scope，best-effort，不属本编排）。
 ///
-/// #325：合法名的 prune 被拒/失败时账本条目与 SKILL 保留，[`MarketplaceRemoveOutcome::pruned`] 为空
-/// ——调用方据此判失败（CLI 返回用户错且不撤销 trust），重试 remove 可收敛。
+/// #325：合法名的 prune 被拒/失败时 [`MarketplaceRemoveOutcome::pruned`] 为空——调用方据此判失败（CLI
+/// 返回用户错且不撤销 trust），重试 remove 可收敛。预检拒绝时账本、SKILL、clone 与外部树全保留；
+/// clone 已删但外部树 IO 失败的部分态：SKILL 已注销（与已删 clone 一致）、账本条目保留可重试。
 ///
 /// # Errors
 /// 未知 marketplace → [`GovernanceError::UnknownMarketplace`]。级联卸载内部失败按既有语义吞掉（best-effort，
@@ -1316,6 +1318,57 @@ mod tests {
         assert_eq!(rec.manifest_name_baseline.as_deref(), Some("skills"));
     }
 
+    /// #325 🔴1：no_clone 重注册的 origin 读取同样限定 clone 自身为 git 仓库根——catalog 非 git 仓库、
+    /// 父目录是含同源 origin 的 git 仓库 → 必须拒绝（SourceEquivalenceUnknown），不得写账本。
+    #[tokio::test]
+    async fn add_no_clone_rejects_catalog_inside_parent_git_repo_325() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let catalog = home.join("marketplace/skills");
+        std::fs::create_dir_all(catalog.join(".tfrobot-plugin")).unwrap();
+        std::fs::write(
+            catalog.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"skills","plugins":[]}"#,
+        )
+        .unwrap();
+        // 父目录（home）是 git 仓库且 origin 与请求 URL 同源（旧实现会经父级仓库发现误判同源）。
+        git(&["init", "-q"], home);
+        git(&["add", "-A"], home);
+        git(&["commit", "-qm", "init", "--allow-empty"], home);
+        git(
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/skills.git",
+            ],
+            home,
+        );
+
+        let mut registry = SkillRegistry::new();
+        let err = add_marketplace(
+            &mut registry,
+            home,
+            Some(&test_env(home)),
+            "https://github.com/acme/skills.git",
+            AddMarketplaceParams {
+                name: Some("skills"),
+                no_clone: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, GovernanceError::SourceEquivalenceUnknown(name) if name == "skills"),
+            "{err:?}"
+        );
+        assert!(
+            !marketplace_name_taken(home, None, "skills"),
+            "父级仓库发现不得触发 no_clone 写账本"
+        );
+    }
+
     #[tokio::test]
     async fn add_same_name_different_source_is_rejected_and_same_source_is_idempotent() {
         let dir = tempdir().unwrap();
@@ -1527,7 +1580,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let mp_root = home.join("marketplace");
         std::fs::create_dir_all(&mp_root).unwrap();
-        symlink(&outside, &mp_root.join("skills")).unwrap();
+        symlink(&outside, mp_root.join("skills")).unwrap();
         update_known_marketplaces(
             |data| {
                 data.account.marketplaces.insert(

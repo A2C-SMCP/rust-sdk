@@ -218,6 +218,14 @@ pub enum PluginInstallError {
     /// 注入 MCP 回调失败（已补偿回滚后上抛）。
     #[error(transparent)]
     Hook(#[from] McpHookError),
+    /// 独占外部 clone 删除失败（#325）：残留树仍在；账本 / intent / registry / MCP 均未改动（fail-closed）。
+    #[error("failed to remove exclusive plugin clone for {plugin_id:?} at {path:?}")]
+    InstallPathRemovalFailed {
+        /// plugin id（`<plugin>@<marketplace>`）。
+        plugin_id: String,
+        /// 独占外部 clone 根路径（删除失败）。
+        path: String,
+    },
     /// settings.json 持锁写 I/O 失败。
     #[error("settings write io error: {0}")]
     Io(#[from] io::Error),
@@ -1628,14 +1636,20 @@ pub async fn uninstall_plugin(
         if let Some(ip) = rec.install_path.as_deref().filter(|s| !s.is_empty()) {
             if !ext_clone_still_referenced {
                 // #271：只删 plugin 独占外部 clone；共享 catalog 树保留（归 marketplace 级清理）。
+                // #325：删除失败必须在任何 registry 注销 / MCP 停摘 / 账本与 intent 写入之前 fail-closed
+                //（对齐 python `InstallPathRemovalError`；保持账本+intent+skills 不变，可重试）。
                 if remove_plugin_install_path(Path::new(ip), home, &marketplace, &plugin)
                     == crate::settings::reconciler::InstallPathRemoval::Failed
                 {
                     tracing::error!(
                         plugin = %plugin_id,
                         path = %ip,
-                        "uninstall: failed to remove exclusive plugin clone; residual tree remains"
+                        "uninstall: failed to remove exclusive plugin clone; keeping ledger, intent and skills"
                     );
+                    return Err(PluginInstallError::InstallPathRemovalFailed {
+                        plugin_id: plugin_id.to_string(),
+                        path: ip.to_string(),
+                    });
                 }
             }
         }
@@ -3686,6 +3700,90 @@ mod tests {
             "共享 catalog MUST NOT 因外部 plugin 卸载删除"
         );
         assert!(ledger_records(&home, &env, "audit@acme").is_empty());
+    }
+
+    /// #325 🟡10：独占外部 clone 删除失败 → uninstall 在任何 registry 注销/停摘/账本/intent 写入前
+    /// 返回 `Err(InstallPathRemovalFailed)`；账本 + intent + skills 全部保持不变。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uninstall_removal_failure_keeps_ledger_intent_registry_325() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let plugin_repo = tmp.path().join("plugin-repo");
+        let url = build_plugin_git_repo(&plugin_repo);
+        let repo = tmp.path().join("repo");
+        let source = build_marketplace_repo_with_entries(
+            &repo,
+            &[("audit", serde_json::json!({"source": "url", "url": url}))],
+        );
+        let (home, env) = setup_home_with_catalog(&tmp, source).await;
+        let mut reg = SkillRegistry::new();
+        install_plugin(
+            "audit@acme",
+            &mut reg,
+            &home,
+            InstallOptions {
+                env: Some(&env),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let ext_root = home.join("marketplace/.plugins/acme/audit");
+        assert!(ext_root.is_dir());
+        assert!(
+            reg.contains("audit:code-review"),
+            "安装后 registry 应有 plugin SKILL"
+        );
+        let refs_before = reg.all_refs();
+
+        // 把独占外部 clone 换成指向盘外的 symlink → safe_rmtree 拒删 → Failed。
+        fs::remove_dir_all(&ext_root).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep"), b"x").unwrap();
+        symlink(&outside, &ext_root).unwrap();
+
+        let err = uninstall_plugin(
+            "audit@acme",
+            &mut reg,
+            &home,
+            UninstallOptions {
+                env: Some(&env),
+                ..Default::default()
+            },
+            &HashSet::new(),
+            None,
+        )
+        .await
+        .expect_err("删除失败必须返回 Err");
+        assert!(
+            matches!(
+                err,
+                PluginInstallError::InstallPathRemovalFailed { ref plugin_id, .. }
+                    if plugin_id == "audit@acme"
+            ),
+            "{err:?}"
+        );
+        assert!(
+            !ledger_records(&home, &env, "audit@acme").is_empty(),
+            "删除失败必须保留 installed_plugins 账本记录"
+        );
+        assert!(
+            load_installed_plugins_intent(Some(&home), Some(&env))
+                .account
+                .installed_plugins
+                .contains("audit@acme"),
+            "删除失败必须保留安装意图"
+        );
+        assert_eq!(
+            reg.all_refs(),
+            refs_before,
+            "删除失败不得注销/改动 registry"
+        );
+        assert!(reg.contains("audit:code-review"));
+        assert!(outside.join("keep").exists(), "盘外目标不得被删");
     }
 
     /// 多 scope × Git 源：仅卸 user 时其余 scope 仍依赖同一外部 clone，不得删除；全卸尽后才删。

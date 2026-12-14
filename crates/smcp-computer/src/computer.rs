@@ -1639,9 +1639,25 @@ impl<S: Session> Computer<S> {
             )
             .await
         };
-        // #325：prune 失败（合法名但 pruned 为空）且无 plugin 被卸载 → 无实际变更，不标脏/不广播。
+        // #325：prune 失败（合法名但 pruned 为空）且无 plugin 被卸载时，若 clone 已实际删除（clone 删成功 +
+        // 外部树 IO 失败的部分态，SKILL 已注销）仍须标脏/广播；clone 路径仍在（预检/守卫拒绝、无实际
+        // 变更）才不标脏/不广播。
         if let Ok(outcome) = &res {
-            if !outcome.pruned.is_empty() || !outcome.uninstalled_plugins.is_empty() {
+            let clone_absent = matches!(
+                std::fs::symlink_metadata(crate::skills::home::marketplace_skill_dir(
+                    &home,
+                    name,
+                    &[]
+                )),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            let partial_prune = crate::settings::is_valid_marketplace_name(name)
+                && outcome.pruned.is_empty()
+                && clone_absent;
+            if !outcome.pruned.is_empty()
+                || !outcome.uninstalled_plugins.is_empty()
+                || partial_prune
+            {
                 self.mark_skills_dirty();
                 self.emit_governance_config_change().await;
             }
@@ -7484,6 +7500,122 @@ mod tests {
 
     /// #267：Computer 级 `--settings`（flag 层）接线——flag settings 的 `enabledPlugins` 引用参与
     /// remove/re-add 守卫；同一操作无 flag 层则放行。
+    /// #325 🟡9：prune 部分失败（clone 已删 + 外部树 IO 失败 → SKILL 已注销、账本保留）必须标脏（可见），
+    /// 且状态与文案一致（clone 不在、市场账本可重试、registry 无残留 SKILL）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn computer_remove_marketplace_partial_prune_marks_dirty_325() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let computer = Computer::new("c325", SilentSession::new("s"), None, None, false, false)
+            .with_skill_home(home.clone())
+            .with_blob_cache_root(tmp.path().join("blob"))
+            .with_config_env({
+                let env: EnvMap = std::iter::once((
+                    "XDG_CONFIG_HOME".to_string(),
+                    tmp.path().join("xdg").to_string_lossy().into_owned(),
+                ))
+                .collect();
+                env
+            });
+        let clone_dir = home.join("marketplace/acme");
+        std::fs::create_dir_all(&clone_dir).unwrap();
+        crate::settings::store::update_known_marketplaces(
+            |file| {
+                file.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::KnownMarketplaceEntry {
+                        source: serde_json::json!({"type": "git", "url": "https://example.com/acme.git"}),
+                        manifest_name_baseline: None,
+                        extra: serde_json::Map::new(),
+                    },
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        let locked = home.join("marketplace/.plugins/acme/audit");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("keep"), b"y").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        computer
+            .skill_registry_arc()
+            .write()
+            .await
+            .register(A2CSkillRef {
+                name: "audit:code-review".to_string(),
+                source: "marketplace:acme".to_string(),
+                uri: None,
+                path: clone_dir.to_string_lossy().into_owned(),
+                description: "d".to_string(),
+                license: None,
+                compatibility: None,
+                allowed_tools: None,
+                tags: None,
+                version: None,
+                skill_metadata: None,
+            });
+        assert!(!computer.skill_settlement_pending(), "初始无挂起去抖窗口");
+
+        let outcome = computer
+            .remove_marketplace(
+                "acme",
+                RemoveMarketplaceParams {
+                    keep_plugins: true,
+                    hooks: None,
+                },
+            )
+            .await
+            .unwrap();
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+
+        assert!(
+            outcome.pruned.is_empty(),
+            "部分失败 pruned 为空: {outcome:?}"
+        );
+        assert!(
+            computer.skill_settlement_pending(),
+            "部分 prune（已注销 SKILL）必须标脏/广播"
+        );
+        assert!(!clone_dir.exists(), "clone 已删除");
+        assert!(
+            crate::settings::load_known_marketplaces(Some(&home), None)
+                .account
+                .marketplaces
+                .contains_key("acme"),
+            "部分失败必须保留账本条目以便重试"
+        );
+        let registry = computer.skill_registry_arc();
+        assert!(
+            !registry.read().await.contains("audit:code-review"),
+            "clone 已删时 SKILL 必须注销（registry 与磁盘一致）"
+        );
+        assert!(locked.join("keep").exists(), "外部树 IO 失败残留");
+
+        // 重试 remove：外部树可删后收敛（账本条目随之移除）。
+        let retry = computer
+            .remove_marketplace(
+                "acme",
+                RemoveMarketplaceParams {
+                    keep_plugins: true,
+                    hooks: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.pruned, vec!["acme".to_string()]);
+        assert!(
+            !crate::settings::load_known_marketplaces(Some(&home), None)
+                .account
+                .marketplaces
+                .contains_key("acme"),
+            "重试成功后账本条目移除"
+        );
+    }
+
     #[tokio::test]
     async fn computer_add_marketplace_flag_layer_reference_guard_267() {
         let tmp = tempfile::TempDir::new().unwrap();

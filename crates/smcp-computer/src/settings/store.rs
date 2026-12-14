@@ -1104,6 +1104,65 @@ pub(crate) fn resolve_install_location(path: &Path) -> String {
         .to_string()
 }
 
+/// #325：合成 `known_marketplaces` 条目的字段集（与 [`KnownMarketplaceRecord`] 同形 + 显式 baseline）。
+#[derive(Clone, Copy)]
+pub(crate) struct MarketplaceEntryFields<'a> {
+    /// marketplace git 源。
+    pub source: &'a Value,
+    /// 显式 `manifestNameBaseline`（`None` → 保留 prior 基线）。
+    pub manifest_name_baseline: Option<&'a str>,
+    /// clone 落点。
+    pub install_location: &'a Path,
+    /// HEAD commit SHA。
+    pub commit_sha: Option<&'a str>,
+    /// autoUpdate 旗。
+    pub auto_update: bool,
+    /// 本次是否实际 clone/pull（决定 lastUpdated 是否刷新）。
+    pub changed: bool,
+}
+
+/// 合成 `known_marketplaces` 条目（recorder 与 reconciler rebind 共用的单点字段组装）/ Compose an entry。
+///
+/// 以 `prior.extra` 为基底保留未知扩展键（#272），清除 recorder 管理的键后重写
+/// `installLocation` / `lastUpdated` / `commitSha` / `autoUpdate`；`manifestNameBaseline`
+/// 新值优先、`None` 时保留 prior。
+pub(crate) fn compose_known_marketplace_entry(
+    prior: Option<&KnownMarketplaceEntry>,
+    fields: MarketplaceEntryFields<'_>,
+) -> KnownMarketplaceEntry {
+    let now = now_iso8601();
+    let prior_last_updated = prior
+        .and_then(|e| e.extra.get("lastUpdated"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let last_updated = resolve_last_updated(prior_last_updated, fields.changed, &now);
+
+    let mut extra = prior.map(|e| e.extra.clone()).unwrap_or_default();
+    for key in ["installLocation", "lastUpdated", "commitSha", "autoUpdate"] {
+        extra.remove(key);
+    }
+    extra.insert(
+        "installLocation".to_string(),
+        Value::String(resolve_install_location(fields.install_location)),
+    );
+    extra.insert("lastUpdated".to_string(), Value::String(last_updated));
+    if let Some(sha) = fields.commit_sha {
+        extra.insert("commitSha".to_string(), Value::String(sha.to_string()));
+    }
+    if fields.auto_update {
+        extra.insert("autoUpdate".to_string(), Value::Bool(true));
+    }
+    let manifest_name_baseline = fields
+        .manifest_name_baseline
+        .map(str::to_string)
+        .or_else(|| prior.and_then(|e| e.manifest_name_baseline.clone()));
+    KnownMarketplaceEntry {
+        source: fields.source.clone(),
+        manifest_name_baseline,
+        extra,
+    }
+}
+
 // ===========================================================================
 // 治理存储接缝实现 / Governance store seam impl
 // ===========================================================================
@@ -1165,44 +1224,22 @@ impl KnownMarketplaceRecorder for FileSkillGovernanceStore {
     }
 
     fn record_with_baseline(&self, rec: KnownMarketplaceRecord<'_>, baseline: Option<&str>) {
-        let now = now_iso8601();
         let res = update_known_marketplaces_checked(Some(&self.home), self.env(), |file| {
             let prior = file.account.marketplaces.get(rec.name).cloned();
-            let prior_last_updated = prior
-                .as_ref()
-                .and_then(|e| e.extra.get("lastUpdated"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let last_updated = resolve_last_updated(prior_last_updated, rec.changed, &now);
-
-            // 以 prior extra 为基底：保留未知扩展键（#272），并清除 recorder 管理的键后重写。
-            let mut extra = prior.as_ref().map(|e| e.extra.clone()).unwrap_or_default();
-            for key in ["installLocation", "lastUpdated", "commitSha", "autoUpdate"] {
-                extra.remove(key);
-            }
-            extra.insert(
-                "installLocation".to_string(),
-                Value::String(resolve_install_location(rec.install_location)),
-            );
-            extra.insert("lastUpdated".to_string(), Value::String(last_updated));
-            if let Some(sha) = rec.commit_sha {
-                extra.insert("commitSha".to_string(), Value::String(sha.to_string()));
-            }
-            if rec.auto_update {
-                extra.insert("autoUpdate".to_string(), Value::Bool(true));
-            }
-            // #272：新值优先；未提供时保留既有基线（legacy 首次 refresh 由调用方提供）。
-            let manifest_name_baseline = baseline
-                .map(str::to_string)
-                .or_else(|| prior.and_then(|e| e.manifest_name_baseline));
-            file.account.marketplaces.insert(
-                rec.name.to_string(),
-                KnownMarketplaceEntry {
-                    source: rec.source.clone(),
-                    manifest_name_baseline,
-                    extra,
+            let entry = compose_known_marketplace_entry(
+                prior.as_ref(),
+                MarketplaceEntryFields {
+                    source: rec.source,
+                    manifest_name_baseline: baseline,
+                    install_location: rec.install_location,
+                    commit_sha: rec.commit_sha,
+                    auto_update: rec.auto_update,
+                    changed: rec.changed,
                 },
             );
+            file.account
+                .marketplaces
+                .insert(rec.name.to_string(), entry);
             ((), true)
         });
         if let Err(e) = res {

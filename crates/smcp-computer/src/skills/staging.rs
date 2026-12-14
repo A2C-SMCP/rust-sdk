@@ -908,14 +908,49 @@ async fn git_clone_plugin(
     })
 }
 
-/// `<clone>/origin` remote URL（失败 → `None`）/ the clone's origin remote URL。
+/// `dir` 自身是否为 git 仓库根（`rev-parse --show-toplevel` canonicalize 后等于 `canonicalize(dir)`）。
+///
+/// #325：git 的父级仓库发现会让 `git -C <非仓库目录>` 解析到父仓库（origin/HEAD 属于父仓库）；
+/// 所有读取 clone origin / HEAD sha 的调用必须先证明目录本身是仓库根。
+pub(crate) async fn is_git_repo_root(dir: &Path, timeout: Duration, env: Option<&EnvMap>) -> bool {
+    let Ok(real_dir) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    let dir_s = dir.to_string_lossy().into_owned();
+    let Ok(out) = run_git(
+        &["-C", &dir_s, "rev-parse", "--show-toplevel"],
+        timeout,
+        env,
+    )
+    .await
+    else {
+        return false;
+    };
+    let top = out.trim();
+    if top.is_empty() {
+        return false;
+    }
+    std::fs::canonicalize(top)
+        .ok()
+        .is_some_and(|real_top| real_top == real_dir)
+}
+
+/// `<clone>/origin` remote URL（失败 / 非仓库根 → `None`）/ the clone's origin remote URL。
 ///
 /// #272 供 `no_clone` 重注册路径证明账本丢失的 catalog 与请求 source 同源。
+/// #325：限定 `clone_dir` 自身为 git 仓库根，阻断父级仓库发现绕过。
 pub(crate) async fn git_remote_origin(
     clone_dir: &Path,
     timeout: Duration,
     env: Option<&EnvMap>,
 ) -> Option<String> {
+    if !is_git_repo_root(clone_dir, timeout, env).await {
+        tracing::warn!(
+            dir = %clone_dir.display(),
+            "git remote origin skipped: not a git repository root"
+        );
+        return None;
+    }
     let dir = clone_dir.to_string_lossy().into_owned();
     run_git(&["-C", &dir, "remote", "get-url", "origin"], timeout, env)
         .await
@@ -924,12 +959,21 @@ pub(crate) async fn git_remote_origin(
         .filter(|url| !url.is_empty())
 }
 
-/// `git rev-parse HEAD`（失败 → `None`）/ HEAD sha, `None` on failure。
+/// `git rev-parse HEAD`（失败 / 非仓库根 → `None`）/ HEAD sha, `None` on failure。
+///
+/// #325：限定 `dest` 自身为 git 仓库根（防父级仓库发现把父仓库 HEAD 当 clone HEAD）。
 pub(crate) async fn git_head_sha(
     dest: &Path,
     timeout: Duration,
     env: Option<&EnvMap>,
 ) -> Option<String> {
+    if !is_git_repo_root(dest, timeout, env).await {
+        tracing::warn!(
+            dest = %dest.display(),
+            "git rev-parse HEAD skipped: not a git repository root"
+        );
+        return None;
+    }
     let dest_s = dest.to_string_lossy().into_owned();
     match run_git(&["-C", &dest_s, "rev-parse", "HEAD"], timeout, env).await {
         Ok(out) => {
@@ -1493,7 +1537,7 @@ pub enum MarketplaceStageError {
     /// 工作目录 rename / swap 失败。
     #[error("marketplace work-dir operation failed for {marketplace:?}")]
     WorkDirIo { marketplace: String },
-    /// 清单缺失或不可读。
+    /// 清单缺失、不可读或结构非法（如 `plugins` 非数组）。
     #[error("marketplace manifest is missing or unreadable")]
     ManifestUnreadable,
     /// 清单顶层 `name` 缺失。
@@ -1672,6 +1716,25 @@ fn apply_manifest_policy(
             }),
         },
     }
+}
+
+/// #325：离线复用既有 clone 前的清单校验（与 refresh 路径同一策略）。
+///
+/// 复用 [`apply_manifest_policy`] 的 baseline 语义（有 baseline 时改名/缺失/非法拒绝；legacy
+/// `baseline = None` 接受并返回 advisory），并追加 `plugins` 必须为数组的结构校验；清单缺失/损坏
+/// 一律 `ManifestUnreadable`（离线复用没有上游来料可自愈，不得报健康）。
+pub(crate) fn validate_marketplace_manifest_for_offline_reuse(
+    registered: &str,
+    baseline: Option<&str>,
+    clone_dir: &Path,
+) -> Result<Option<(ManifestAdvisory, String)>, MarketplaceStageError> {
+    let manifest = read_marketplace_manifest(clone_dir)
+        .map_err(|_| MarketplaceStageError::ManifestUnreadable)?;
+    let decision = apply_manifest_policy(registered, baseline, Some(&manifest), true)?;
+    if !manifest.get("plugins").is_some_and(Value::is_array) {
+        return Err(MarketplaceStageError::ManifestUnreadable);
+    }
+    Ok(decision.advisory)
 }
 
 /// 工作目录唯一 id（进程 + 纳秒 + 进程内序号）/ unique work-dir id.
@@ -2022,6 +2085,25 @@ async fn read_manifest_at_commit(
             Ok((None, present))
         }
     }
+}
+
+/// #325：读取 clone `HEAD` 提交中的 marketplace 清单（**限定 clone 自身为 git 仓库根**）。
+///
+/// 返回语义同 [`read_manifest_at_commit`]（commit 绑定 `HEAD`）：解析失败/不可读 → `Err`；
+/// 文件缺失 → `Ok((None, false))`；非仓库根 → `Err`。rebind 的 baseline 必须来自已提交的 HEAD
+/// 而不是可能被脏改的工作树。
+pub(crate) async fn read_manifest_at_head(
+    clone_dir: &Path,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Result<(Option<Map<String, Value>>, bool), SkillStagingError> {
+    if !is_git_repo_root(clone_dir, timeout, env).await {
+        return Err(SkillStagingError::new(format!(
+            "not a git repository root: {}",
+            clone_dir.display()
+        )));
+    }
+    read_manifest_at_commit(clone_dir, Some("HEAD"), timeout, env).await
 }
 
 /// `git merge --ff-only <sha>`（只提交**已校验**的 commit）/ Fast-forward to the validated commit sha.
