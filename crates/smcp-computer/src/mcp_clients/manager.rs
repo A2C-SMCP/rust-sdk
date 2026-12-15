@@ -33,6 +33,10 @@ use tracing::{debug, error, info, warn};
 /// Computer↔MCP 连接状态确认变化通道（#308；内部，不扩展公共 `McpChangeKind`）。
 type ConnectionStateSender = mpsc::UnboundedSender<(BundleId, bool)>;
 
+/// manager → Computer 的 capability 变化信号（#322）：health give-up 撤路由后需要 bump revision。
+/// 独立于 [`ConnectionStateSender`]，避免污染 #308 的连接状态语义。
+type CapabilityChangedSender = mpsc::UnboundedSender<BundleId>;
+
 /// `list_skill_resources` 单 server 翻页上限（防御非终止 cursor）/ per-server page cap for
 /// `list_skill_resources` (guards a non-terminating cursor)。对标 Python `_MAX_SKILL_LIST_PAGES`。
 const MAX_SKILL_LIST_PAGES: usize = 1000;
@@ -71,6 +75,14 @@ pub struct ExposedToolRoute {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OAuthClearOutcome {
     pub(crate) capability_changed: bool,
+}
+
+/// #322：`stop_all` 的分批结果——记录已发生 capability 变化（已真正停止或已 retire/撤路由）的 bundle。
+///
+/// 中途失败时 Computer 仍需对已停止的 bundle 标 skill 孤儿并刷新 capability。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StopAllOutcome {
+    pub(crate) changed_bundles: Vec<BundleId>,
 }
 
 /// Result of rebuilding the Agent-facing tool projection.
@@ -140,7 +152,8 @@ enum ActiveEntryState {
     /// 活跃 entry 的 live 状态为 `Connected`（幂等命中）/ Entry is live-connected (idempotent hit).
     Connected,
     /// 活跃 entry 已 stale，已移除并撤销路由 / Stale entry was retired and its routes were withdrawn.
-    Retired,
+    /// `routes_withdrawn` 用于 #322 失败路径的 capability revision 判定。
+    Retired { routes_withdrawn: bool },
 }
 
 /// client factory 类型（#152 测试接缝）/ client factory type（test seam）。
@@ -239,6 +252,8 @@ pub struct MCPServerManager {
     /// **不**扩展公共 [`McpChangeKind`]（0.5.2 patch 不得破坏下游穷尽 match）；由 Computer 的
     /// 单消费者任务与变化通知一起 `select!` 消费。
     connection_tx: Arc<RwLock<Option<ConnectionStateSender>>>,
+    /// manager → Computer 的 capability 变化信号（#322）：health give-up 撤路由后发 bundle_id。
+    capability_tx: Arc<RwLock<Option<CapabilityChangedSender>>>,
     /// client factory override（#152 测试接缝）/ client factory override（test seam）。
     ///
     /// `None` → [`start_client_by_id`](Self::start_client_by_id) 用真实 [`client_factory`]；
@@ -266,6 +281,8 @@ struct ProjectionAnchors {
     activation_intents: Weak<RwLock<HashSet<BundleId>>>,
     connection_states: Weak<RwLock<HashMap<BundleId, MCPServerConnectionState>>>,
     active_clients: Weak<RwLock<HashMap<BundleId, StdArc<dyn MCPClientProtocol>>>>,
+    /// #322 review：自然死亡收敛后向 Computer 发连接确认 false（skills 标孤儿）。
+    connection_tx: Weak<RwLock<Option<ConnectionStateSender>>>,
 }
 
 /// 管理器状态 / Manager state
@@ -296,6 +313,15 @@ impl MCPServerManager {
         self.active_clients.read().await.contains_key(bundle_id)
     }
 
+    /// #322 测试/诊断观测接缝：返回 manager remembered 连接状态（不做 live 投影）。
+    #[doc(hidden)]
+    pub async fn remembered_connection_state(
+        &self,
+        bundle_id: &BundleId,
+    ) -> Option<MCPServerConnectionState> {
+        self.connection_states.read().await.get(bundle_id).copied()
+    }
+
     /// 创建新的管理器 / Create new manager
     pub fn new() -> Self {
         let (state_tx, _) = watch::channel(ManagerState::Uninitialized);
@@ -323,6 +349,7 @@ impl MCPServerManager {
             retry_counts: Arc::new(RwLock::new(HashMap::new())),
             change_tx: Arc::new(RwLock::new(None)),
             connection_tx: Arc::new(RwLock::new(None)),
+            capability_tx: Arc::new(RwLock::new(None)),
             client_factory_override: Arc::new(RwLock::new(None)),
             oauth_clients: Arc::new(RwLock::new(HashMap::new())),
             oauth_credential_store: Arc::new(InMemoryOAuthCredentialStore::default()),
@@ -363,6 +390,7 @@ impl MCPServerManager {
             retry_counts: Arc::new(RwLock::new(HashMap::new())),
             change_tx: Arc::new(RwLock::new(None)),
             connection_tx: Arc::new(RwLock::new(None)),
+            capability_tx: Arc::new(RwLock::new(None)),
             client_factory_override: Arc::new(RwLock::new(None)),
             oauth_clients: Arc::new(RwLock::new(HashMap::new())),
             oauth_credential_store: Arc::new(InMemoryOAuthCredentialStore::default()),
@@ -404,6 +432,11 @@ impl MCPServerManager {
     /// 注入连接状态确认变化发送端（#308；内部通道，不扩展公共 [`McpChangeKind`]）。
     pub(crate) async fn set_connection_sender(&self, tx: ConnectionStateSender) {
         *self.connection_tx.write().await = Some(tx);
+    }
+
+    /// 注入 capability 变化发送端（#322；内部通道，health give-up 撤路由后通知 Computer）。
+    pub(crate) async fn set_capability_sender(&self, tx: CapabilityChangedSender) {
+        *self.capability_tx.write().await = Some(tx);
     }
 
     /// 注入 client factory override（#152 测试接缝）/ inject a client factory override（test seam）。
@@ -619,27 +652,42 @@ impl MCPServerManager {
     /// 静默成功」这一与本 Issue 同形的假回执残留（非法值现在**构造不出** `BundleId`，在类型层即被拦）。
     /// 未注册的合法身份键 → 幂等 no-op 但如实返回 `false`（供调用方打真实回执）。
     pub async fn remove_server_by_id(&self, bundle_id: &BundleId) -> Result<bool, ComputerError> {
+        self.remove_server_by_id_with_outcome(bundle_id).await.0
+    }
+
+    /// #322：与 [`Self::remove_server_by_id`] 同语义，额外返回 `capability_changed`——
+    /// stop 失败但已撤路由/移除活跃 client 时 Computer 仍需 bump capability。
+    pub(crate) async fn remove_server_by_id_with_outcome(
+        &self,
+        bundle_id: &BundleId,
+    ) -> (Result<bool, ComputerError>, bool) {
         let lifecycle = self.lifecycle_lock(bundle_id);
         let _lifecycle_guard = lifecycle.lock().await;
         let exists = self.is_known_bundle(bundle_id).await;
         if !exists {
-            self.refresh_structural_tool_routes().await?;
-            return Ok(false);
+            return match self.refresh_structural_tool_routes().await {
+                Ok(()) => (Ok(false), false),
+                Err(error) => (Err(error), false),
+            };
         }
 
         // Retire OAuth before a fallible transport stop so removal always cancels a pending flow.
         let removed_oauth = self.oauth_clients.write().await.remove(bundle_id);
         if let Some(client) = removed_oauth {
-            client
-                .cancel_and_drain_oauth_flow()
-                .await
-                .map_err(|error| {
-                    ComputerError::ConnectionError(format!("failed to drain OAuth flow: {error}"))
-                })?;
+            if let Err(error) = client.cancel_and_drain_oauth_flow().await {
+                let error =
+                    ComputerError::ConnectionError(format!("failed to drain OAuth flow: {error}"));
+                return (Err(error), false);
+            }
         }
 
         // 停止客户端（按 bundle_id）/ Stop client (by bundle_id)
-        self.stop_client_by_id_inner(bundle_id).await?;
+        let (stop_result, stop_changed) =
+            self.stop_client_by_id_inner_with_outcome(bundle_id).await;
+        if let Err(error) = stop_result {
+            // 失败但可能已撤路由/移除活跃 client：把 capability_changed 带回落上抛。
+            return (Err(error), stop_changed);
+        }
 
         // 移除配置 / Remove configuration
         {
@@ -649,9 +697,11 @@ impl MCPServerManager {
         self.server_declarations.write().await.remove(bundle_id);
         self.connection_states.write().await.remove(bundle_id);
         // 刷新工具路由 / Refresh tool routes
-        self.refresh_structural_tool_routes().await?;
+        if let Err(error) = self.refresh_structural_tool_routes().await {
+            return (Err(error), true);
+        }
 
-        Ok(true)
+        (Ok(true), stop_changed)
     }
 
     /// 启动所有启用的服务器 / Start all enabled servers
@@ -755,7 +805,7 @@ impl MCPServerManager {
                 continue;
             }
 
-            withdraw_bundle_tool_routes(
+            let routes_withdrawn = withdraw_bundle_tool_routes(
                 &self.tool_routes,
                 &self.disabled_tools,
                 &self.tool_projection,
@@ -763,7 +813,7 @@ impl MCPServerManager {
                 bundle_id,
             )
             .await;
-            return ActiveEntryState::Retired;
+            return ActiveEntryState::Retired { routes_withdrawn };
         }
     }
 
@@ -771,6 +821,8 @@ impl MCPServerManager {
     ///
     /// The per-server lifecycle lock is held before deciding whether materialization is needed, so
     /// concurrent starts cannot invoke an input resolver more than once for the same actual start.
+    /// 保留既有签名供测试使用；生产路径（Computer）改用 `_with_outcome` 版本（#322）。
+    #[allow(dead_code)]
     pub(crate) async fn start_client_by_id_materialized<F, Fut>(
         &self,
         bundle_id: &BundleId,
@@ -781,13 +833,34 @@ impl MCPServerManager {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<MCPServerConfig, ComputerError>>,
     {
+        self.start_client_by_id_materialized_with_outcome(bundle_id, disabled, materialize)
+            .await
+            .0
+    }
+
+    /// #322：与 [`Self::start_client_by_id_materialized`] 同语义，额外返回 `capability_changed`。
+    /// 失败但已撤路由（stale 清退 / connect 失败 / 激活后 refresh 失败）时为 `true`，供 Computer
+    /// 在失败路径补 bump capability revision；幂等命中与早退失败为 `false`。
+    pub(crate) async fn start_client_by_id_materialized_with_outcome<F, Fut>(
+        &self,
+        bundle_id: &BundleId,
+        disabled: bool,
+        materialize: F,
+    ) -> (Result<bool, ComputerError>, bool)
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<MCPServerConfig, ComputerError>>,
+    {
         let lifecycle = self.lifecycle_lock(bundle_id);
         let _lifecycle_guard = lifecycle.lock().await;
 
         if !self.is_known_bundle(bundle_id).await {
-            return Err(ComputerError::InvalidConfiguration(format!(
-                "Unknown server bundle_id: {bundle_id}"
-            )));
+            return (
+                Err(ComputerError::InvalidConfiguration(format!(
+                    "Unknown server bundle_id: {bundle_id}"
+                ))),
+                false,
+            );
         }
         // #254 S1：幂等命中只看 **live state**（Connected）。stale entry 不在此清退——retire 会改变
         // `project_one` 的 live→remembered 回退（Disconnected → Error），而下面 materialize / OAuth
@@ -798,19 +871,33 @@ impl MCPServerManager {
             clients.get(bundle_id).cloned()
         };
         if live_entry.is_some_and(|client| client.state() == ClientState::Connected) {
-            return Ok(false);
+            return (Ok(false), false);
         }
         if disabled {
-            return Err(ComputerError::InvalidConfiguration(format!(
-                "Cannot start disabled server: {bundle_id}"
-            )));
+            return (
+                Err(ComputerError::InvalidConfiguration(format!(
+                    "Cannot start disabled server: {bundle_id}"
+                ))),
+                false,
+            );
         }
 
-        let config = materialize().await?;
-        self.retire_oauth_client(bundle_id).await?;
-        self.replace_materialized_config(bundle_id, config).await?;
-        self.start_client_by_id_inner(bundle_id).await?;
-        Ok(true)
+        let config = match materialize().await {
+            Ok(config) => config,
+            Err(error) => return (Err(error), false),
+        };
+        if let Err(error) = self.retire_oauth_client(bundle_id).await {
+            return (Err(error), false);
+        }
+        if let Err(error) = self.replace_materialized_config(bundle_id, config).await {
+            return (Err(error), false);
+        }
+        let (result, capability_changed) =
+            self.start_client_by_id_inner_with_outcome(bundle_id).await;
+        match result {
+            Ok(()) => (Ok(true), capability_changed),
+            Err(error) => (Err(error), capability_changed),
+        }
     }
 
     async fn replace_materialized_config(
@@ -852,6 +939,16 @@ impl MCPServerManager {
     }
 
     async fn start_client_by_id_inner(&self, bundle_id: &BundleId) -> Result<(), ComputerError> {
+        self.start_client_by_id_inner_with_outcome(bundle_id)
+            .await
+            .0
+    }
+
+    /// #322：启动主体，额外返回 `capability_changed`（stale 清退 / 失败撤路由 / 激活后 refresh 失败）。
+    async fn start_client_by_id_inner_with_outcome(
+        &self,
+        bundle_id: &BundleId,
+    ) -> (Result<(), ComputerError>, bool) {
         // 获取配置 / Get configuration
         let config = {
             let configs = self.servers_config.read().await;
@@ -865,23 +962,32 @@ impl MCPServerManager {
                 .read()
                 .await
                 .contains_key(bundle_id) => {
-                return Err(ComputerError::InvalidConfiguration(format!(
-                    "Server bundle_id {bundle_id} has no materialized config; start it through Computer"
-                )))
+                return (
+                    Err(ComputerError::InvalidConfiguration(format!(
+                        "Server bundle_id {bundle_id} has no materialized config; start it through Computer"
+                    ))),
+                    false,
+                )
             }
             None => {
-                return Err(ComputerError::InvalidConfiguration(format!(
-                    "Unknown server bundle_id: {bundle_id}"
-                )))
+                return (
+                    Err(ComputerError::InvalidConfiguration(format!(
+                        "Unknown server bundle_id: {bundle_id}"
+                    ))),
+                    false,
+                )
             }
         };
 
         let server_name = config.name().to_string();
         if config.disabled() {
-            return Err(ComputerError::InvalidConfiguration(format!(
-                "Cannot start disabled server: {}",
-                server_name
-            )));
+            return (
+                Err(ComputerError::InvalidConfiguration(format!(
+                    "Cannot start disabled server: {}",
+                    server_name
+                ))),
+                false,
+            );
         }
 
         // `start` first records the accepted control-plane intent. A subsequent OAuth challenge
@@ -898,6 +1004,7 @@ impl MCPServerManager {
         // 排队的写锁构成 ABBA 死锁（同「fire 不得在 manager 锁内调用」不变量）。
         // #254 S1：以 live state 为准——Connected 才是幂等命中；stale（如健康重连失败遗留的
         // Disconnected entry）先移除 + generation bump + 撤路由，再走下面的真实启动。
+        let mut capability_changed = false;
         match self.inspect_and_retire_stale_active_client(bundle_id).await {
             ActiveEntryState::Connected => {
                 self.connection_states
@@ -905,9 +1012,12 @@ impl MCPServerManager {
                     .await
                     .insert(bundle_id.clone(), MCPServerConnectionState::Connected);
                 self.fire_projected_if_changed(bundle_id).await;
-                return Ok(()); // 已经启动 / Already started
+                return (Ok(()), false); // 已经启动 / Already started
             }
-            ActiveEntryState::Absent | ActiveEntryState::Retired => {}
+            ActiveEntryState::Absent => {}
+            ActiveEntryState::Retired { routes_withdrawn } => {
+                capability_changed |= routes_withdrawn;
+            }
         }
 
         self.connection_states
@@ -921,6 +1031,27 @@ impl MCPServerManager {
         let client: StdArc<dyn MCPClientProtocol> = match config.clone() {
             MCPServerConfig::Http(http) => {
                 let existing = { self.oauth_clients.read().await.get(bundle_id).cloned() };
+                // #322 review：自然死亡后缓存的 Error 态 HTTP client 不可 connect（can_connect 仅
+                // Initialized|Disconnected）；先 best-effort 拆除回 Disconnected，仍不可连则移出缓存
+                // 并新建，避免 start_client_by_id / start_all 永久复用死 client。
+                let existing = match existing {
+                    Some(existing) if existing.state() == ClientState::Error => {
+                        if let Err(error) = existing.disconnect().await {
+                            warn!(
+                                bundle_id = %bundle_id,
+                                error = %error,
+                                "Failed to reset Error-state cached HTTP client; recreating"
+                            );
+                        }
+                        if existing.state() == ClientState::Error {
+                            self.oauth_clients.write().await.remove(bundle_id);
+                            None
+                        } else {
+                            Some(existing)
+                        }
+                    }
+                    other => other,
+                };
                 let concrete = if let Some(existing) = existing {
                     existing.set_notify(notify);
                     existing
@@ -960,14 +1091,40 @@ impl MCPServerManager {
             let owner = bundle_id.clone();
             let anchors = self.projection_anchors();
             let epochs = Arc::downgrade(&self.tool_session_epochs);
-            client.set_state_change_callback(Box::new(move |_from, _to| {
+            // #322：仅持弱引用，避免 client → callback → client 强引用环；迟到回调靠 ptr_eq 防覆盖。
+            // 捕获 per-bundle lifecycle 锁，使 Error 收敛与 start/stop/health 重连串行（#322 review）。
+            let lifecycle = self.lifecycle_lock(bundle_id);
+            let client_weak = StdArc::downgrade(&client);
+            client.set_state_change_callback(Box::new(move |_from, to| {
                 if let Some(epochs) = epochs.upgrade() {
                     let mut epochs = epochs.lock().unwrap_or_else(|e| e.into_inner());
                     bump_active_client_generation(&mut epochs, &owner);
                 }
                 let anchors = anchors.clone();
                 let owner = owner.clone();
+                let client_weak = client_weak.clone();
+                let lifecycle = lifecycle.clone();
                 tokio::spawn(async move {
+                    // #322 S5：自然死亡（live Error）经回调收敛 remembered 状态，再发布投影。
+                    let mut converged = false;
+                    if to == ClientState::Error {
+                        if let Some(dead_client) = client_weak.upgrade() {
+                            let lifecycle_guard = lifecycle.lock().await;
+                            converged =
+                                Self::converge_error_remembered(&anchors, &owner, &dead_client)
+                                    .await;
+                            drop(lifecycle_guard);
+                        }
+                    }
+                    if converged {
+                        // #322 review：自然死亡 = 确认 down → 通知 Computer 标 skill 孤儿
+                        // （路由保持不动，工具列表与投影一致）。
+                        if let Some(connection_tx) = anchors.connection_tx.upgrade() {
+                            if let Some(tx) = connection_tx.read().await.as_ref() {
+                                let _ = tx.send((owner.clone(), false));
+                            }
+                        }
+                    }
                     Self::fire_projected(&anchors, &owner).await;
                 });
             }));
@@ -990,7 +1147,7 @@ impl MCPServerManager {
             self.fire_projected_if_changed(bundle_id).await;
             // #254 S1：失败路径不得残留路由——stale 清退已撤一次，这里幂等兜底（失败后诊断/投影
             // 由上面的 Error fire 如实保留，不被任何假成功清除）。
-            withdraw_bundle_tool_routes(
+            capability_changed |= withdraw_bundle_tool_routes(
                 &self.tool_routes,
                 &self.disabled_tools,
                 &self.tool_projection,
@@ -998,21 +1155,26 @@ impl MCPServerManager {
                 bundle_id,
             )
             .await;
-            return Err(match error {
-                MCPClientError::HttpAuthentication(error) => {
-                    ComputerError::HttpAuthentication(error)
-                }
-                MCPClientError::StdioInitialization(error) => ComputerError::StdioInitialization(
-                    crate::mcp_clients::StdioInitializationError::new(
-                        format!("Failed to connect to {}: {}", server_name, error),
-                        error.diagnostic().clone(),
-                    ),
-                ),
-                error => ComputerError::ConnectionError(format!(
-                    "Failed to connect to {}: {}",
-                    server_name, error
-                )),
-            });
+            return (
+                Err(match error {
+                    MCPClientError::HttpAuthentication(error) => {
+                        ComputerError::HttpAuthentication(error)
+                    }
+                    MCPClientError::StdioInitialization(error) => {
+                        ComputerError::StdioInitialization(
+                            crate::mcp_clients::StdioInitializationError::new(
+                                format!("Failed to connect to {}: {}", server_name, error),
+                                error.diagnostic().clone(),
+                            ),
+                        )
+                    }
+                    error => ComputerError::ConnectionError(format!(
+                        "Failed to connect to {}: {}",
+                        server_name, error
+                    )),
+                }),
+                capability_changed,
+            );
         }
 
         // 添加到活动客户端（按 bundle_id）/ Add to active clients (by bundle_id)
@@ -1029,13 +1191,17 @@ impl MCPServerManager {
         self.fire_projected_if_changed(bundle_id).await;
 
         // 刷新工具路由 / Refresh tool routes
-        self.refresh_structural_tool_routes().await?;
+        if let Err(error) = self.refresh_structural_tool_routes().await {
+            // client 已插入 active_clients 并记录 Connected：即使刷新失败，工具投影也可能已变化，
+            // 失败路径必须让 Computer 刷新 capability。
+            return (Err(error), true);
+        }
 
         info!(
             "Client {} (bundle_id={}) started successfully",
             server_name, bundle_id
         );
-        Ok(())
+        (Ok(()), capability_changed)
     }
 
     /// 停止单个客户端（**身份键寻址**）；返回**是否真的停了**/ Stop by bundle_id; returns whether it actually stopped。
@@ -1047,12 +1213,28 @@ impl MCPServerManager {
     /// 本 Issue 要消灭的谎报（拼错的 server 名恰好是合法 bundle_id 字面量时尤甚）。
     /// `Ok(true)` = 确有启动意图或活跃连接被停止；`Ok(false)` = 该身份键既未启动也未连接。
     pub async fn stop_client_by_id(&self, bundle_id: &BundleId) -> Result<bool, ComputerError> {
+        self.stop_client_by_id_with_outcome(bundle_id).await.0
+    }
+
+    /// #322：与 [`Self::stop_client_by_id`] 同语义，额外返回 `capability_changed`。
+    /// 成功停到、或失败但已撤路由/已移除活跃 client 时为 `true`；「无可停」幂等 no-op 为 `false`。
+    pub(crate) async fn stop_client_by_id_with_outcome(
+        &self,
+        bundle_id: &BundleId,
+    ) -> (Result<bool, ComputerError>, bool) {
         let lifecycle = self.lifecycle_lock(bundle_id);
         let _lifecycle_guard = lifecycle.lock().await;
-        self.stop_client_by_id_inner(bundle_id).await
+        self.stop_client_by_id_inner_with_outcome(bundle_id).await
     }
 
     async fn stop_client_by_id_inner(&self, bundle_id: &BundleId) -> Result<bool, ComputerError> {
+        self.stop_client_by_id_inner_with_outcome(bundle_id).await.0
+    }
+
+    async fn stop_client_by_id_inner_with_outcome(
+        &self,
+        bundle_id: &BundleId,
+    ) -> (Result<bool, ComputerError>, bool) {
         let was_started = self.activation_intents.write().await.remove(bundle_id);
         self.fire_projected_if_changed(bundle_id).await;
 
@@ -1066,17 +1248,25 @@ impl MCPServerManager {
                 .insert(bundle_id.clone(), MCPServerConnectionState::Disconnected);
         }
 
-        let was_connected = self.disconnect_client_by_id_inner(bundle_id).await?;
-
-        if was_started || was_connected {
-            info!("Client (bundle_id={}) stopped successfully", bundle_id);
-        } else {
-            debug!(
-                "Server bundle_id={} was neither started nor connected — nothing to stop (idempotent)",
-                bundle_id
-            );
-        }
-        Ok(was_started || was_connected)
+        let (result, retire_changed) = self
+            .disconnect_client_by_id_inner_with_outcome(bundle_id)
+            .await;
+        let capability_changed = matches!(&result, Ok(true)) || retire_changed;
+        let result = match result {
+            Ok(was_connected) => {
+                if was_started || was_connected {
+                    info!("Client (bundle_id={}) stopped successfully", bundle_id);
+                } else {
+                    debug!(
+                        "Server bundle_id={} was neither started nor connected — nothing to stop (idempotent)",
+                        bundle_id
+                    );
+                }
+                Ok(was_started || was_connected)
+            }
+            Err(error) => Err(error),
+        };
+        (result, capability_changed)
     }
 
     /// Retire only the data-plane client while preserving the control-plane activation intent.
@@ -1084,6 +1274,17 @@ impl MCPServerManager {
         &self,
         bundle_id: &BundleId,
     ) -> Result<bool, ComputerError> {
+        self.disconnect_client_by_id_inner_with_outcome(bundle_id)
+            .await
+            .0
+    }
+
+    /// #322：与 [`Self::disconnect_client_by_id_inner`] 同语义，额外返回 `capability_changed`
+    /// （`was_active || routes_withdrawn`）——失败路径已撤路由时 Computer 仍需 bump capability。
+    async fn disconnect_client_by_id_inner_with_outcome(
+        &self,
+        bundle_id: &BundleId,
+    ) -> (Result<bool, ComputerError>, bool) {
         // 移除客户端 / Remove client
         let mut client = {
             let mut clients = self.active_clients.write().await;
@@ -1098,7 +1299,7 @@ impl MCPServerManager {
 
         // #254 S1：先撤路由再 fallible disconnect——旧序在 disconnect 失败时 `?` 早退，路由会停留在
         // 旧表。锁序：此刻不持 `active_clients` 锁（上面移除块的 guard 已释放）。
-        withdraw_bundle_tool_routes(
+        let routes_withdrawn = withdraw_bundle_tool_routes(
             &self.tool_routes,
             &self.disabled_tools,
             &self.tool_projection,
@@ -1106,11 +1307,12 @@ impl MCPServerManager {
             bundle_id,
         )
         .await;
+        let capability_changed = was_active || routes_withdrawn;
 
         // 断开连接 / Disconnect。按 live state 决策（#254 决策：Connected/Error 才尝试 disconnect；
         // Disconnected 视为已停并返回 Ok；真实 disconnect 失败仍上抛）。
-        // 注：`ClientState::Error` 目前仅由死代码 keep-alive 写入，生产传输不可达；若 S5 使其可达，
-        // 传输侧 `can_disconnect`（仅 Connected）的状态守卫会拒绝并由本分支如实上抛，届时随 S5 统一。
+        // #322 S5：`ClientState::Error` 已可由传输惰性死亡检测到达，且 `can_disconnect` 接受 Error，
+        // 故该分支在错误态会真正执行 teardown 并回到 Disconnected。
         let disconnect_result = if let Some(ref mut c) = client {
             match c.state() {
                 ClientState::Connected | ClientState::Error => c.disconnect().await.map_err(|e| {
@@ -1142,12 +1344,16 @@ impl MCPServerManager {
                 .insert(bundle_id.clone(), MCPServerConnectionState::Disconnected);
         }
 
-        disconnect_result?;
+        if let Err(error) = disconnect_result {
+            return (Err(error), capability_changed);
+        }
 
         // 刷新工具路由（幂等，无论是否停到都保持路由一致）/ Refresh tool routes
-        self.refresh_structural_tool_routes().await?;
+        if let Err(error) = self.refresh_structural_tool_routes().await {
+            return (Err(error), capability_changed);
+        }
 
-        Ok(was_active)
+        (Ok(was_active), capability_changed)
     }
 
     /// 重启服务器（**身份键寻址**）/ Restart server (bundle_id-addressed)。#141：公开供 CLI `restart`。
@@ -1274,21 +1480,36 @@ impl MCPServerManager {
 
     /// 停止所有客户端 / Stop all clients
     pub async fn stop_all(&self) -> Result<(), ComputerError> {
+        self.stop_all_with_outcome().await.0
+    }
+
+    /// #322：与 [`Self::stop_all`] 同语义，额外返回已发生 capability 变化的 bundle 列表——
+    /// 分批停止中途失败时，已停/已撤路由/已 retire 的部分仍需 Computer bump capability 并标孤儿。
+    pub(crate) async fn stop_all_with_outcome(
+        &self,
+    ) -> (Result<(), ComputerError>, StopAllOutcome) {
         let mut bundle_ids: HashSet<BundleId> = {
             let clients = self.active_clients.read().await;
             clients.keys().cloned().collect()
         };
         bundle_ids.extend(self.activation_intents.read().await.iter().cloned());
 
+        let mut outcome = StopAllOutcome::default();
         for bundle_id in bundle_ids {
-            self.stop_client_by_id(&bundle_id).await?;
+            let (result, changed) = self.stop_client_by_id_with_outcome(&bundle_id).await;
+            if changed {
+                outcome.changed_bundles.push(bundle_id.clone());
+            }
+            if let Err(error) = result {
+                return (Err(error), outcome);
+            }
         }
 
         // 更新状态 / Update state
         self.update_state(ManagerState::Initialized).await;
 
         info!("All servers stopped successfully");
-        Ok(())
+        (Ok(()), outcome)
     }
 
     /// 清空所有状态 / Clear all state
@@ -2136,7 +2357,56 @@ impl MCPServerManager {
             activation_intents: Arc::downgrade(&self.activation_intents),
             connection_states: Arc::downgrade(&self.connection_states),
             active_clients: Arc::downgrade(&self.active_clients),
+            connection_tx: Arc::downgrade(&self.connection_tx),
         }
+    }
+
+    /// #322 S5：传输自然死亡（live `Error`）经状态回调收敛 manager remembered 状态。
+    ///
+    /// 调用方持有 per-bundle lifecycle 锁（与 start/stop/health 重连串行）。五重 guard 防止陈旧/迟到写入：
+    /// 1. 弱引用 client 已亡（manager 已 drop 或 client 已释放）；
+    /// 2. `dead_client` 当前 live 状态仍为 `Error`（重连/断开已改写则跳过）；
+    /// 3. 当前无 activation intent（已被 stop/remove）；
+    /// 4. `active_clients` 已指向别的 client（`Arc::ptr_eq` 不匹配）；
+    /// 5. remembered 已是 `AuthorizationRequired`（OAuth 清除优先，不得被覆盖）。
+    ///
+    /// 锁序：lifecycle 锁 → 各 manager 锁（分别获取、不嵌套）；本函数不在任何锁内调用 `fire_projected`。
+    /// 返回是否实际写入了 remembered Error（调用方据此发一次 connection-state=false）。
+    async fn converge_error_remembered(
+        anchors: &ProjectionAnchors,
+        bundle_id: &BundleId,
+        dead_client: &StdArc<dyn MCPClientProtocol>,
+    ) -> bool {
+        if dead_client.state() != ClientState::Error {
+            return false;
+        }
+        let (Some(activation_intents), Some(active_clients), Some(connection_states)) = (
+            anchors.activation_intents.upgrade(),
+            anchors.active_clients.upgrade(),
+            anchors.connection_states.upgrade(),
+        ) else {
+            return false;
+        };
+        if !activation_intents.read().await.contains(bundle_id) {
+            return false;
+        }
+        let is_current = active_clients
+            .read()
+            .await
+            .get(bundle_id)
+            .is_some_and(|current| StdArc::ptr_eq(current, dead_client));
+        if !is_current {
+            return false;
+        }
+        let mut states = connection_states.write().await;
+        if matches!(
+            states.get(bundle_id),
+            Some(MCPServerConnectionState::AuthorizationRequired)
+        ) {
+            return false;
+        }
+        states.insert(bundle_id.clone(), MCPServerConnectionState::Error);
+        true
     }
 
     /// 经弱锚点升级后的投影发布（[`Self::fire_projected_if_changed`] 的断环形态）：任一锚点已亡
@@ -2790,6 +3060,13 @@ impl MCPServerManager {
         }
     }
 
+    /// 发布 capability 变化信号（#322）：health give-up 撤路由后由 Computer 消费者 bump revision。
+    pub(crate) async fn notify_capability_changed(&self, bundle_id: &BundleId) {
+        if let Some(tx) = self.capability_tx.read().await.as_ref() {
+            let _ = tx.send(bundle_id.clone());
+        }
+    }
+
     /// 当前活跃（含 Error 待重连）client 的 bundle_id 集（对账用）。
     pub(crate) async fn active_bundle_ids(&self) -> Vec<BundleId> {
         self.active_clients.read().await.keys().cloned().collect()
@@ -3252,17 +3529,25 @@ impl MCPServerManager {
 
                 // 获取所有活动客户端 / Get all active clients
                 // 键 = bundle_id（`active_clients` 的身份键、非 display 名）——下方循环变量即以 `bundle_id` 命名。
-                let clients: Vec<(BundleId, StdArc<dyn MCPClientProtocol>)> = {
+                // #322：同时快照 generation；同 Arc remove/reinsert（ABA）时仅 ptr_eq 不足以证明快照仍当前。
+                let clients: Vec<(BundleId, StdArc<dyn MCPClientProtocol>, u64)> = {
                     let clients_guard = active_clients.read().await;
+                    let generations = active_client_generations.read().await;
                     clients_guard
                         .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .map(|(k, v)| {
+                            (
+                                k.clone(),
+                                v.clone(),
+                                generations.get(k).copied().unwrap_or_default(),
+                            )
+                        })
                         .collect()
                 };
 
                 // 对每个客户端执行健康检查 / Perform health check on each client
                 // 注：`clients` 键（`bundle_id`）源自 `active_clients`（`HashMap<BundleId,_>`），即 server 身份键、非 display 名。
-                for (bundle_id, client) in clients {
+                for (bundle_id, client, snapshot_generation) in clients {
                     let check_result = tokio::time::timeout(
                         std::time::Duration::from_secs(config.timeout_secs),
                         client.health_check(),
@@ -3311,11 +3596,15 @@ impl MCPServerManager {
                             let lifecycle = lifecycle_locks
                                 .get_or_insert_with(bundle_id.clone(), || Mutex::new(()));
                             let _lifecycle_guard = lifecycle.lock().await;
-                            let is_current = active_clients
-                                .read()
-                                .await
-                                .get(&bundle_id)
-                                .is_some_and(|current| StdArc::ptr_eq(current, &client));
+                            let is_current = {
+                                let clients = active_clients.read().await;
+                                let generations = active_client_generations.read().await;
+                                clients
+                                    .get(&bundle_id)
+                                    .is_some_and(|current| StdArc::ptr_eq(current, &client))
+                                    && generations.get(&bundle_id).copied().unwrap_or_default()
+                                        == snapshot_generation
+                            };
                             if !is_current {
                                 retry_counts.write().await.remove(&bundle_id);
                                 continue;
@@ -3365,21 +3654,33 @@ impl MCPServerManager {
                                         manager_ref
                                             .notify_connection_state(&bundle_id, false)
                                             .await;
-                                        let mut clients = active_clients.write().await;
-                                        if clients
-                                            .get(&bundle_id)
-                                            .is_some_and(|current| StdArc::ptr_eq(current, &client))
-                                        {
-                                            clients.remove(&bundle_id);
-                                            let mut generations =
-                                                active_client_generations.write().await;
-                                            bump_active_client_generation(
-                                                &mut generations,
-                                                &bundle_id,
-                                            );
+                                        let is_current = {
+                                            let clients = active_clients.read().await;
+                                            let generations =
+                                                active_client_generations.read().await;
+                                            clients.get(&bundle_id).is_some_and(|current| {
+                                                StdArc::ptr_eq(current, &client)
+                                            }) && generations
+                                                .get(&bundle_id)
+                                                .copied()
+                                                .unwrap_or_default()
+                                                == snapshot_generation
+                                        };
+                                        if is_current {
+                                            let mut clients = active_clients.write().await;
+                                            if clients.get(&bundle_id).is_some_and(|current| {
+                                                StdArc::ptr_eq(current, &client)
+                                            }) {
+                                                clients.remove(&bundle_id);
+                                                let mut generations =
+                                                    active_client_generations.write().await;
+                                                bump_active_client_generation(
+                                                    &mut generations,
+                                                    &bundle_id,
+                                                );
+                                            }
                                         }
-                                        drop(clients);
-                                        withdraw_bundle_tool_routes(
+                                        let routes_withdrawn = withdraw_bundle_tool_routes(
                                             &tool_routes,
                                             &disabled_tools,
                                             &tool_projection,
@@ -3387,6 +3688,10 @@ impl MCPServerManager {
                                             &bundle_id,
                                         )
                                         .await;
+                                        // #322 review：OAuth 边界撤路由后须同步 capability / 工具列表。
+                                        if routes_withdrawn {
+                                            manager_ref.notify_capability_changed(&bundle_id).await;
+                                        }
                                         retry_counts.write().await.remove(&bundle_id);
                                     } else {
                                         connection_states.write().await.insert(
@@ -3411,9 +3716,59 @@ impl MCPServerManager {
                                 max_retries = policy.max_retries,
                                 "Max retries reached for MCP server, giving up"
                             );
+                            // #322 S5：重试耗尽 = 确认 down。主动 retire 数据面、撤路由、清 retry；
+                            // 若撤了路由则发 capability 信号（Agent 不应继续看到已撤工具）。
+                            let lifecycle = manager_ref.lifecycle_lock(&bundle_id);
+                            let _lifecycle_guard = lifecycle.lock().await;
+                            let still_current = {
+                                let clients = active_clients.read().await;
+                                let generations = active_client_generations.read().await;
+                                clients
+                                    .get(&bundle_id)
+                                    .is_some_and(|current| StdArc::ptr_eq(current, &client))
+                                    && generations.get(&bundle_id).copied().unwrap_or_default()
+                                        == snapshot_generation
+                            };
+                            if !still_current {
+                                // 快照过期：client 已被 stop/替换/clear，不得触碰替换者。
+                                retry_counts.write().await.remove(&bundle_id);
+                                continue;
+                            }
+                            // 先移除活跃 entry 再写 remembered 并 fire——project_one 对 Error 偏好
+                            // live 状态，先 fire 会把已退役 client 的 live 状态发布出去。
+                            {
+                                let mut clients = active_clients.write().await;
+                                clients.remove(&bundle_id);
+                                let mut generations = active_client_generations.write().await;
+                                bump_active_client_generation(&mut generations, &bundle_id);
+                            }
+                            connection_states
+                                .write()
+                                .await
+                                .insert(bundle_id.clone(), MCPServerConnectionState::Error);
+                            let routes_withdrawn = withdraw_bundle_tool_routes(
+                                &tool_routes,
+                                &disabled_tools,
+                                &tool_projection,
+                                &tool_owners,
+                                &bundle_id,
+                            )
+                            .await;
+                            // 尽力清理底层传输（S4 起 teardown 有界）；失败只 warn。
+                            if let Err(e) = client.disconnect().await {
+                                warn!(
+                                    bundle_id = %bundle_id,
+                                    error = %e,
+                                    "Failed to disconnect MCP server after health give-up"
+                                );
+                            }
+                            manager_ref.fire_projected_if_changed(&bundle_id).await;
                             // #308：重试耗尽 = 确认 down → 标孤儿。
                             manager_ref.notify_connection_state(&bundle_id, false).await;
-                            // 可以考虑从活动客户端中移除 / Consider removing from active clients
+                            if routes_withdrawn {
+                                manager_ref.notify_capability_changed(&bundle_id).await;
+                            }
+                            retry_counts.write().await.remove(&bundle_id);
                         }
                     } else {
                         // 健康检查通过，重置重试计数 / Health check passed, reset retry count
@@ -4628,12 +4983,135 @@ pub(crate) mod test_support {
         );
         calls
     }
+
+    /// 为该 bundle 播一条路由 / 所有者 / 禁用名 / 投影（#322 移至 test_support，manager 与 computer 测试共用）。
+    /// `withdraw_bundle_tool_routes` 的 names 集由 routes ∪ owners 推导，故两者都要 seed。
+    pub(crate) async fn seed_bundle_routes(
+        manager: &MCPServerManager,
+        bundle_id: &BundleId,
+        exposed: &str,
+    ) {
+        manager.tool_routes.write().await.insert(
+            exposed.to_string(),
+            ExposedToolRoute {
+                bundle_id: bundle_id.clone(),
+                server_name: bundle_id.as_str().to_string(),
+                original_tool_name: "echo".to_string(),
+                alias: None,
+            },
+        );
+        manager
+            .tool_owners
+            .write()
+            .await
+            .insert(exposed.to_string(), bundle_id.clone());
+        let disabled = format!("{exposed}__disabled");
+        manager
+            .disabled_tools
+            .write()
+            .await
+            .insert(disabled.clone());
+        manager
+            .tool_owners
+            .write()
+            .await
+            .insert(disabled, bundle_id.clone());
+        manager
+            .tool_projection
+            .write()
+            .await
+            .insert(exposed.to_string(), serde_json::json!({ "name": "echo" }));
+    }
+
+    pub(crate) async fn assert_bundle_routes_withdrawn(
+        manager: &MCPServerManager,
+        bundle_id: &BundleId,
+        exposed: &str,
+    ) {
+        assert!(!manager.tool_routes.read().await.contains_key(exposed));
+        assert!(!manager.tool_projection.read().await.contains_key(exposed));
+        assert!(!manager.tool_owners.read().await.contains_key(exposed));
+        assert!(!manager
+            .disabled_tools
+            .read()
+            .await
+            .contains(&format!("{exposed}__disabled")));
+        assert!(manager
+            .tool_routes
+            .read()
+            .await
+            .values()
+            .all(|route| route.bundle_id != *bundle_id));
+    }
+
+    /// #322：向 `active_clients` 注入指定 client（computer 测试共用，字段对 computer 模块私有）。
+    pub(crate) async fn inject_active_client(
+        manager: &MCPServerManager,
+        bundle_id: &BundleId,
+        client: StdArc<dyn MCPClientProtocol>,
+    ) {
+        manager
+            .active_clients
+            .write()
+            .await
+            .insert(bundle_id.clone(), client);
+    }
+
+    /// #322：disconnect 必定失败但 live 状态为 Connected 的假 client（stop 失败路径 capability 测试）。
+    pub(crate) struct DisconnectFailClient;
+
+    #[async_trait::async_trait]
+    impl MCPClientProtocol for DisconnectFailClient {
+        fn state(&self) -> ClientState {
+            ClientState::Connected
+        }
+        async fn connect(&self) -> Result<(), MCPClientError> {
+            Ok(())
+        }
+        async fn disconnect(&self) -> Result<(), MCPClientError> {
+            Err(MCPClientError::ConnectionError(
+                "forced disconnect failure".into(),
+            ))
+        }
+        async fn list_tools(&self) -> Result<Vec<Tool>, MCPClientError> {
+            Ok(vec![])
+        }
+        async fn call_tool(
+            &self,
+            _tool: &str,
+            _params: Value,
+        ) -> Result<CallToolResult, MCPClientError> {
+            Err(MCPClientError::ProtocolError("n/a".into()))
+        }
+        async fn list_windows(&self) -> Result<Vec<Resource>, MCPClientError> {
+            Ok(vec![])
+        }
+        async fn list_resources_page(
+            &self,
+            _cursor: Option<String>,
+        ) -> Result<(Vec<Resource>, Option<String>), MCPClientError> {
+            Ok((vec![], None))
+        }
+        async fn get_window_detail(
+            &self,
+            _resource: Resource,
+        ) -> Result<ReadResourceResult, MCPClientError> {
+            Err(MCPClientError::ProtocolError("n/a".into()))
+        }
+        async fn subscribe_window(&self, _resource: Resource) -> Result<(), MCPClientError> {
+            Ok(())
+        }
+        async fn unsubscribe_window(&self, _resource: Resource) -> Result<(), MCPClientError> {
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::test_support::{
-        bid, inject_window_enum, stdio_cfg_with_bundle, WindowEnumClient, WindowListOutcome,
+        assert_bundle_routes_withdrawn, bid, inject_window_enum, seed_bundle_routes,
+        stdio_cfg_with_bundle, WindowEnumClient, WindowListOutcome,
     };
     use super::*;
     use std::collections::HashMap;
@@ -6470,6 +6948,8 @@ mod tests {
             disconnect_calls: AtomicUsize::new(0),
             oauth_required_on_connect: true,
         });
+        let (cap_tx, mut cap_rx) = mpsc::unbounded_channel();
+        manager.set_capability_sender(cap_tx).await;
         manager
             .active_clients
             .write()
@@ -6527,6 +7007,14 @@ mod tests {
         })
         .await
         .expect("OAuth-blocked health reconnect did not retire the client");
+        let cap_bundle = tokio::time::timeout(Duration::from_secs(2), cap_rx.recv())
+            .await
+            .expect("OAuth-blocked retire capability signal not emitted")
+            .expect("capability channel closed");
+        assert_eq!(
+            cap_bundle, bundle_id,
+            "OAuth-required retire that withdrew routes must signal capability change"
+        );
         manager.stop_health_monitor().await;
 
         let runtime = manager.get_server_runtime_statuses().await;
@@ -8723,10 +9211,10 @@ mod tests {
             Ok(())
         }
         async fn disconnect(&self) -> Result<(), MCPClientError> {
-            // 镜像真实传输的状态守卫（base_client.rs:187-190 / 243-257）：仅 Connected 可断开。
+            // 镜像真实传输的状态守卫（base_client.rs:can_disconnect）：Connected/Error 可断开。
             // 否则 pre-fix 的 stop 谎报测试会因「无条件 Ok」假绿（#254 S1 红测试前提）。
             let mut state = self.state.write().unwrap();
-            if *state != ClientState::Connected {
+            if !matches!(*state, ClientState::Connected | ClientState::Error) {
                 return Err(MCPClientError::ConnectionError(format!(
                     "Cannot disconnect in state: {}",
                     *state
@@ -9030,62 +9518,6 @@ mod tests {
         (manager, bundle_id, client)
     }
 
-    /// 为该 bundle 播一条路由 / 所有者 / 禁用名 / 投影。
-    /// `withdraw_bundle_tool_routes` 的 names 集由 routes ∪ owners 推导，故两者都要 seed。
-    async fn seed_bundle_routes(manager: &MCPServerManager, bundle_id: &BundleId, exposed: &str) {
-        manager.tool_routes.write().await.insert(
-            exposed.to_string(),
-            ExposedToolRoute {
-                bundle_id: bundle_id.clone(),
-                server_name: bundle_id.as_str().to_string(),
-                original_tool_name: "echo".to_string(),
-                alias: None,
-            },
-        );
-        manager
-            .tool_owners
-            .write()
-            .await
-            .insert(exposed.to_string(), bundle_id.clone());
-        let disabled = format!("{exposed}__disabled");
-        manager
-            .disabled_tools
-            .write()
-            .await
-            .insert(disabled.clone());
-        manager
-            .tool_owners
-            .write()
-            .await
-            .insert(disabled, bundle_id.clone());
-        manager
-            .tool_projection
-            .write()
-            .await
-            .insert(exposed.to_string(), serde_json::json!({ "name": "echo" }));
-    }
-
-    async fn assert_bundle_routes_withdrawn(
-        manager: &MCPServerManager,
-        bundle_id: &BundleId,
-        exposed: &str,
-    ) {
-        assert!(!manager.tool_routes.read().await.contains_key(exposed));
-        assert!(!manager.tool_projection.read().await.contains_key(exposed));
-        assert!(!manager.tool_owners.read().await.contains_key(exposed));
-        assert!(!manager
-            .disabled_tools
-            .read()
-            .await
-            .contains(&format!("{exposed}__disabled")));
-        assert!(manager
-            .tool_routes
-            .read()
-            .await
-            .values()
-            .all(|route| route.bundle_id != *bundle_id));
-    }
-
     fn fresh_live_state_client() -> Arc<LiveStateClient> {
         Arc::new(live_state_client(
             false,
@@ -9140,6 +9572,419 @@ mod tests {
             .close()
             .await
             .expect("close after a failed reconnect must be Ok");
+        assert!(!manager.active_clients.read().await.contains_key(&bundle_id));
+    }
+
+    // =========================================================================
+    // #322 S5：自然死亡收敛 / health give-up retire / 失败路径 capability
+    // =========================================================================
+
+    #[tokio::test]
+    async fn live_error_callback_converges_remembered_and_projects_error() {
+        let status = Arc::new(RuntimeStatus::new());
+        let mut rx = status.subscribe();
+        let manager = MCPServerManager::new().with_runtime_status(Arc::clone(&status));
+        let client: StdArc<super::super::base_client::BaseMCPClient<&'static str>> =
+            Arc::new(super::super::base_client::BaseMCPClient::new("dead"));
+        let factory_client = client.clone();
+        let factory: ClientFactory =
+            Arc::new(move |_, _| factory_client.clone() as StdArc<dyn MCPClientProtocol>);
+        manager.set_client_factory(Some(factory)).await;
+        manager
+            .add_or_update_server(stdio_cfg_with_bundle("dead", Some("dead")))
+            .await
+            .unwrap();
+        let bundle_id = bid("dead");
+        manager.start_client_by_id(&bundle_id).await.unwrap();
+        let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
+        manager.set_connection_sender(conn_tx).await;
+        let _ = collect_status_changes(&mut rx, 200).await;
+
+        client.update_state(ClientState::Error).await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if manager
+                    .connection_states
+                    .read()
+                    .await
+                    .get(&bundle_id)
+                    .copied()
+                    == Some(MCPServerConnectionState::Error)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("live Error callback did not converge remembered state");
+
+        // #322 review：自然死亡 = 确认 down → 发一次 connection-state=false（Computer 标 skill 孤儿）。
+        let (emitted_bundle, connected) =
+            tokio::time::timeout(Duration::from_secs(2), conn_rx.recv())
+                .await
+                .expect("natural-death connection-state event not emitted")
+                .expect("connection-state channel closed");
+        assert_eq!(emitted_bundle, bundle_id);
+        assert!(!connected, "natural death must emit connected=false");
+
+        let changes = collect_status_changes(&mut rx, 300).await;
+        let (_, last) = changes
+            .last()
+            .expect("live Error callback must publish a status event");
+        assert_eq!(last.bundle_id, bundle_id);
+        assert_eq!(last.activation, MCPServerActivationState::Started);
+        assert_eq!(last.connection, MCPServerConnectionState::Error);
+        let snapshot = manager.get_server_runtime_statuses().await;
+        let row = snapshot.iter().find(|s| s.bundle_id == bundle_id).unwrap();
+        assert_eq!(row, last, "resync：快照投影必须与事件一致");
+    }
+
+    #[tokio::test]
+    async fn stale_error_callback_cannot_clobber_replacement() {
+        let status = Arc::new(RuntimeStatus::new());
+        let manager = MCPServerManager::new().with_runtime_status(Arc::clone(&status));
+        let old_client: StdArc<super::super::base_client::BaseMCPClient<&'static str>> =
+            Arc::new(super::super::base_client::BaseMCPClient::new("old"));
+        let factory_client = old_client.clone();
+        let factory: ClientFactory =
+            Arc::new(move |_, _| factory_client.clone() as StdArc<dyn MCPClientProtocol>);
+        manager.set_client_factory(Some(factory)).await;
+        manager
+            .add_or_update_server(stdio_cfg_with_bundle("stale", Some("stale")))
+            .await
+            .unwrap();
+        let bundle_id = bid("stale");
+        manager.start_client_by_id(&bundle_id).await.unwrap();
+
+        let replacement =
+            Arc::new(super::super::base_client::BaseMCPClient::<&'static str>::new("new"));
+        replacement.update_state(ClientState::Connected).await;
+        let replacement_dyn: StdArc<dyn MCPClientProtocol> = replacement.clone();
+        manager
+            .active_clients
+            .write()
+            .await
+            .insert(bundle_id.clone(), replacement_dyn.clone());
+        manager
+            .connection_states
+            .write()
+            .await
+            .insert(bundle_id.clone(), MCPServerConnectionState::Connected);
+
+        old_client.update_state(ClientState::Error).await;
+        sleep(Duration::from_millis(150)).await;
+
+        assert_eq!(
+            manager
+                .connection_states
+                .read()
+                .await
+                .get(&bundle_id)
+                .copied(),
+            Some(MCPServerConnectionState::Connected),
+            "stale client callback must not clobber the replacement's remembered state"
+        );
+        let active = manager
+            .active_clients
+            .read()
+            .await
+            .get(&bundle_id)
+            .cloned()
+            .unwrap();
+        assert!(StdArc::ptr_eq(&active, &replacement_dyn));
+        let snapshot = manager.get_server_runtime_statuses().await;
+        let row = snapshot.iter().find(|s| s.bundle_id == bundle_id).unwrap();
+        assert_eq!(row.connection, MCPServerConnectionState::Connected);
+    }
+
+    #[tokio::test]
+    async fn error_callback_does_not_override_authorization_required() {
+        let status = Arc::new(RuntimeStatus::new());
+        let manager = MCPServerManager::new().with_runtime_status(Arc::clone(&status));
+        let client: StdArc<super::super::base_client::BaseMCPClient<&'static str>> =
+            Arc::new(super::super::base_client::BaseMCPClient::new("oauth"));
+        let factory_client = client.clone();
+        let factory: ClientFactory =
+            Arc::new(move |_, _| factory_client.clone() as StdArc<dyn MCPClientProtocol>);
+        manager.set_client_factory(Some(factory)).await;
+        manager
+            .add_or_update_server(stdio_cfg_with_bundle("oauth", Some("oauth")))
+            .await
+            .unwrap();
+        let bundle_id = bid("oauth");
+        manager.start_client_by_id(&bundle_id).await.unwrap();
+
+        manager.connection_states.write().await.insert(
+            bundle_id.clone(),
+            MCPServerConnectionState::AuthorizationRequired,
+        );
+        client.update_state(ClientState::Error).await;
+        sleep(Duration::from_millis(150)).await;
+
+        assert_eq!(
+            manager
+                .connection_states
+                .read()
+                .await
+                .get(&bundle_id)
+                .copied(),
+            Some(MCPServerConnectionState::AuthorizationRequired),
+            "AuthorizationRequired must win over a late/legacy Error transition"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_give_up_retires_client_withdraws_routes_and_signals() {
+        let status = Arc::new(RuntimeStatus::new());
+        let mut rx = status.subscribe();
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (manager, bundle_id, client) = health_ready_manager(
+            &status,
+            "give-up",
+            live_state_client(false, &ready, &release),
+        )
+        .await;
+        seed_bundle_routes(&manager, &bundle_id, "give-up__echo").await;
+        // policy.max_retries = 1；seed 为 1 → 本次健康检查失败即 give-up。
+        manager
+            .retry_counts
+            .write()
+            .await
+            .insert(bundle_id.clone(), 1);
+
+        let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
+        manager.set_connection_sender(conn_tx).await;
+        let (cap_tx, mut cap_rx) = mpsc::unbounded_channel();
+        manager.set_capability_sender(cap_tx).await;
+
+        let inspected = ready.notified();
+        manager.start_health_monitor().await;
+        tokio::time::timeout(Duration::from_secs(2), inspected)
+            .await
+            .expect("health monitor did not inspect the client");
+        release.notify_one();
+
+        let (emitted_bundle, connected) =
+            tokio::time::timeout(Duration::from_secs(2), conn_rx.recv())
+                .await
+                .expect("connection-state event not emitted")
+                .expect("connection-state channel closed");
+        assert_eq!(emitted_bundle, bundle_id);
+        assert!(!connected, "give-up 必须发 connected=false");
+
+        let cap_bundle = tokio::time::timeout(Duration::from_secs(2), cap_rx.recv())
+            .await
+            .expect("capability signal not emitted")
+            .expect("capability channel closed");
+        assert_eq!(cap_bundle, bundle_id);
+
+        assert!(
+            !manager.active_clients.read().await.contains_key(&bundle_id),
+            "give-up 必须 retire 活跃 client"
+        );
+        assert_eq!(
+            client.state(),
+            ClientState::Disconnected,
+            "give-up 应尽力断开底层传输"
+        );
+        assert_bundle_routes_withdrawn(&manager, &bundle_id, "give-up__echo").await;
+        assert!(
+            manager.retry_counts.read().await.get(&bundle_id).is_none(),
+            "give-up 必须清 retry 计数（否则每轮重复 give-up）"
+        );
+        assert_eq!(
+            manager
+                .connection_states
+                .read()
+                .await
+                .get(&bundle_id)
+                .copied(),
+            Some(MCPServerConnectionState::Error)
+        );
+        let changes = collect_status_changes(&mut rx, 300).await;
+        let (_, last) = changes.last().expect("give-up must publish status");
+        assert_eq!(last.bundle_id, bundle_id);
+        assert_eq!(last.activation, MCPServerActivationState::Started);
+        assert_eq!(last.connection, MCPServerConnectionState::Error);
+        manager.stop_health_monitor().await;
+    }
+
+    #[tokio::test]
+    async fn health_give_up_stale_snapshot_does_not_retire_replacement() {
+        let status = Arc::new(RuntimeStatus::new());
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (manager, bundle_id, old_client) = health_ready_manager(
+            &status,
+            "give-up-stale",
+            live_state_client(false, &ready, &release),
+        )
+        .await;
+        seed_bundle_routes(&manager, &bundle_id, "give-up-stale__echo").await;
+        manager
+            .retry_counts
+            .write()
+            .await
+            .insert(bundle_id.clone(), 1);
+
+        let inspected = ready.notified();
+        manager.start_health_monitor().await;
+        tokio::time::timeout(Duration::from_secs(2), inspected)
+            .await
+            .expect("health monitor did not inspect the client");
+
+        let replacement = fresh_live_state_client();
+        let replacement_dyn: StdArc<dyn MCPClientProtocol> = replacement.clone();
+        manager
+            .active_clients
+            .write()
+            .await
+            .insert(bundle_id.clone(), replacement_dyn.clone());
+        manager
+            .connection_states
+            .write()
+            .await
+            .insert(bundle_id.clone(), MCPServerConnectionState::Connected);
+        release.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if manager.retry_counts.read().await.get(&bundle_id).is_none() {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("give-up branch did not run");
+
+        let active = manager
+            .active_clients
+            .read()
+            .await
+            .get(&bundle_id)
+            .cloned()
+            .unwrap();
+        assert!(
+            StdArc::ptr_eq(&active, &replacement_dyn),
+            "stale give-up snapshot must not retire the replacement"
+        );
+        assert_eq!(old_client.state(), ClientState::Connected);
+        assert_eq!(
+            manager
+                .connection_states
+                .read()
+                .await
+                .get(&bundle_id)
+                .copied(),
+            Some(MCPServerConnectionState::Connected)
+        );
+        assert!(manager
+            .tool_routes
+            .read()
+            .await
+            .contains_key("give-up-stale__echo"));
+        manager.stop_health_monitor().await;
+    }
+
+    #[tokio::test]
+    async fn health_give_up_same_arc_reinsert_is_ignored() {
+        // #322 review 🟡：同 Arc remove/reinsert（ABA）后 generation 已变——陈旧快照的 give-up
+        // 不得退役“新代”的同 Arc 客户端。
+        let status = Arc::new(RuntimeStatus::new());
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (manager, bundle_id, client) = health_ready_manager(
+            &status,
+            "give-up-aba",
+            live_state_client(false, &ready, &release),
+        )
+        .await;
+        seed_bundle_routes(&manager, &bundle_id, "give-up-aba__echo").await;
+        manager
+            .retry_counts
+            .write()
+            .await
+            .insert(bundle_id.clone(), 1);
+
+        let inspected = ready.notified();
+        manager.start_health_monitor().await;
+        tokio::time::timeout(Duration::from_secs(2), inspected)
+            .await
+            .expect("health monitor did not inspect the client");
+
+        // 同一 Arc 移除再插入，并 bump generation（模拟同 Arc 的新代）。
+        {
+            let same_arc: StdArc<dyn MCPClientProtocol> = client.clone();
+            let mut clients = manager.active_clients.write().await;
+            clients.remove(&bundle_id);
+            clients.insert(bundle_id.clone(), same_arc);
+            let mut generations = manager.active_client_generations.write().await;
+            bump_active_client_generation(&mut generations, &bundle_id);
+        }
+        release.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if manager.retry_counts.read().await.get(&bundle_id).is_none() {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stale give-up branch did not run");
+
+        let active = manager
+            .active_clients
+            .read()
+            .await
+            .get(&bundle_id)
+            .cloned()
+            .expect("same-Arc reinserted client must remain active");
+        let client_dyn: StdArc<dyn MCPClientProtocol> = client.clone();
+        assert!(StdArc::ptr_eq(&active, &client_dyn));
+        assert_eq!(client.state(), ClientState::Connected);
+        assert_eq!(
+            manager
+                .connection_states
+                .read()
+                .await
+                .get(&bundle_id)
+                .copied(),
+            Some(MCPServerConnectionState::Connected)
+        );
+        assert!(manager
+            .tool_routes
+            .read()
+            .await
+            .contains_key("give-up-aba__echo"));
+        manager.stop_health_monitor().await;
+    }
+
+    #[tokio::test]
+    async fn stop_all_partial_failure_reports_capability_changed() {
+        let manager = MCPServerManager::new();
+        let bundle_id = bid("stopall-fail");
+        let client: StdArc<dyn MCPClientProtocol> = Arc::new(AuthErrClient {
+            msg: "n/a".into(),
+            disconnect_error: true,
+        });
+        manager
+            .active_clients
+            .write()
+            .await
+            .insert(bundle_id.clone(), client);
+
+        let (result, outcome) = manager.stop_all_with_outcome().await;
+        assert!(result.is_err(), "forced disconnect failure must propagate");
+        assert!(
+            outcome.changed_bundles.contains(&bundle_id),
+            "failed stop that retired the active client is a capability change"
+        );
         assert!(!manager.active_clients.read().await.contains_key(&bundle_id));
     }
 

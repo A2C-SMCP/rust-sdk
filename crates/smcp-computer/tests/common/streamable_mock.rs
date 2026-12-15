@@ -66,6 +66,11 @@ pub struct StreamableMockHandle {
     pub port: u16,
     cleanup_active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     cleanup_release: std::sync::Arc<tokio::sync::Semaphore>,
+    /// #322：关闭监听并停止接受新连接；`shutdown().await` 会等待 accept loop 退出（listener 已释放）。
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    accept_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// #322：服务端不可达开关——接受连接后立即断开（无需释放端口，便于测试恢复）。
+    dead: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl StreamableMockHandle {
@@ -79,6 +84,24 @@ impl StreamableMockHandle {
     /// 用 Semaphore 而非 Notify：许可会留存，消除「先放行后挂起」的丢失唤醒窗口。
     pub fn release_cleanup(&self) {
         self.cleanup_release.add_permits(1024);
+    }
+
+    /// #322：停止接受新连接并等待 listener 真正释放（再次请求将得到连接拒绝）。
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let task = self
+            .accept_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    }
+
+    /// #322：切换「服务端不可达」——为 true 时接受连接后立即断开（连接级错误），false 即可恢复。
+    pub fn set_dead(&self, dead: bool) {
+        self.dead.store(dead, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -191,7 +214,11 @@ async fn streamable_handler(
 
 /// 起一台 Streamable HTTP mock，返回监听端口（`127.0.0.1:0` 随机端口）。
 pub async fn spawn_streamable_mock(opts: MockOpts) -> u16 {
-    spawn_streamable_mock_with_handle(opts).await.port
+    let handle = spawn_streamable_mock_with_handle(opts).await;
+    let port = handle.port;
+    // 兼容旧语义：调用方只拿端口无句柄；泄漏 handle 使 accept task 与 shutdown_tx 存活到进程结束。
+    std::mem::forget(handle);
+    port
 }
 
 /// 起一台 Streamable HTTP mock，返回可观测/可释放会话清理阻塞的句柄（#267 S4）。
@@ -200,21 +227,37 @@ pub async fn spawn_streamable_mock_with_handle(opts: MockOpts) -> StreamableMock
     let port = listener.local_addr().unwrap().port();
     let cleanup_active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let cleanup_release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
-    let handle = StreamableMockHandle {
-        port,
-        cleanup_active: cleanup_active.clone(),
-        cleanup_release: cleanup_release.clone(),
-    };
-    tokio::spawn(async move {
+    let dead = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dead_for_server = dead.clone();
+    let cleanup_active_for_server = cleanup_active.clone();
+    let cleanup_release_for_server = cleanup_release.clone();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let accept_task = tokio::spawn(async move {
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let accepted = tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() { break; }
+                    continue;
+                }
+                accepted = listener.accept() => accepted,
+            };
+            let Ok((stream, _)) = accepted else {
                 break;
             };
+            if dead_for_server.load(std::sync::atomic::Ordering::SeqCst) {
+                // 接受后立即断开（连接级错误），不释放端口，便于测试恢复路径。
+                drop(stream);
+                continue;
+            }
             let io = TokioIo::new(stream);
             // MockOpts 非 Copy（#200 加 tool_meta 后 Clone 化）：循环内每连接 clone 一份，供服务闭包按值持有。
             let opts = opts.clone();
-            let cleanup_active = cleanup_active.clone();
-            let cleanup_release = cleanup_release.clone();
+            let cleanup_active = cleanup_active_for_server.clone();
+            let cleanup_release = cleanup_release_for_server.clone();
             tokio::spawn(async move {
                 // service_fn 要求 Fn：每请求再 clone 供 handler 按值消费。
                 let service = service_fn(move |req| {
@@ -231,6 +274,15 @@ pub async fn spawn_streamable_mock_with_handle(opts: MockOpts) -> StreamableMock
                 let _ = builder.serve_connection(io, service).await;
             });
         }
+        // listener 随本任务结束而 drop → 端口释放；shutdown().await 可据此确认。
+        drop(listener);
     });
-    handle
+    StreamableMockHandle {
+        port,
+        cleanup_active,
+        cleanup_release,
+        shutdown_tx,
+        accept_task: std::sync::Mutex::new(Some(accept_task)),
+        dead,
+    }
 }

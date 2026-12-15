@@ -7,7 +7,7 @@
 * 依赖: tokio, rmcp
 * 描述: STDIO类型的MCP客户端实现，委托 rmcp SDK
 */
-use super::base_client::{close_service_bounded, BaseMCPClient};
+use super::base_client::{close_service_bounded, service_unavailable, BaseMCPClient};
 use super::model::*;
 use super::{ResourceCache, SubscriptionManager};
 use crate::settings::redaction::redact_git_urls_in_text;
@@ -466,9 +466,21 @@ impl StdioMCPClient {
         MCPClientError,
     > {
         let guard = self.running_service.lock().await;
-        if guard.is_none() {
+        let closed = match guard.as_ref() {
+            None => {
+                return Err(MCPClientError::ConnectionError(
+                    "Service not available".to_string(),
+                ))
+            }
+            Some(service) => service_unavailable(service),
+        };
+        if closed {
+            // #322 S5：传输自然死亡惰性检测——仅 Connected -> Error（CAS），避免覆盖显式
+            // disconnect 的最终 Disconnected 写入。保持 guard 跨状态迁移，与 connect/disconnect
+            // 对 service 换代串行（回调不触碰 running_service，无死锁）。
+            self.base.mark_error_if_connected().await;
             return Err(MCPClientError::ConnectionError(
-                "Service not available".to_string(),
+                "MCP service is closed".to_string(),
             ));
         }
         Ok(guard)
@@ -1401,5 +1413,50 @@ mod tests {
 
         let debug_str = format!("{:?}", client);
         assert!(debug_str.contains("StdioMCPClient"));
+    }
+
+    /// #322 S5：连接后传输自然关闭 → 下一次 RPC 惰性置 Error；随后 disconnect 清理并回 Disconnected。
+    #[tokio::test]
+    async fn closed_running_service_marks_error_on_next_rpc() {
+        let params = StdioServerParameters {
+            command: "echo".to_string(),
+            args: vec![],
+            env: HashMap::new(),
+            cwd: None,
+        };
+        let client = StdioMCPClient::new(params);
+        // 空读 + sink 写：serve 循环立即观察到 EOF 并以 Closed 结束（transport 关闭但未 cancel token）。
+        let transport = AsyncRwTransport::new_client(tokio::io::empty(), tokio::io::sink());
+        let service: RunningService<RoleClient, A2cClientHandler> =
+            rmcp::service::serve_directly(A2cClientHandler::new(None), transport, None);
+        *client.running_service.lock().await = Some(service);
+        client.base.update_state(ClientState::Connected).await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let guard = client.running_service.lock().await;
+                if guard.as_ref().is_some_and(service_unavailable) {
+                    break;
+                }
+                drop(guard);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("running service should observe transport EOF");
+
+        let error = client.list_tools().await.unwrap_err();
+        assert!(
+            matches!(error, MCPClientError::ConnectionError(_)),
+            "{error:?}"
+        );
+        assert_eq!(client.state(), ClientState::Error);
+        assert!(client.base.can_disconnect().await);
+        client
+            .disconnect()
+            .await
+            .expect("disconnect from Error must succeed");
+        assert_eq!(client.state(), ClientState::Disconnected);
+        assert!(client.running_service.lock().await.is_none());
     }
 }
