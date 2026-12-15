@@ -18,6 +18,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use smcp::utils::hash::to_hex;
@@ -33,11 +34,11 @@ use crate::blob::handle::{encode_path_handle, BlobHandleError, PathHandlePayload
 use crate::blob::resolver::{BlobSlicer, ResolvedBlob};
 use crate::settings::mcp_config::{managed_mcp_config_path, user_mcp_config_path};
 use crate::settings::policy::{
-    resolve_policy_settings, LINUX_MANAGED_DIR, MACOS_MANAGED_DIR, MACOS_PLIST_PATH,
+    resolve_settings_with_policy, LINUX_MANAGED_DIR, MACOS_MANAGED_DIR, MACOS_PLIST_PATH,
     MANAGED_SETTINGS_FILENAME, WINDOWS_MANAGED_DIR,
 };
 use crate::settings::schema::{FIELD_LANDING_ROOT, FIELD_READ_ROOTS};
-use crate::settings::scope::{resolve_settings, EnvMap, ResolveSettingsArgs};
+use crate::settings::scope::EnvMap;
 use crate::settings::MCP_LOCAL_CONFIG_FILENAME;
 
 /// 一个授权读取根的三形态（配置 / realpath / 磁盘 canonical）/ One read root in three forms.
@@ -191,7 +192,23 @@ pub fn resolve_read_roots(
     env: Option<&EnvMap>,
     flag_settings_path: Option<&Path>,
 ) -> Vec<ReadRoot> {
-    resolve_read_roots_and_landing_root(config_dir, env, flag_settings_path).0
+    resolve_read_roots_and_landing_root_with_policy(config_dir, env, flag_settings_path, None).0
+}
+
+/// 同 [`resolve_read_roots`]，但允许调用方注入实例 policy 视图（`None` = ambient）。
+pub(crate) fn resolve_read_roots_with_policy(
+    config_dir: &Path,
+    env: Option<&EnvMap>,
+    flag_settings_path: Option<&Path>,
+    policy_settings: Option<&Map<String, Value>>,
+) -> Vec<ReadRoot> {
+    resolve_read_roots_and_landing_root_with_policy(
+        config_dir,
+        env,
+        flag_settings_path,
+        policy_settings,
+    )
+    .0
 }
 
 /// 一次 settings 解析同时得到 `readRoots` 与 `landingRoot`（供 Computer 每请求策略装配）。
@@ -204,14 +221,19 @@ pub fn resolve_read_roots_and_landing_root(
     env: Option<&EnvMap>,
     flag_settings_path: Option<&Path>,
 ) -> (Vec<ReadRoot>, Option<PathBuf>) {
-    // policy 以**实例 env** 解析（与 reconcile/pending/ownership/config 快照同源；#248 v0.5.1 审查）。
-    let policy = resolve_policy_settings(env, None, None);
-    let resolved = resolve_settings(ResolveSettingsArgs {
-        cwd: Some(config_dir),
-        env,
-        flag_settings_path,
-        policy_settings: Some(&policy),
-    });
+    resolve_read_roots_and_landing_root_with_policy(config_dir, env, flag_settings_path, None)
+}
+
+/// 同 [`resolve_read_roots_and_landing_root`]，但允许调用方注入实例 policy 视图（`None` = ambient）。
+pub(crate) fn resolve_read_roots_and_landing_root_with_policy(
+    config_dir: &Path,
+    env: Option<&EnvMap>,
+    flag_settings_path: Option<&Path>,
+    policy_settings: Option<&Map<String, Value>>,
+) -> (Vec<ReadRoot>, Option<PathBuf>) {
+    // 与 instance settings / landingRoot 共用同一五层解析配方，policy 注入优先、否则按实例 env 现解析。
+    let resolved =
+        resolve_settings_with_policy(Some(config_dir), env, flag_settings_path, policy_settings);
     let raw: Vec<String> = resolved
         .settings
         .get(FIELD_READ_ROOTS)
@@ -3330,5 +3352,37 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.reason(), "forbidden");
+    }
+
+    /// #324：readRoots/landingRoot 解析经统一配方支持注入 policy 视图。
+    #[test]
+    fn resolve_read_roots_with_policy_injects_policy_view_324() {
+        let temp = tempfile::tempdir().unwrap();
+        let wd = temp.path().join("wd");
+        let root = temp.path().join("policy-share");
+        let landing = temp.path().join("policy-landing");
+        fs::create_dir_all(&wd).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&landing).unwrap();
+        let mut env: EnvMap = std::collections::HashMap::new();
+        env.insert(
+            "XDG_CONFIG_HOME".to_string(),
+            temp.path().join("xdg").to_string_lossy().into_owned(),
+        );
+        let policy: serde_json::Map<String, serde_json::Value> = serde_json::json!({
+            "readRoots": [root.to_str().unwrap()],
+            "landingRoot": landing.to_str().unwrap()
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let (roots, landing_root) =
+            resolve_read_roots_and_landing_root_with_policy(&wd, Some(&env), None, Some(&policy));
+        let root_norm = normalize_path(root.to_str().unwrap(), native_platform()).unwrap();
+        assert!(
+            roots.iter().any(|r| r.configured == root_norm),
+            "注入 policy readRoots 须生效：{roots:?}"
+        );
+        assert_eq!(landing_root.as_deref(), Some(landing.as_path()));
     }
 }

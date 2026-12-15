@@ -28,11 +28,12 @@ use tracing::{debug, error, info, warn};
 // INT-01 #68：SKILL / blob 子系统编排 / SKILL & blob subsystem orchestration。
 use crate::blob::{
     build_protected_paths, decode_blob_handle, default_thresholds, encode_toolspool_handle,
-    resolve_for_pull, resolve_path as resolve_read_path_core, resolve_read_roots,
-    resolve_read_roots_and_landing_root, BlobHandleError, BlobResolver, BlobThresholds,
-    BlobTooLargeError, BlobUploadStore, DecodedHandle, PathAccessPolicy, PathHandlePayload,
-    PathResolveError, ProtectedPaths, ReadRoot, ResolveReason, ResolvedBlob, ResolvedPath,
-    SkillBlobResolver, SkillRootLookup, ToolspoolBlobResolver, ToolspoolBlobStore,
+    resolve_for_pull, resolve_path as resolve_read_path_core,
+    resolve_read_roots_and_landing_root_with_policy, resolve_read_roots_with_policy,
+    BlobHandleError, BlobResolver, BlobThresholds, BlobTooLargeError, BlobUploadStore,
+    DecodedHandle, PathAccessPolicy, PathHandlePayload, PathResolveError, ProtectedPaths, ReadRoot,
+    ResolveReason, ResolvedBlob, ResolvedPath, SkillBlobResolver, SkillRootLookup,
+    ToolspoolBlobResolver, ToolspoolBlobStore,
 };
 use smcp::utils::path_norm::{native_platform, PathPlatform};
 // 治理生命周期：只导入类型；自由函数全限定调用以免与同名 Computer 方法混淆 / types only; call free fns FQ.
@@ -57,13 +58,13 @@ use crate::settings::lifecycle::{
 use crate::settings::mcp_config::{
     canonicalize_persist_body, mcp_server_status, McpApprovalStatus,
 };
-use crate::settings::policy::resolve_policy_settings;
+use crate::settings::policy::resolve_settings_with_policy;
 use crate::settings::reconciler::InstalledPluginRecord;
 use crate::settings::recovery::{
     plugin_enabled_origin, BundledServerRecord, GovernanceRecoveryReport,
 };
 use crate::settings::schema::{SettingsScope, FIELD_LANDING_ROOT};
-use crate::settings::scope::{resolve_settings, EnvMap, ResolveSettingsArgs};
+use crate::settings::scope::EnvMap;
 use crate::skills::{
     resolve_skill_home, resolve_skill_view, stage_user_skills, user_dropin_root, AsyncCallback,
     CallbackResult, McpSkillRefreshReport, McpSkillRefresher, OnChange, SkillEventDebouncer,
@@ -586,6 +587,13 @@ pub struct Computer<S: Session> {
     /// #248：`with_flag_settings_path` 归一失败的原因（`Some` = flag 层已 fail-closed 置空，不静默
     /// 退回相对串 / `<cwd>/~/...`）。CLI 启动边界经 [`Self::flag_settings_path_error`] 取值 `eprintln!`。
     flag_settings_path_error: Option<String>,
+    /// #324：实例 policy 层注入（构造期受信 seam，测试/宿主显式策略）。
+    ///
+    /// `Some(map)` 时替代 ambient OS/remote policy 解析（`Some(空 map)` = 显式无 policy）；`None` =
+    /// 既有 ambient `resolve_policy_settings(config_env, None, None)`。实例所有运行期解析点（config
+    /// 快照、governance、ownership、landingRoot/readRoots、marketplace 引用守卫）共用该视图；调用方
+    /// per-call `policy_settings` 仍被实例视图覆盖。随 `Clone` / `clone_for_handlers` 保留。
+    policy_settings_override: Option<serde_json::Map<String, serde_json::Value>>,
     /// 输入处理器 / Input handler
     input_handler: Arc<RwLock<InputHandler>>,
     /// 自动连接标志 / Auto connect flag
@@ -1089,6 +1097,7 @@ impl<S: Session> Computer<S> {
             mcp_flag_config_error: None,
             flag_settings_path: None,
             flag_settings_path_error: None,
+            policy_settings_override: None,
             input_handler: Arc::new(RwLock::new(InputHandler::new())),
             auto_connect,
             auto_reconnect,
@@ -1266,6 +1275,42 @@ impl<S: Session> Computer<S> {
         self
     }
 
+    /// #324：注入本实例 policy 层视图（测试/宿主构造期受信 seam）。
+    ///
+    /// 注入后本实例所有运行期 settings 解析（config 快照、governance、ownership、landingRoot、
+    /// readRoots、marketplace 引用守卫、reconcile/pending/enable 诊断等）统一使用该 policy map，
+    /// **替代** ambient OS/remote policy 解析；传入空 map 表示**显式无 policy**（便于 hermetic 测试，
+    /// 不受宿主企业 policy 干扰）。未调用时保持既有 ambient 行为（`resolve_policy_settings` 按实例 env）。
+    ///
+    /// **安全边界**：仅构造期宿主/测试可信输入；`Computer::add_marketplace` 等仍以实例视图覆盖调用方
+    /// per-call `policy_settings`，不得用不可信外部数据构造。随 `Clone` / handler 克隆保留。
+    ///
+    /// **覆盖边界**：只覆盖 settings 五层中的 policy 层（`resolve_policy_settings` 结果）；policy-scope
+    /// `managed-mcp.json`（MCP 定义层）仍由 `resolve_mcp_config` 的 `managed_mcp_path`/平台路径解析，
+    /// 不随本 seam 切换。
+    #[must_use]
+    pub fn with_policy_settings(
+        mut self,
+        policy_settings: serde_json::Map<String, serde_json::Value>,
+    ) -> Self {
+        self.policy_settings_override = Some(policy_settings);
+        // #324 审查：policy 变更后 landingRoot / upload store 的派生缓存不再可信；重置为新 Arc，
+        // 避免旧缓存忽略注入或经 Clone 共享 Arc 污染其他实例。
+        self.landing_root = Arc::new(RwLock::new(None));
+        self.blob_upload_store = Arc::new(RwLock::new(None));
+        self
+    }
+
+    /// 本实例 effective policy 视图：构造期注入优先，否则按实例 env 现解析。
+    fn effective_policy_settings(
+        &self,
+    ) -> std::borrow::Cow<'_, serde_json::Map<String, serde_json::Value>> {
+        crate::settings::policy::effective_policy_settings(
+            self.config_env(),
+            self.policy_settings_override.as_ref(),
+        )
+    }
+
     // ── #113 S6：config 落盘锚点解析 / config anchor resolution ──────────────────
     /// 解析 config 落盘锚点：override > 进程 cwd（#98：`Computer` 不再持有 workspace，project/local 锚进程 cwd）。
     fn config_dir(&self) -> PathBuf {
@@ -1410,26 +1455,28 @@ impl<S: Session> Computer<S> {
     /// [`normalized_flag_settings_path`](Self::normalized_flag_settings_path)），使 config 快照的治理视图
     /// （`plugins.enabled` / revision）与其余运行期解析点同源。
     ///
-    /// **刻意不接**（有据决策，勿「顺手补齐」）：
-    /// - `flag_mcp_config_path`：与 Python `upsert_mcp_server` 的「origin 快照不含 flag/embed、写后遮蔽 WARN」
-    ///   口径一致（python `computer.py` 已知代价）；接入会让 rust 把 flag 声明直接判 `ReadOnlyOrigin`，
-    ///   比对称 SDK 更严。flag/embed 声明面另经 [`non_plugin_declared_bundle_ids`](Self::non_plugin_declared_bundle_ids)
-    ///   / `declared_mcp_servers` 消费。
-    /// - `policy_settings`：该字段是借用 `Option<&Map>`（`ConfigContext` 可 `Copy`），实例侧无 owned map；
-    ///   `None` 在 snapshot 语义为「空 policy 层」而非 ambient policy。需要 policy 的治理解析点各自以实例
-    ///   env 解析（见 [`reconcile_governance`](Self::reconcile_governance) / [`list_pending_bundled_approvals`](Self::list_pending_bundled_approvals)
-    ///   / [`enabled_bundled_ownership`](Self::enabled_bundled_ownership)）。
+    /// #324：接实例 effective policy（[`with_policy_settings`](Self::with_policy_settings) 注入或按实例 env
+    /// 现解析），使 config 快照与 ownership/governance 使用**同一** policy 来源；`policy_settings` 借用须由
+    /// 调用方经 `effective_policy_settings()` 取得并与返回的 context 同域存活。
+    ///
+    /// **刻意不接**：`flag_mcp_config_path`：与 Python `upsert_mcp_server` 的「origin 快照不含 flag/embed、
+    /// 写后遮蔽 WARN」口径一致（python `computer.py` 已知代价）；接入会让 rust 把 flag 声明直接判
+    /// `ReadOnlyOrigin`，比对称 SDK 更严。flag/embed 声明面另经
+    /// [`non_plugin_declared_bundle_ids`](Self::non_plugin_declared_bundle_ids) / `declared_mcp_servers` 消费。
     fn instance_config_context<'a>(
         &'a self,
         config_dir: &'a std::path::Path,
         home: &'a std::path::Path,
         upsert_new_scope: WriteScope,
+        policy_settings: &'a serde_json::Map<String, serde_json::Value>,
     ) -> ConfigContext<'a> {
         ConfigContext {
             env: self.config_env(),
             home: Some(home),
             // #248：实例 flag settings 参与快照合并（settings 读面生效；写目标仍只认可写 scope）。
             flag_settings_path: self.normalized_flag_settings_path(),
+            // #324：实例 effective policy 参与快照合并（与 ownership/governance 同源）。
+            policy_settings: Some(policy_settings),
             // #147：remove 守卫按 origin 判定须能看见 embed 声明（否则宿主构造 server 被判「无声明的纯运行期
             // 投影」误拒/误判）。frozen 快照，与 mcp.json/durable 同入声明面。
             embed_servers: &self.embed_servers,
@@ -1570,15 +1617,14 @@ impl<S: Session> Computer<S> {
         let home = self.skill_home();
         // #121/#272：引用守卫的 settings 解析必须锚定**本实例**（不是宿主 ambient env/cwd）。
         let instance_dir = self.config_dir();
-        // #267 审查 🟡5：policy 层同样以**本实例**视图覆盖——宿主不得通过 `policy_settings`
-        // 注入空/过期视图绕过引用守卫（与 flag 层同一口径）。
-        let policy_settings =
-            crate::settings::policy::resolve_policy_settings(self.config_env(), None, None);
+        // #267 审查 🟡5 / #324：policy 层同样以**本实例** effective 视图（含构造期注入 seam）覆盖——
+        // 宿主不得通过 per-call `policy_settings` 注入空/过期视图绕过引用守卫。
+        let policy_settings = self.effective_policy_settings();
         let params = AddMarketplaceParams {
             config_cwd: Some(instance_dir.as_path()),
             // #267：flag 层（`--settings`）的同源路径必须是**构造期归一后**的路径（#248 口径）。
             flag_settings_path: self.normalized_flag_settings_path(),
-            policy_settings: Some(&policy_settings),
+            policy_settings: Some(policy_settings.as_ref()),
             ..params
         };
         let env = self.config_env();
@@ -1858,14 +1904,14 @@ impl<S: Session> Computer<S> {
     }
 
     /// 实例 settings 解析的**唯一收口**（实例 `config_dir` + 实例 env + 实例 `--settings` flag +
-    /// 实例 env 解析的 policy；#248 v0.5.1）。
+    /// #324 effective policy：构造期注入优先，否则实例 env 解析 ambient）。
     ///
     /// 治理恢复（[`reconcile_governance`](Self::reconcile_governance)）、待批准列表
     /// （[`list_pending_bundled_approvals`](Self::list_pending_bundled_approvals)）、归属视图
     /// （[`enabled_bundled_ownership`](Self::enabled_bundled_ownership)）与 enable 回滚 provider
     /// （[`resolved_runtime_settings_at`](Self::resolved_runtime_settings_at)）的**唯一收口**；新增解析参数只改
-    /// 此处，防口径漂移。**不含** `instance_config_context`（config 快照）——它经 `ConfigContext` 仅共享
-    /// 实例 `env` / flag / `config_dir`，`policy_settings` 刻意不接（借用字段限制，见其 doc）。
+    /// 此处，防口径漂移。`instance_config_context`（config 快照）与 `landingRoot`/`readRoots` 共用同一
+    /// policy/解析配方（`resolve_settings_with_policy`），policy 来源不再分叉。
     fn resolve_instance_settings(
         &self,
         env: Option<&EnvMap>,
@@ -1880,13 +1926,12 @@ impl<S: Session> Computer<S> {
         env: Option<&EnvMap>,
         cwd: &std::path::Path,
     ) -> crate::settings::scope::ResolvedSettings {
-        let policy = resolve_policy_settings(env, None, None);
-        resolve_settings(ResolveSettingsArgs {
-            cwd: Some(cwd),
+        resolve_settings_with_policy(
+            Some(cwd),
             env,
-            flag_settings_path: self.normalized_flag_settings_path(),
-            policy_settings: Some(&policy),
-        })
+            self.normalized_flag_settings_path(),
+            self.policy_settings_override.as_ref(),
+        )
     }
 
     /// 指定**诊断锚点**的五层合并视图：`anchor` = 操作 scope 的 project/local 目录
@@ -2214,10 +2259,12 @@ impl<S: Session> Computer<S> {
     ///   `enabledPlugins`（启用门控）**与 `extraKnownMarketplaces`（#295 §5.14 声明面换源检测）**——只传
     ///   `enabledPlugins` 的调用方不会得到换源冲突诊断（声明变更仍被忽略、不报错）。`None` → 内部解析
     ///   （本实例 `config_dir` 的 project/local + 实例 env 的 user/project/local + 实例 `--settings` flag +
-    ///   实例 env 解析的 policy；#248 v0.5.1 起 flag 层不再缺席）。
-    ///   **受信层覆盖**：调用方 SHOULD 传 **flag-aware** 合并视图（CLI 参考接线如此）。实例 flag/policy
-    ///   两层的显式 `enabledPlugins` 值会**覆盖** `declared.enabledPlugins`（#267 审查 🟡1）——flag-blind
-    ///   caller 的旧视图不能把受信层的显式 disable 压成 enable（反之亦然）；其余键与其他 scope 仍以调用方为准。
+    ///   实例 effective policy（注入优先，否则实例 env 解析）；#248 v0.5.1 起 flag 层不再缺席）。
+    ///   **受信层覆盖**：调用方 SHOULD 传 **flag-aware** 合并视图（CLI 参考接线如此）。实例 flag 层的显式
+    ///   `enabledPlugins` 值会**覆盖** `declared.enabledPlugins`（#267 审查 🟡1）；实例 policy 层（注入或
+    ///   ambient）整层最高优先合并覆盖 `declared`（含 `enabledPlugins`、安全层名单与
+    ///   `extraKnownMarketplaces`，#324）——flag-blind / policy-blind caller 的旧视图不能绕过受信层或安全层；
+    ///   其余键与其他 scope 仍以调用方为准。
     ///   当 flag/policy 无意见且无实例 scope 供给启用（`plugin_enabled_origin == None`）时，调用方
     ///   `declared=true` 仍直挂（宿主显式覆盖与 flag/embed 同属受信层；本可直接 `register_server`）。
     ///
@@ -2244,7 +2291,8 @@ impl<S: Session> Computer<S> {
         let env = self.config_env();
         // `declared` 覆盖：CLI 参考接线传 **flag-aware** 合并视图（`--settings` scope 生效，对齐 Python
         // `reconcile_governance(declared=...)` kwarg）；`None` → 内部解析（实例 env 的 user +
-        // 实例 `config_dir` 的 project/local + **实例 `--settings` flag** + 实例 env 的 policy）。
+        // 实例 `config_dir` 的 project/local + **实例 `--settings` flag** + 实例 effective policy（注入优先，
+        // 否则实例 env 解析））。
         //
         // #165 Option B：`scope_layers`（per-scope 原始层）用于 project-origin 检测——与 `declared` **解耦**。
         // `declared==None` 时与 declared 同源解析；`declared==Some(flag-aware)` 时单独解析。二者均锚定**本实例
@@ -2281,9 +2329,9 @@ impl<S: Session> Computer<S> {
         let overlaid_declared;
         let declared: &serde_json::Map<String, serde_json::Value> = match declared {
             Some(d) => {
-                // #267 审查 🟡1：flag/policy 是**受信层**，其显式 `enabledPlugins` 覆盖调用方
-                // `declared`（flag-blind caller 的旧习惯不得把受信层显式 disable 压成 enable，反之亦然）。
-                overlaid_declared = overlay_instance_enablement_overrides(d, &scope_layers);
+                // #267 审查 🟡1 / #324：flag 显式 enabledPlugins 覆盖 + policy 整层最高优先合并覆盖，
+                // 防止 flag/policy-blind caller 的 `declared` 绕过受信层或安全层字段。
+                overlaid_declared = overlay_instance_trusted_overrides(d, &scope_layers);
                 &overlaid_declared
             }
             None => {
@@ -2568,6 +2616,7 @@ impl<S: Session> Computer<S> {
             &self.config_dir(),
             self.config_env(),
             self.flag_settings_path.as_deref(),
+            self.policy_settings_override.as_ref(),
         ) {
             *slot = Some(root.clone());
             return Some(root);
@@ -2692,8 +2741,14 @@ impl<S: Session> Computer<S> {
         let config_dir = self.config_dir();
         let env = self.config_env().cloned();
         let flag_settings_path = self.flag_settings_path.clone();
+        let policy_settings = self.policy_settings_override.clone();
         tokio::task::spawn_blocking(move || {
-            resolve_read_roots(&config_dir, env.as_ref(), flag_settings_path.as_deref())
+            resolve_read_roots_with_policy(
+                &config_dir,
+                env.as_ref(),
+                flag_settings_path.as_deref(),
+                policy_settings.as_ref(),
+            )
         })
         .await
         .unwrap_or_default()
@@ -2708,16 +2763,18 @@ impl<S: Session> Computer<S> {
         let config_dir = self.config_dir();
         let env = self.config_env().cloned();
         let flag_settings_path = self.flag_settings_path.clone();
+        let policy_settings = self.policy_settings_override.clone();
         // 一次 settings 解析同时得读根 + landingRoot；空根直接短路，不构造拒绝集。
         let (roots, settings_landing) = {
             let config_dir = config_dir.clone();
             let env = env.clone();
             let flag_settings_path = flag_settings_path.clone();
             tokio::task::spawn_blocking(move || {
-                resolve_read_roots_and_landing_root(
+                resolve_read_roots_and_landing_root_with_policy(
                     &config_dir,
                     env.as_ref(),
                     flag_settings_path.as_deref(),
+                    policy_settings.as_ref(),
                 )
             })
             .await
@@ -3974,7 +4031,9 @@ impl<S: Session> Computer<S> {
         let config_dir = self.config_dir();
         let home = self.skill_home();
         let name = server.name().to_string();
-        let ctx = self.instance_config_context(&config_dir, &home, upsert_new_scope);
+        let policy = self.effective_policy_settings();
+        let ctx =
+            self.instance_config_context(&config_dir, &home, upsert_new_scope, policy.as_ref());
         let snapshot = load_config(&ctx);
 
         // #131 F3(a)：**不设**「同 bundle_id 已由 plugin 提供 → 拒写」门控。协议
@@ -4012,7 +4071,9 @@ impl<S: Session> Computer<S> {
     ) -> ComputerResult<PreflightReport> {
         let config_dir = self.config_dir();
         let home = self.skill_home();
-        let ctx = self.instance_config_context(&config_dir, &home, WriteScope::Local);
+        let policy = self.effective_policy_settings();
+        let ctx =
+            self.instance_config_context(&config_dir, &home, WriteScope::Local, policy.as_ref());
         Ok(preflight_mcp_import(&ctx, servers))
     }
 
@@ -4029,7 +4090,9 @@ impl<S: Session> Computer<S> {
     ) -> ComputerResult<Vec<PlannedServer>> {
         let config_dir = self.config_dir();
         let home = self.skill_home();
-        let ctx = self.instance_config_context(&config_dir, &home, WriteScope::Local);
+        let policy = self.effective_policy_settings();
+        let ctx =
+            self.instance_config_context(&config_dir, &home, WriteScope::Local, policy.as_ref());
         // §12 R2：仅当真落盘（内容变）才 bump config，避免 no-op/幂等 mutate 虚假 bump。
         let before_rev = load_config(&ctx).revision;
         let planned = import_mcp_servers_cfg(&ctx, servers)
@@ -4065,7 +4128,9 @@ impl<S: Session> Computer<S> {
         // remove 不 upsert（删所有可写 scope，S2 R1），`upsert_new_scope` 对其无影响，占位传 `Local`。
         let config_dir = self.config_dir();
         let home = self.skill_home();
-        let ctx = self.instance_config_context(&config_dir, &home, WriteScope::Local);
+        let policy = self.effective_policy_settings();
+        let ctx =
+            self.instance_config_context(&config_dir, &home, WriteScope::Local, policy.as_ref());
 
         // bundle_id → **用户声明名**（去重）。快照 `McpServerView.config` 为 raw，`resolve_bundle_id` 与 manager
         // 注册期同键。**F3(b) origin 判据**（#138，与 A4 plugin 投影耦合）：`origin == Plugin` 的条目是 plugin
@@ -4825,8 +4890,8 @@ impl<S: Session> Computer<S> {
     /// 现算（lock-free 纯读）：resolve settings →
     /// [`collect_enabled_bundled_servers`](crate::settings::recovery::collect_enabled_bundled_servers) → 过滤
     /// project-origin ∧ PENDING。与 reconcile 阶段二**同源同判据**（origin + `mcp_server_status`）——#248
-    /// v0.5.1 起同源含**实例 `--settings` flag 层**与实例 env 解析的 policy（flag=true 受信免批准；
-    /// flag=false 可压过 project=true）。
+    /// v0.5.1 / #324 起同源含**实例 `--settings` flag 层**与实例 effective policy（注入优先，否则实例 env
+    /// 解析；flag=true 受信免批准；flag=false 可压过 project=true）。
     #[must_use]
     pub fn list_pending_bundled_approvals(&self) -> Vec<BundledServerRecord> {
         let home = self.skill_home();
@@ -4856,10 +4921,9 @@ impl<S: Session> Computer<S> {
     /// [`remove_server`](Self::remove_server)）的**唯一同源**——保证「查询归属」与「增删可否」一致（#126 验收#3）。
     /// #121 A：以**本实例** env（`config_env`）解析账本 + `enabledPlugins`，绝不混入宿主 ambient settings。**停用的
     /// plugin 不在结果内**（#126 D3：停用插件后同名 server 可自由增删——issue 记录的规避路径）。
-    /// #248 v0.5.1：与 reconcile / pending **同源**——project/local 锚**实例 `config_dir`**（非进程 cwd）、
-    /// 纳入**实例 `--settings` flag 层**与实例 env 解析的 policy；嵌入宿主 `with_config_dir` 下 project-scope
-    /// 启用态不再漏判。⚠️ 例外（#267 审查 🟡3）：config 快照（`instance_config_context`）仅共享 env/flag/
-    /// config_dir，**policy 刻意不接**（借用字段限制，见其 doc）——「与 config 快照同源」仅限这三点。
+    /// #248 v0.5.1 / #324：与 reconcile / pending / config 快照 **同源**——project/local 锚**实例
+    /// `config_dir`**（非进程 cwd）、纳入**实例 `--settings` flag 层**与实例 effective policy（构造期注入
+    /// 或实例 env 解析）；嵌入宿主 `with_config_dir` 下 project-scope 启用态不再漏判。
     ///
     /// **join key = `bundle_id`（#127 起对称）**：`add_or_update_server` / `remove_server` /
     /// `list_mcp_servers_with_metadata` 三者**一律**按软件唯一身份 `bundle_id` 判占用。此前 add 按 name、
@@ -4877,8 +4941,9 @@ impl<S: Session> Computer<S> {
     fn enabled_bundled_ownership(&self) -> Vec<BundledServerRecord> {
         let home = self.skill_home();
         let env = self.config_env();
-        // #248 v0.5.1：project/local 锚**实例 `config_dir`**（与 reconcile/pending/config 快照同源；此前
-        // `cwd: None` 退回进程 cwd，嵌入宿主漏判）、实例 flag settings 与实例 env 解析的 policy。
+        // #248 v0.5.1 / #324：project/local 锚**实例 `config_dir`**（与 reconcile/pending/config 快照同源；
+        // 此前 `cwd: None` 退回进程 cwd，嵌入宿主漏判）、实例 flag settings 与实例 effective policy（注入
+        // 优先，否则实例 env 解析）。
         let declared = self.resolve_instance_settings(env).settings;
         crate::settings::recovery::collect_enabled_bundled_servers(&home, env, &declared)
     }
@@ -5025,10 +5090,10 @@ impl<S: Session> Computer<S> {
         let home = self.skill_home();
         let config_dir = self.config_dir();
         let env = self.config_env();
-        // #248 v0.5.1：治理快照（GUI 的 `list_plugins` / `get_plugin` / `revision` 来源）与运行期/归属视图
-        // **同源**——实例 flag settings 层 + 实例 env 解析的 policy；否则 flag-only 启用的插件会在同一快照内
-        // 出现「enabled=false 但 materialized_mcp_servers 非空」的自相矛盾，且 flag 切换不 bump revision。
-        let policy = resolve_policy_settings(env, None, None);
+        // #248 v0.5.1 / #324：治理快照（GUI 的 `list_plugins` / `get_plugin` / `revision` 来源）与运行期/
+        // 归属/快照视图**同源**——实例 flag settings 层 + 实例 effective policy（注入 seam 或实例 env 解析）；
+        // 否则 flag-only / policy-only 启用的插件会在同一快照内出现自相矛盾，且层切换不 bump revision。
+        let policy = self.effective_policy_settings();
         let overlay = self.governance_overlay().await;
         Ok(resolve_governance_snapshot(
             GovernanceArgs {
@@ -5036,7 +5101,7 @@ impl<S: Session> Computer<S> {
                 env,
                 home: Some(&home),
                 flag_settings_path: self.normalized_flag_settings_path(),
-                policy_settings: Some(&policy),
+                policy_settings: Some(policy.as_ref()),
                 ..Default::default()
             },
             &overlay,
@@ -5667,6 +5732,7 @@ impl<S: Session> Computer<S> {
             // 漏保留会让 wire 路径（client:resolve_path / get_blob）退回 flag-blind（直连生效、wire 不生效）。
             flag_settings_path: self.flag_settings_path.clone(),
             flag_settings_path_error: self.flag_settings_path_error.clone(),
+            policy_settings_override: self.policy_settings_override.clone(),
             input_handler: Arc::clone(&self.input_handler),
             auto_connect: self.auto_connect,
             auto_reconnect: self.auto_reconnect,
@@ -6028,6 +6094,7 @@ impl<S: Session + Clone> Clone for Computer<S> {
             // 否则 clone 出的实例运行期退回 flag-blind（与 clone_for_handlers 同一条不变量）。
             flag_settings_path: self.flag_settings_path.clone(),
             flag_settings_path_error: self.flag_settings_path_error.clone(),
+            policy_settings_override: self.policy_settings_override.clone(),
             input_handler: Arc::clone(&self.input_handler),
             auto_connect: self.auto_connect,
             auto_reconnect: self.auto_reconnect,
@@ -6188,46 +6255,55 @@ impl<S: Session + 'static> ComputerHandlerOps for Computer<S> {
 /// `flag_settings_path`（`--settings <file>`）非 `None` 时 flag 层一并参与合并——flag 是
 /// `landingRoot` 的受信 scope（protocol#65，rust-sdk#248）。**缓存语义保持**：`Computer::landing_root`
 /// 仍是「已解析且已配置 → 进程内缓存；未配置 → 每次重查」，运行期改 settings 的生效时机不变。
-/// #267 审查 🟡1：用实例 **flag/policy** 两层的 `enabledPlugins` 覆盖调用方传入的 `declared`
-/// （其他键与其他 scope 不动；层序低→高，policy 胜 flag）。
+/// #267 审查 🟡1 / #324：用实例受信层覆盖调用方传入的 `declared`：
+/// - `Flag`：显式 `enabledPlugins` 覆盖（既有语义；其余键仍以调用方为准）；
+/// - `Policy`：最高安全层——整层以 `merge_read` 合并覆盖（深合并对象 / 数组并集），包含
+///   `enabledPlugins`、安全层名单（`allowedMcpServers`/`deniedMcpServers`/
+///   `disabledMcpjsonServers`/`enabledMcpjsonServers`）与 `extraKnownMarketplaces` 等，
+///   防止 policy-blind `declared=Some` 调用方绕过注入/ambient policy 的安全层。
 ///
-/// 背景：`declared=Some` 的调用方可能仍按 0.5.0 习惯传 **flag-blind** 合并视图——若受信层显式
-/// `enabledPlugins=false` 而调用方视图是 true，旧行为会因 `plugin_enabled_origin == None` 跳过
-/// project-origin 审批门并直挂（受信层 disable 被静默压过）。覆盖后启用门控与 origin 判定同源，
-/// 显式 disable 生效；无 flag/policy 意见时调用方视图仍保持权威。
-fn overlay_instance_enablement_overrides(
+/// 无 flag/policy 意见时调用方视图仍保持权威。
+fn overlay_instance_trusted_overrides(
     declared: &serde_json::Map<String, serde_json::Value>,
     scope_layers: &[(SettingsScope, serde_json::Map<String, serde_json::Value>)],
 ) -> serde_json::Map<String, serde_json::Value> {
-    let mut overrides: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
+    let mut out = declared.clone();
     for (scope, layer) in scope_layers {
-        if !matches!(scope, SettingsScope::Flag | SettingsScope::Policy) {
-            continue;
-        }
-        if let Some(enabled) = layer
-            .get("enabledPlugins")
-            .and_then(serde_json::Value::as_object)
-        {
-            for (pid, value) in enabled {
-                if let Some(flag) = value.as_bool() {
-                    overrides.insert(pid.clone(), flag);
+        match scope {
+            SettingsScope::Flag => {
+                let Some(enabled) = layer
+                    .get("enabledPlugins")
+                    .and_then(serde_json::Value::as_object)
+                else {
+                    continue;
+                };
+                let entry = out
+                    .entry("enabledPlugins".to_string())
+                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                if !entry.is_object() {
+                    *entry = serde_json::Value::Object(serde_json::Map::new());
+                }
+                if let Some(map) = entry.as_object_mut() {
+                    for (pid, value) in enabled {
+                        if let Some(flag) = value.as_bool() {
+                            map.insert(pid.clone(), serde_json::Value::Bool(flag));
+                        }
+                    }
                 }
             }
-        }
-    }
-    if overrides.is_empty() {
-        return declared.clone();
-    }
-    let mut out = declared.clone();
-    let entry = out
-        .entry("enabledPlugins".to_string())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if !entry.is_object() {
-        *entry = serde_json::Value::Object(serde_json::Map::new());
-    }
-    if let Some(map) = entry.as_object_mut() {
-        for (pid, enabled) in overrides {
-            map.insert(pid, serde_json::Value::Bool(enabled));
+            SettingsScope::Policy => {
+                if layer.is_empty() {
+                    continue;
+                }
+                out = match crate::settings::scope::merge_read(
+                    &serde_json::Value::Object(out),
+                    &serde_json::Value::Object(layer.clone()),
+                ) {
+                    serde_json::Value::Object(merged) => merged,
+                    _ => layer.clone(),
+                };
+            }
+            _ => {}
         }
     }
     out
@@ -6237,16 +6313,12 @@ fn resolve_landing_root_settings(
     config_dir: &std::path::Path,
     env: Option<&EnvMap>,
     flag_settings_path: Option<&Path>,
+    policy_settings: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Option<PathBuf> {
-    // #248 v0.5.1 审查：policy 以**实例 env** 解析（与 reconcile/pending/ownership/config 快照同源；
-    // 此前传 None 会退回宿主进程 env，remote policy 落地后同一实例出现两套 policy 层）。
-    let policy = resolve_policy_settings(env, None, None);
-    let resolved = resolve_settings(ResolveSettingsArgs {
-        cwd: Some(config_dir),
-        env,
-        flag_settings_path,
-        policy_settings: Some(&policy),
-    });
+    // #248 v0.5.1 / #324：与 instance settings / readRoots 共用同一五层解析配方——policy 注入优先，
+    // 否则按实例 env 现解析（不再各点拼装产生两套 policy 层）。
+    let resolved =
+        resolve_settings_with_policy(Some(config_dir), env, flag_settings_path, policy_settings);
     let raw = resolved.settings.get(FIELD_LANDING_ROOT)?.as_str()?;
     if raw.trim().is_empty() {
         return None;
@@ -8641,7 +8713,7 @@ mod tests {
     }
 
     /// declared 视图：显式启用 `audit@acme`（v0.3.0：install 落 `installed_disabled`、不写 enabledPlugins；
-    /// Computer 层无 settings 注入 seam，故经 `reconcile_governance(declared=...)` 传入启用意图做 hermetic 恢复）。
+    /// 经 `reconcile_governance(declared=...)` 传入启用意图做 hermetic 恢复；#324 起亦可用 policy 注入 seam）。
     fn declared_audit_enabled() -> serde_json::Map<String, serde_json::Value> {
         serde_json::json!({ "enabledPlugins": { "audit@acme": true } })
             .as_object()
@@ -9041,12 +9113,13 @@ mod tests {
         );
 
         // 非 CLI 取路：直接解析仍保留 Flag 校验错误（含 WARN 全量日志之外的结构化入口）。
-        let resolved = resolve_settings(ResolveSettingsArgs {
-            cwd: Some(&wd),
-            env: Some(&env),
-            flag_settings_path: Some(&flag),
-            policy_settings: None,
-        });
+        let resolved =
+            crate::settings::scope::resolve_settings(crate::settings::scope::ResolveSettingsArgs {
+                cwd: Some(&wd),
+                env: Some(&env),
+                flag_settings_path: Some(&flag),
+                policy_settings: None,
+            });
         let all = crate::settings::recovery::marketplace_declaration_errors(&resolved.errors);
         assert!(
             all.iter().any(|error| error.scope == SettingsScope::Flag),
@@ -9240,8 +9313,10 @@ mod tests {
 
         let comp = Computer::new("c248i", SilentSession::new("s"), None, None, false, false)
             .with_config_env(env.clone())
-            .with_flag_settings_path(&flag);
-        let ctx = comp.instance_config_context(&wd, &home, WriteScope::Local);
+            .with_flag_settings_path(&flag)
+            .with_policy_settings(serde_json::Map::new());
+        let policy = comp.effective_policy_settings();
+        let ctx = comp.instance_config_context(&wd, &home, WriteScope::Local, policy.as_ref());
         let snap = load_config(&ctx);
         let entry = snap
             .plugins
@@ -9254,8 +9329,11 @@ mod tests {
 
         // 对照：无 flag 层 → 不出现。
         let blind = Computer::new("c248j", SilentSession::new("s"), None, None, false, false)
-            .with_config_env(env);
-        let blind_ctx = blind.instance_config_context(&wd, &home, WriteScope::Local);
+            .with_config_env(env)
+            .with_policy_settings(serde_json::Map::new());
+        let blind_policy = blind.effective_policy_settings();
+        let blind_ctx =
+            blind.instance_config_context(&wd, &home, WriteScope::Local, blind_policy.as_ref());
         assert!(
             load_config(&blind_ctx)
                 .plugins
@@ -9263,6 +9341,491 @@ mod tests {
                 .iter()
                 .all(|e| e.id != "audit@acme"),
             "无 flag 层时 MUST 不出现（对照）"
+        );
+    }
+
+    /// #324：policy 注入 seam 在 config 快照 / governance / ownership / reconcile 同源生效。
+    #[tokio::test]
+    async fn policy_injection_consistent_across_config_governance_ownership_324() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = cold_start_setup95(&tmp).await;
+        let wd = tmp.path().join("wd");
+        std::fs::create_dir_all(&wd).unwrap();
+        let env = instance_xdg_env_126(&tmp);
+        // flag 层显式 false，用于验证 policy 层优先级高于 flag。
+        let flag = tmp.path().join("flag-settings.json");
+        std::fs::write(&flag, r#"{"enabledPlugins":{"audit@acme":false}}"#).unwrap();
+        let policy: serde_json::Map<String, serde_json::Value> = serde_json::json!({
+            "enabledPlugins": { "audit@acme": true },
+            "strictKnownMarketplaces": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let comp = Computer::new(
+            "c324-policy",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_config_dir(&wd)
+        .with_config_env(env)
+        .with_flag_settings_path(&flag)
+        .with_policy_settings(policy)
+        .with_blob_cache_root(tmp.path().join("blob-324-policy"));
+
+        // 统一 resolver 收口（所有权/待批准/回滚诊断等共用）消费注入 policy，且 policy 胜 flag。
+        let resolved_settings = comp.resolved_runtime_settings_at(None, None);
+        assert_eq!(
+            resolved_settings
+                .get("enabledPlugins")
+                .and_then(|v| v.get("audit@acme")),
+            Some(&serde_json::json!(true)),
+            "policy injected value must override flag false"
+        );
+
+        // config 快照（instance_config_context）消费注入 policy。
+        let policy = comp.effective_policy_settings();
+        let ctx = comp.instance_config_context(&wd, &home, WriteScope::Local, policy.as_ref());
+        let cfg = load_config(&ctx);
+        let enabled = cfg
+            .plugins
+            .enabled
+            .iter()
+            .find(|e| e.id == "audit@acme")
+            .expect("注入 policy enabledPlugins 须进入 config 快照");
+        assert!(enabled.enabled);
+        assert_eq!(enabled.origin, ProvenanceScope::Policy);
+        assert_eq!(cfg.marketplace.strict, Some(true));
+
+        // governance 快照同源消费注入 policy。
+        let gov = comp.governance_snapshot().await.unwrap();
+        let plugin = gov
+            .plugins
+            .iter()
+            .find(|p| p.id == "audit@acme")
+            .expect("已安装 plugin MUST 出现在治理快照");
+        assert!(plugin.enabled, "注入 policy 启用 MUST 在治理快照生效");
+        assert_eq!(plugin.enablement_scope, Some(ProvenanceScope::Policy));
+        assert_eq!(plugin.status, PluginStatus::InstalledEnabled);
+        let mp = gov
+            .marketplaces
+            .iter()
+            .find(|m| m.name == "acme")
+            .expect("marketplace acme 应出现");
+        assert!(mp.strict, "注入 policy strictKnownMarketplaces 应生效");
+        assert_eq!(
+            mp.decision,
+            crate::governance::GovernanceDecision::Restricted
+        );
+
+        // ownership 视图消费同一 policy（enabledPlugins=true → bundled server 归 plugin）。
+        let meta = comp.list_mcp_servers_with_metadata().await;
+        let audit = meta
+            .iter()
+            .find(|m| m.name == "audit-mcp")
+            .expect("policy 启用的 bundled server 应进入 ownership 视图");
+        assert!(matches!(audit.managed_by, McpOwnership::Plugin { .. }));
+
+        // reconcile 同源消费注入 policy，且受信层 enable 覆盖 caller declared=false。
+        let caller_disabled: serde_json::Map<String, serde_json::Value> =
+            serde_json::json!({ "enabledPlugins": { "audit@acme": false } })
+                .as_object()
+                .unwrap()
+                .clone();
+        let hooks = RecordingRemountHooks::new();
+        let report = comp
+            .reconcile_governance(Some(&hooks), Some(&caller_disabled))
+            .await;
+        assert_eq!(
+            report.remounted_servers,
+            vec!["audit-mcp".to_string()],
+            "注入 policy enable MUST 覆盖 caller declared=false 并重挂"
+        );
+
+        // 公开 Computer CRUD 路径（instance_config_context + enabled_bundled_ownership）同源消费 policy：
+        // policy 启用 plugin 的 bundled server 受归属门保护，直接 remove 被拒。
+        let audit_bid = BundleId::try_from(audit_mcp_bundle_id()).unwrap();
+        let err = comp
+            .remove_server(&audit_bid)
+            .await
+            .expect_err("policy-enabled bundled server must be protected from direct remove");
+        assert!(
+            matches!(&err, ComputerError::ConfigPersist(msg) if msg.contains("synthesized")),
+            "{err:?}"
+        );
+    }
+
+    /// #324：`reconcile_governance(declared=Some)` 必须由实例注入 policy 的安全层字段覆盖
+    /// policy-blind caller 视图，不能绕过 `deniedMcpServers`。
+    #[tokio::test]
+    async fn reconcile_governance_injected_policy_security_layer_overrides_declared_324() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = cold_start_setup95(&tmp).await;
+        let wd = tmp.path().join("wd");
+        std::fs::create_dir_all(&wd).unwrap();
+        let env = instance_xdg_env_126(&tmp);
+        let bid = audit_mcp_bundle_id();
+        let policy: serde_json::Map<String, serde_json::Value> = serde_json::json!({
+            "enabledPlugins": { "audit@acme": true },
+            "deniedMcpServers": [bid]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let comp = Computer::new(
+            "c324-deny",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home)
+        .with_config_dir(&wd)
+        .with_config_env(env)
+        .with_policy_settings(policy)
+        .with_blob_cache_root(tmp.path().join("blob-324-deny"));
+        // policy-blind caller view：只含 enabledPlugins，不含 deniedMcpServers。
+        let declared = declared_audit_enabled();
+        let hooks = RecordingRemountHooks::new();
+        let report = comp
+            .reconcile_governance(Some(&hooks), Some(&declared))
+            .await;
+        assert!(
+            report.remounted_servers.is_empty(),
+            "injected policy deniedMcpServers MUST override policy-blind declared: {report:?}"
+        );
+        assert!(
+            hooks.registered.lock().unwrap().is_empty(),
+            "denied bundled server MUST NOT register"
+        );
+        assert!(report.pending_bundled_servers.is_empty());
+    }
+
+    /// #324：`list_pending_bundled_approvals` 消费实例注入 policy（policy=false 压过 project=true）。
+    #[tokio::test]
+    async fn list_pending_bundled_approvals_consumes_injected_policy_324() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = cold_start_setup95(&tmp).await;
+        let wd = tmp.path().join("wd");
+        std::fs::create_dir_all(wd.join(".tfrobot")).unwrap();
+        std::fs::write(
+            wd.join(".tfrobot").join("settings.json"),
+            r#"{"enabledPlugins":{"audit@acme":true}}"#,
+        )
+        .unwrap();
+        let env = instance_xdg_env_126(&tmp);
+        let policy_off: serde_json::Map<String, serde_json::Value> =
+            serde_json::json!({ "enabledPlugins": { "audit@acme": false } })
+                .as_object()
+                .unwrap()
+                .clone();
+        let comp = Computer::new(
+            "c324-pending",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home)
+        .with_config_dir(&wd)
+        .with_config_env(env)
+        .with_policy_settings(policy_off)
+        .with_blob_cache_root(tmp.path().join("blob-324-pending"));
+        assert!(
+            comp.list_pending_bundled_approvals().is_empty(),
+            "injected policy=false MUST override project=true and clear pending"
+        );
+    }
+
+    /// #324：`with_policy_settings` 重置 landingRoot / upload store 派生缓存并隔离 Clone，
+    /// 已缓存实例/克隆兄弟不会被旧根忽略或污染。
+    #[tokio::test]
+    async fn with_policy_settings_resets_derived_caches_and_isolates_clone_324() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wd = tmp.path().join("wd");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&wd).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let env = instance_xdg_env_126(&tmp);
+        let user_landing = tmp.path().join("user-landing");
+        let policy_landing = tmp.path().join("policy-landing");
+        std::fs::create_dir_all(&user_landing).unwrap();
+        std::fs::create_dir_all(&policy_landing).unwrap();
+        let user_settings = crate::settings::scope::user_settings_path(Some(&env));
+        std::fs::create_dir_all(user_settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &user_settings,
+            serde_json::json!({"landingRoot": user_landing.to_str().unwrap()}).to_string(),
+        )
+        .unwrap();
+        let policy: serde_json::Map<String, serde_json::Value> =
+            serde_json::json!({"landingRoot": policy_landing.to_str().unwrap()})
+                .as_object()
+                .unwrap()
+                .clone();
+
+        let base = Computer::new(
+            "c324-cache",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_config_dir(&wd)
+        .with_config_env(env.clone())
+        .with_policy_settings(serde_json::Map::new())
+        .with_blob_cache_root(tmp.path().join("blob-324-cache"));
+        // 先触发缓存 user landingRoot（landing_root + upload store）。
+        assert_eq!(base.landing_root().await, Some(user_landing.clone()));
+        assert_eq!(
+            base.blob_upload_store()
+                .await
+                .landing_root()
+                .map(Path::to_path_buf),
+            Some(user_landing.clone())
+        );
+
+        // Clone 后注入 policy：child 缓存须失效为新 policy root，且不污染 base。
+        let child = base.clone().with_policy_settings(policy.clone());
+        assert_eq!(
+            child.landing_root().await,
+            Some(policy_landing.clone()),
+            "child policy injection must bypass inherited cache"
+        );
+        assert_eq!(
+            child
+                .blob_upload_store()
+                .await
+                .landing_root()
+                .map(Path::to_path_buf),
+            Some(policy_landing.clone())
+        );
+        assert_eq!(
+            base.landing_root().await,
+            Some(user_landing.clone()),
+            "child reset must not pollute base cache"
+        );
+
+        // 同一实例先缓存再 move 进 builder：新 landingRoot 生效。
+        let moved = Computer::new(
+            "c324-cache2",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home)
+        .with_config_dir(&wd)
+        .with_config_env(env)
+        .with_policy_settings(serde_json::Map::new())
+        .with_blob_cache_root(tmp.path().join("blob-324-cache2"));
+        assert_eq!(moved.landing_root().await, Some(user_landing));
+        let moved = moved.with_policy_settings(policy);
+        assert_eq!(moved.landing_root().await, Some(policy_landing));
+    }
+
+    /// #324：`with_policy_settings` 驱动 landingRoot / readRoots / path_access_policy / config 快照，
+    /// 并与注入空 map（显式无 policy）对照；Clone / handler 克隆保留该 seam。
+    #[tokio::test]
+    async fn with_policy_settings_controls_landing_root_read_roots_and_config_snapshot_324() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wd = tmp.path().join("wd");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&wd).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let env = instance_xdg_env_126(&tmp);
+        let user_share = tmp.path().join("user-share");
+        let policy_share = tmp.path().join("policy-share");
+        let user_landing = tmp.path().join("user-landing");
+        let policy_landing = tmp.path().join("policy-landing");
+        for dir in [&user_share, &policy_share, &user_landing, &policy_landing] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let user_settings = crate::settings::scope::user_settings_path(Some(&env));
+        std::fs::create_dir_all(user_settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &user_settings,
+            serde_json::json!({
+                "readRoots": [user_share.to_str().unwrap()],
+                "landingRoot": user_landing.to_str().unwrap(),
+                "enabledPlugins": { "audit@acme": false },
+                "strictKnownMarketplaces": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let policy: serde_json::Map<String, serde_json::Value> = serde_json::json!({
+            "readRoots": [policy_share.to_str().unwrap()],
+            "landingRoot": policy_landing.to_str().unwrap(),
+            "enabledPlugins": { "audit@acme": true },
+            "strictKnownMarketplaces": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let comp = Computer::new(
+            "c324-inject",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_config_dir(&wd)
+        .with_config_env(env.clone())
+        .with_policy_settings(policy)
+        .with_blob_cache_root(tmp.path().join("blob-324-inject"));
+        let cloned = comp.clone();
+        let handler_clone = comp.clone_for_handlers();
+
+        // landingRoot 标量：policy 高 scope 覆盖 user。
+        assert_eq!(
+            comp.landing_root().await,
+            Some(policy_landing.clone()),
+            "注入 policy landingRoot 须生效并覆盖 user"
+        );
+        let policy_root = smcp::utils::path_norm::normalize_path(
+            policy_share.to_str().unwrap(),
+            smcp::utils::path_norm::native_platform(),
+        )
+        .unwrap();
+        let roots = comp.read_roots().await;
+        assert!(
+            roots.iter().any(|r| r.configured == policy_root),
+            "注入 policy readRoots 须生效：{roots:?}"
+        );
+        let access = comp.path_access_policy().await;
+        assert!(
+            access.roots.iter().any(|r| r.configured == policy_root),
+            "注入 policy readRoots 须进入 path_access_policy：{:?}",
+            access.roots
+        );
+        assert!(
+            cloned
+                .read_roots()
+                .await
+                .iter()
+                .any(|r| r.configured == policy_root),
+            "公开 Clone 须保留 policy 注入"
+        );
+        assert!(
+            handler_clone
+                .read_roots()
+                .await
+                .iter()
+                .any(|r| r.configured == policy_root),
+            "clone_for_handlers 须保留 policy 注入"
+        );
+
+        let effective = comp.effective_policy_settings();
+        let ctx = comp.instance_config_context(&wd, &home, WriteScope::Local, effective.as_ref());
+        let snap = load_config(&ctx);
+        assert_eq!(snap.marketplace.strict, Some(true));
+        let entry = snap
+            .plugins
+            .enabled
+            .iter()
+            .find(|e| e.id == "audit@acme")
+            .expect("注入 policy enabledPlugins 须进入 config 快照");
+        assert!(entry.enabled);
+        assert_eq!(entry.origin, ProvenanceScope::Policy);
+
+        // 对照（注入空 map = 显式无 policy）：user 值生效、policy 不生效。
+        let control = Computer::new(
+            "c324-control",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_config_dir(&wd)
+        .with_config_env(env)
+        .with_policy_settings(serde_json::Map::new())
+        .with_blob_cache_root(tmp.path().join("blob-324-control"));
+        assert_eq!(
+            control.landing_root().await,
+            Some(user_landing),
+            "显式空 policy 注入下 user landingRoot 生效"
+        );
+        assert!(
+            !control
+                .read_roots()
+                .await
+                .iter()
+                .any(|r| r.configured == policy_root),
+            "显式空 policy 注入下不得出现 policy readRoots"
+        );
+        let control_policy = control.effective_policy_settings();
+        let control_ctx =
+            control.instance_config_context(&wd, &home, WriteScope::Local, control_policy.as_ref());
+        let control_snap = load_config(&control_ctx);
+        assert_eq!(control_snap.marketplace.strict, Some(false));
+        let control_entry = control_snap
+            .plugins
+            .enabled
+            .iter()
+            .find(|e| e.id == "audit@acme")
+            .expect("user enabledPlugins 应存在");
+        assert!(!control_entry.enabled);
+        assert_eq!(control_entry.origin, ProvenanceScope::User);
+    }
+
+    /// #324：`Computer::add_marketplace` 使用实例注入 policy（并覆盖 per-call 伪造空 policy），
+    /// policy 层 enabledPlugins 引用触发引用守卫。
+    #[tokio::test]
+    async fn computer_add_marketplace_uses_injected_policy_and_overrides_caller_324() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = instance_xdg_env_126(&tmp);
+        let url = build_marketplace_repo95(&tmp.path().join("repo"));
+        let policy: serde_json::Map<String, serde_json::Value> =
+            serde_json::json!({ "enabledPlugins": { "audit@acme": true } })
+                .as_object()
+                .unwrap()
+                .clone();
+        let comp = Computer::new(
+            "c324-add",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home)
+        .with_config_env(env)
+        .with_policy_settings(policy)
+        .with_blob_cache_root(tmp.path().join("blob-324-add"));
+        let caller_empty = serde_json::Map::new();
+        let err = comp
+            .add_marketplace(
+                &url,
+                AddMarketplaceParams {
+                    policy_settings: Some(&caller_empty),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                GovernanceError::MarketplaceNameReferenced { name, plugin_ids }
+                    if name == "acme" && plugin_ids.iter().any(|p| p == "audit@acme")
+            ),
+            "注入 policy 引用须触发守卫且覆盖 caller 空 policy：{err:?}"
         );
     }
 
@@ -10048,8 +10611,8 @@ mod tests {
 
     /// v0.3.0：`boot_up()` 对仅 install（未 enable）的 plugin **不**激活——installed_disabled 惰性、skill 不投影。
     /// （新 install 已写 `installedPlugins` 意图 → boot 迁移跳过；enabled plugin 的 boot 恢复由
-    /// `reconcile_governance(declared=enabled)` 覆盖——Computer 层无 settings 注入 seam，boot_up 无法 hermetic 传
-    /// 启用意图，见本模块 enabledPlugins 测试约定。）
+    /// `reconcile_governance(declared=enabled)` 或 policy 注入 seam 覆盖——boot_up 无法 hermetic 传启用意图，
+    /// 见本模块 enabledPlugins 测试约定。）
     #[tokio::test]
     async fn boot_up_leaves_installed_disabled_plugin_lazy() {
         let tmp = tempfile::TempDir::new().unwrap();
