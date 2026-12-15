@@ -28,10 +28,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::commands::{
-    format_settings_errors, msg_dim, msg_err, msg_ok, msg_warn, resolved_settings_with_errors,
-    CliMcpHooks,
-};
+use super::commands::{format_settings_errors, msg_dim, msg_err, msg_ok, msg_warn, CliMcpHooks};
 use crate::computer::{Computer, Session};
 use crate::mcp_clients::model::MCPServerConfig;
 use crate::settings::mcp_config::{
@@ -39,13 +36,14 @@ use crate::settings::mcp_config::{
     gate_mcp_servers, reject_bundled_plugin, resolve_mcp_config, McpApprovalStatus, McpConfigError,
     ResolveMcpConfigArgs, ResolvedMcpServer,
 };
+use crate::settings::policy::resolve_settings_with_policy;
 use crate::settings::redaction::{server_name_for_display, REDACTED_GIT_SOURCE};
 use crate::settings::SettingsScope;
 
 /// #253：把审批写入结果转成用户可见告警（Ok → `None`；Err → 可操作文案）。
 ///
-/// 独立纯函数便于单测——`run_mcp_approval` 本身无 cwd/env 注入接缝（见 `mcp_config` 测试注释），
-/// 但「写失败必须提示而非 `let _ =`」的判定逻辑在此锁定。
+/// 独立纯函数便于单测锁定「写失败必须提示而非 `let _ =`」的判定逻辑；`run_mcp_approval` 的
+/// 实例上下文（`config_dir`/`config_env`/flag/effective policy/managed-mcp 路径）另由 CLI 门控测试覆盖。
 fn persist_warning_text(action: &str, consequence: &str, error: &McpConfigError) -> String {
     format!("failed to persist {action} (local scope): {error}; {consequence}")
 }
@@ -216,12 +214,15 @@ async fn mount<S: Session>(comp: &Computer<S>, srv: &ResolvedMcpServer) {
 /// 启动期解析 `.tfrobot/mcp.json` 定义层 + 批准门控 + 挂载 ENABLED server / boot-time MCP approval + mount。
 ///
 /// 两个 flag 文件（分属不同 scope 家族的两文件形态，见模块头）：`flag_settings` = `--settings`（settings.json
-/// flag 层，喂 [`resolved_settings_with_errors`]）；`flag_mcp_config` = `--mcp-config`（mcp.json flag 层，**次高**，
+/// flag 层，喂 `resolve_settings_with_policy`）；`flag_mcp_config` = `--mcp-config`（mcp.json flag 层，**次高**，
 /// 喂 [`resolve_mcp_config`]）。#137：后者接线到位——flag 层受信（`is_trusted_origin`）⇒ 门判 Enabled 直挂、
 /// 覆盖 user/project/local 同 `bundle_id`，本次运行**不落盘**；文件 `inputs` 段亦经该解析入池（替代旧 `--inputs`）。
 /// #248 复审：两个 flag 路径 **MUST** 取 `Computer` 的归一访问器（`normalized_flag_settings_path` /
 /// `normalized_mcp_flag_config`；失败传 `None`），不得传原始 `--settings` / `--mcp-config` 串——相对串按
 /// cwd 解析，仓库可植入 `<cwd>/~alice/...` 冒充受信 flag（受信 ⇒ 免批准直挂）。
+/// #324 三审：显式参数为 `None` 时回退实例归一 flag 路径；project/local 锚点、env、effective policy
+/// 与 policy-scope managed-mcp 路径均取 `Computer` 实例上下文（`config_dir`/`config_env`/
+/// `effective_policy_settings`/fail-closed managed-mcp 解析路径），与 config 快照/governance 同源。
 pub async fn run_mcp_approval<S: Session>(
     comp: &Computer<S>,
     approve_all: bool,
@@ -250,13 +251,20 @@ async fn run_mcp_approval_inner<S: Session>(
     flag_mcp_config: Option<&Path>,
     include_marketplace_declaration_errors: bool,
 ) {
-    // #98：project/local scope 锚定进程 cwd（`Computer` 不再持有 workspace）。
-    let cwd = std::env::current_dir().ok();
+    // #98/#324 三审：project/local、env、flag、effective policy 与 policy-scope managed-mcp 路径全部
+    // 取**本实例**上下文（与 config 快照/governance/ownership 同源），不再回退进程 cwd/env 或写死
+    // `managed_mcp_path: None`——嵌入宿主 `with_config_dir/with_config_env/with_policy_settings/
+    // with_managed_mcp_path` 在启动批准框同样生效；未显式传 flag 路径时回退实例归一 flag 路径。
+    let cwd_buf = comp.config_dir();
+    let cwd = Some(cwd_buf.as_path());
+    let env = comp.config_env();
+    let flag_settings = flag_settings.or_else(|| comp.normalized_flag_settings_path());
+    let flag_mcp_config = flag_mcp_config.or_else(|| comp.normalized_mcp_flag_config());
     let resolved = resolve_mcp_config(ResolveMcpConfigArgs {
-        cwd: cwd.as_deref(),
-        env: None,
+        cwd,
+        env,
         flag_config_path: flag_mcp_config,
-        managed_mcp_path: None,
+        managed_mcp_path: comp.managed_mcp_path_for_resolution(),
         platform: None,
         // #147：宿主构造入参 embed 层（CLI 空集构造下恒空；嵌入宿主非空 ⇒ embed server 亦入审批门声明面）。
         embed_servers: comp.embed_servers(),
@@ -272,7 +280,8 @@ async fn run_mcp_approval_inner<S: Session>(
 
     // #143：settings 的校验错误必须**呈现**——scope 越权（policy-only / 审批门 enable 方向判据）会**静默
     // 丢弃字段**，若连错误也吞掉，用户只会看到「我的 settings 莫名不生效」。协议指南 §2.1/§3：响亮失败。
-    let resolved_st = resolved_settings_with_errors(cwd.as_deref(), None, flag_settings);
+    let policy = comp.effective_policy_settings();
+    let resolved_st = resolve_settings_with_policy(cwd, env, flag_settings, Some(policy.as_ref()));
     // #267：marketplace 声明错误的 field/reason 由 `format_settings_errors` 统一脱敏。REPL 路径由
     // `run_governance_remount` 负责打印同类（`include=false` 时抑制），独立调用方保持全部呈现。
     let settings_errors: Vec<_> = if include_marketplace_declaration_errors {
@@ -323,7 +332,7 @@ async fn run_mcp_approval_inner<S: Session>(
                         // #253：写失败（corrupt/锁/IO）必须显式告知——fail-closed 不改原文件，
                         // 本次会话仍挂载，但持久化未生效。
                         if let Some(warning) = approval_persist_warning(
-                            approve_all_project_mcp(cwd.as_deref()),
+                            approve_all_project_mcp(cwd),
                             "approval of enableAllProjectMcpServers",
                             "mounting for this session only",
                         ) {
@@ -334,7 +343,7 @@ async fn run_mcp_approval_inner<S: Session>(
                     }
                     "y" | "yes" => {
                         if let Some(warning) = approval_persist_warning(
-                            approve_mcp_server(name, cwd.as_deref()),
+                            approve_mcp_server(name, cwd),
                             &approval_persist_action(name),
                             "mounting for this session only",
                         ) {
@@ -342,7 +351,7 @@ async fn run_mcp_approval_inner<S: Session>(
                         }
                         mount(comp, srv).await;
                     }
-                    _ => match deny_mcp_server(name, cwd.as_deref()) {
+                    _ => match deny_mcp_server(name, cwd) {
                         Ok(()) => msg_dim(&denied_mcp_line(name)),
                         Err(e) => msg_err(&deny_persist_warning(name, e)),
                     },
@@ -370,7 +379,7 @@ async fn run_mcp_approval_inner<S: Session>(
             bid.as_str(),
         ));
         match ans.as_str() {
-            "y" | "yes" => match approve_bundled_plugin(&rec.plugin_id, cwd.as_deref()) {
+            "y" | "yes" => match approve_bundled_plugin(&rec.plugin_id, cwd) {
                 Ok(()) => {
                     bundled_changed = true;
                     msg_ok(&format!(
@@ -383,7 +392,7 @@ async fn run_mcp_approval_inner<S: Session>(
                     rec.plugin_id
                 )),
             },
-            _ => match reject_bundled_plugin(&rec.plugin_id, cwd.as_deref()) {
+            _ => match reject_bundled_plugin(&rec.plugin_id, cwd) {
                 Ok(()) => {
                     bundled_changed = true;
                     msg_dim(&format!(
@@ -402,7 +411,7 @@ async fn run_mcp_approval_inner<S: Session>(
     // 即时挂载本次新批准 / 拒绝的 bundled server：re-resolve（含刚写的 local）→ reconcile（canonical 路径，
     // 含 inputs 注入）。approved server 的 origin 现为 local（受信）→ 免批准直挂；denied（local=false）→ 不采集。
     if bundled_changed {
-        let fresh = resolved_settings_with_errors(cwd.as_deref(), None, flag_settings);
+        let fresh = resolve_settings_with_policy(cwd, env, flag_settings, Some(policy.as_ref()));
         let hooks = CliMcpHooks::new_remount(comp, &fresh.settings).await;
         let report = comp
             .reconcile_governance(Some(&hooks), Some(&fresh.settings))
@@ -422,6 +431,8 @@ async fn run_mcp_approval_inner<S: Session>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::computer::SilentSession;
+    use crate::settings::scope::EnvMap;
     use crate::settings::SettingsScope;
     use serde_json::json;
 
@@ -604,6 +615,176 @@ mod tests {
                  (plugin audit@acme, project-origin, no TTY)"
             ),
             "{skip}"
+        );
+    }
+    fn approval_env_324(tmp: &tempfile::TempDir) -> EnvMap {
+        let mut env = EnvMap::new();
+        env.insert(
+            "HOME".to_string(),
+            tmp.path().join("home").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "XDG_CONFIG_HOME".to_string(),
+            tmp.path().join("xdg").to_string_lossy().into_owned(),
+        );
+        env
+    }
+
+    fn approval_computer_324(
+        tmp: &tempfile::TempDir,
+        wd: &Path,
+        policy: serde_json::Map<String, serde_json::Value>,
+        managed_mcp_path: &Path,
+        flag_settings: Option<&Path>,
+    ) -> Computer<SilentSession> {
+        let home = tmp.path().join("skill-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut comp = Computer::new(
+            "c324-approval",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home)
+        .with_config_dir(wd)
+        .with_config_env(approval_env_324(tmp))
+        .with_policy_settings(policy)
+        .with_managed_mcp_path(managed_mcp_path)
+        .with_blob_cache_root(tmp.path().join("blob-c324-approval"));
+        if let Some(flag) = flag_settings {
+            comp = comp.with_flag_settings_path(flag);
+        }
+        comp
+    }
+
+    fn write_project_mcp_324(wd: &Path) {
+        let path = crate::settings::mcp_config::workdir_mcp_config_path(wd);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({
+                "servers": {
+                    "proj-srv": {
+                        "type": "stdio",
+                        "server_parameters": {"command": "echo"}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// #324 三审：启动批准框使用实例 `config_dir` 与注入 policy（不再读进程 cwd/解析 ambient policy）；
+    /// policy `enableAllProjectMcpServers` 让 project server 判 Enabled 直挂，policy deny 压过 enable。
+    #[tokio::test]
+    async fn run_mcp_approval_consumes_instance_config_dir_and_injected_policy_324() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wd = tmp.path().join("wd");
+        std::fs::create_dir_all(&wd).unwrap();
+        write_project_mcp_324(&wd);
+        let no_managed = tmp.path().join("no-managed-mcp.json");
+
+        let policy = json!({"enableAllProjectMcpServers": true})
+            .as_object()
+            .unwrap()
+            .clone();
+        let comp = approval_computer_324(&tmp, &wd, policy, &no_managed, None);
+        run_mcp_approval(&comp, false, None, None).await;
+        assert!(
+            comp.list_mcp_servers()
+                .await
+                .iter()
+                .any(|s| s.name() == "proj-srv"),
+            "instance config_dir + injected policy enableAllProjectMcpServers must mount project server"
+        );
+
+        let deny_policy = json!({
+            "enableAllProjectMcpServers": true,
+            "deniedMcpServers": ["proj-srv"]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let denied = approval_computer_324(&tmp, &wd, deny_policy, &no_managed, None);
+        run_mcp_approval(&denied, false, None, None).await;
+        assert!(
+            denied
+                .list_mcp_servers()
+                .await
+                .iter()
+                .all(|s| s.name() != "proj-srv"),
+            "injected policy deniedMcpServers must block mount without falling into Pending"
+        );
+    }
+
+    /// #324 三审：启动批准框的 `resolve_mcp_config` 使用实例 managed-mcp 解析路径——policy-scope
+    /// managed server 受信直挂；换成不存在的隔离路径则不挂载。
+    #[tokio::test]
+    async fn run_mcp_approval_consumes_instance_managed_mcp_path_324() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wd = tmp.path().join("wd");
+        std::fs::create_dir_all(&wd).unwrap();
+        let managed = tmp.path().join("managed-mcp.json");
+        std::fs::write(
+            &managed,
+            json!({
+                "servers": {
+                    "policy-srv": {
+                        "type": "stdio",
+                        "server_parameters": {"command": "node"}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let no_managed = tmp.path().join("no-managed-mcp.json");
+
+        let comp = approval_computer_324(&tmp, &wd, serde_json::Map::new(), &managed, None);
+        run_mcp_approval(&comp, false, None, None).await;
+        assert!(
+            comp.list_mcp_servers()
+                .await
+                .iter()
+                .any(|s| s.name() == "policy-srv"),
+            "managed_mcp_path override must project policy server into approval flow"
+        );
+
+        let isolated = approval_computer_324(&tmp, &wd, serde_json::Map::new(), &no_managed, None);
+        run_mcp_approval(&isolated, false, None, None).await;
+        assert!(
+            isolated
+                .list_mcp_servers()
+                .await
+                .iter()
+                .all(|s| s.name() != "policy-srv"),
+            "isolated managed path must exclude policy server"
+        );
+    }
+
+    /// #324 三审：调用方不显式传 `flag_settings` 时回退实例归一 flag 路径（启动批准框同源消费）。
+    #[tokio::test]
+    async fn run_mcp_approval_falls_back_to_instance_flag_settings_324() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wd = tmp.path().join("wd");
+        std::fs::create_dir_all(&wd).unwrap();
+        write_project_mcp_324(&wd);
+        let flag = tmp.path().join("flag-settings.json");
+        std::fs::write(&flag, r#"{"enableAllProjectMcpServers": true}"#).unwrap();
+        let no_managed = tmp.path().join("no-managed-mcp.json");
+
+        let comp =
+            approval_computer_324(&tmp, &wd, serde_json::Map::new(), &no_managed, Some(&flag));
+        run_mcp_approval(&comp, false, None, None).await;
+        assert!(
+            comp.list_mcp_servers()
+                .await
+                .iter()
+                .any(|s| s.name() == "proj-srv"),
+            "flag_settings=None must fall back to instance normalized flag settings"
         );
     }
 }

@@ -556,6 +556,28 @@ marketplace migrate --rollback <timestamp>            # 按备份回滚
   损坏不触发 loose `.corrupt-*` 改名/备份，降级空投影并把文件名/原因写入 `diagnostics`（治理快照 ledger
   损坏且 intent 有已装项时该项为 `Degraded`）。strict intent loader 容忍迁移保留的 local-only（no-`@`）id，
   快照/治理投影按旧 loose 口径过滤，只输出合法 `<plugin>@<marketplace>`（不产生 ghost plugin/`marketplace:""`）。
+- 运行期 settings policy seam（#324）：`Computer::with_policy_settings(map)` 构造期注入实例 policy 视图（测试/宿主
+  可信输入；注入后**完整替代** ambient OS/MDM/remote policy——非空 partial map 也不与 ambient 合并，未列出的
+  ambient 规则全部失效；空 map = 显式无 policy；未注入保持按实例 env 现解析；只覆盖 settings 五层中的 policy
+  层）。policy-scope `managed-mcp.json`（MCP 定义层）由独立 `Computer::with_managed_mcp_path(path)` 覆盖
+  （与 flag 路径同款构造期归一：`~` 展开、相对绝对化、空路径/`~user` fail-closed 并经
+  `normalized_managed_mcp_path()` / `managed_mcp_path_error()` 暴露——归一失败的显式 override 在实例内部解析
+  中禁用 policy managed-mcp 层，不回退平台默认路径；未注入时仍由 `resolve_mcp_config` 平台路径解析）。
+  实例 config 快照（`instance_config_context`）、governance/ownership、CLI 候选声明面
+  （`declared_mcp_servers`）、`landingRoot`/`readRoots`/`path_access_policy`、reconcile/pending 与 marketplace
+  引用守卫共用同一 `effective_policy_settings` 来源；`landingRoot`/`readRoots`/instance settings/引用守卫共用
+  `resolve_settings_with_policy` 五层配方，config 快照经 `ConfigContext`/`load_config` 传入同一 policy 视图
+  （不再各自拼装 `resolve_policy_settings + resolve_settings`）；启动批准框（`run_mcp_approval`）同样取实例
+  `config_dir`/`config_env`/归一 flag 路径/effective policy/归一 managed-mcp 路径（不再读进程 cwd/env 或写死
+  `managed_mcp_path: None`）。`reconcile_governance(declared=Some)` 的受信层 overlay 按字段区分语义：注入
+  policy seam（`with_policy_settings`，含 empty/partial）时 caller `declared` 自带的 policy-only
+  `allowedMcpServers`/`deniedMcpServers` 先被剥离（实例 effective policy 唯一权威，不保留 caller 过期名单）；
+  未注入 seam 时保持既有 caller policy-only 行为（#169 兼容）；flag 覆盖 `enabledPlugins` / `extraKnownMarketplaces` /
+  `disabledMcpjsonServers` / `enabledMcpjsonServers` / `enableAllProjectMcpServers`，policy 整层最高优先——
+  policy-only 名单**整体替换**（空数组也清空 caller），其余共享字段按 `merge_read` 合并（对象深合并、共享数组
+  低前拼接去重，高优先级不得丢弃下层 `disabledMcpjsonServers` 等禁用项；标量/类型变化高覆盖）。flag/policy-blind
+  caller 不能绕过安全层或清空下层禁用；per-call `AddMarketplaceParams.policy_settings` 仍被实例视图覆盖
+  （宿主不得用不可信输入绕过守卫）。
 - 公开 `marketplace add/refresh/remove` 与 `plugin install/enable/disable/uninstall`（含原生 lifecycle / Computer
   路径）入口先做 known/intent/ledger 三文件 strict preflight，内部 RMW 使用 strict 写变体并记录器 strict 化：
   任一损坏 fail-closed、零写入、字节不变、无 `.corrupt-*` 备份；`marketplace refresh` 返回 `Failed` +

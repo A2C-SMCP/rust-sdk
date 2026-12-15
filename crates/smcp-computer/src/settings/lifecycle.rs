@@ -34,7 +34,7 @@ use url::Url;
 use crate::settings::installer::{
     uninstall_plugin_detailed, McpInstallHooks, PluginInstallError, UninstallOptions,
 };
-use crate::settings::policy::resolve_policy_settings;
+use crate::settings::policy::resolve_settings_with_policy;
 use crate::settings::reconciler::{
     intent_reference_ids, prune_marketplaces_detailed, SkillGovernanceStore,
 };
@@ -42,7 +42,7 @@ use crate::settings::redaction::{
     git_source_for_error, known_git_source_for_display, redact_git_urls_in_text,
     sanitize_settings_reason, untrusted_name_for_display, REDACTED_GIT_SOURCE,
 };
-use crate::settings::scope::{resolve_settings, EnvMap, ResolveSettingsArgs};
+use crate::settings::scope::EnvMap;
 use crate::settings::store::{
     installed_marketplace_order_from_installed, load_installed_plugins_intent_strict,
     load_installed_plugins_strict_gc, load_known_marketplaces_strict,
@@ -292,7 +292,7 @@ pub struct AddMarketplaceParams<'a> {
     /// `Computer::add_marketplace` 包装时由实例的 `normalized_flag_settings_path()` **覆盖**；本字段
     /// 供自由函数调用方 / CLI / 测试注入。
     pub flag_settings_path: Option<&'a Path>,
-    /// 引用守卫的 policy 层视图（`None` → 由 `env` 经 `resolve_policy_settings` 现解析，#267）。
+    /// 引用守卫的 policy 层视图（`None` → 由 `env` 经统一配方现解析，#267）。
     ///
     /// `Computer::add_marketplace` 包装时由实例 policy 视图**覆盖**（宿主不得注入空/过期视图绕过守卫）；
     /// 本字段供自由函数调用方 / 测试注入（注入即视为 hermetic 测试来源）。
@@ -475,7 +475,7 @@ enum RegistrationClaim {
 /// `enabledPlugins` 走**五层**合并视图（user < project < local < flag < policy）：
 /// - `flag_settings_path`（`--settings`，次高）由调用方注入；`None` = 无 flag 层；
 /// - `policy_settings` 由调用方注入（已按 policy scope 校验的 first-source-wins 视图）；`None` 时本函数
-///   经 [`resolve_policy_settings`] 按 `env` 现解析（与 `Computer::resolved_runtime_settings` 同源）。
+///   经 [`resolve_settings_with_policy`] 按 `env` 现解析（与 `Computer` 运行期解析同源）。
 ///
 /// # 锁纪律（#267）
 /// 本函数会读 settings 文件 / policy plist——**必须在 `known_marketplaces` 账本锁之外调用**；锁内只允许
@@ -492,21 +492,9 @@ fn marketplace_intent_references(
     let cwd = config_cwd
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok());
-    // policy 视图：调用方注入优先（测试 hermetic）；否则按 env 现解析（与 Computer 同源）。
-    let resolved_policy;
-    let policy = match policy_settings {
-        Some(p) => p,
-        None => {
-            resolved_policy = resolve_policy_settings(env, None, None);
-            &resolved_policy
-        }
-    };
-    let settings = resolve_settings(ResolveSettingsArgs {
-        cwd: cwd.as_deref(),
-        env,
-        flag_settings_path,
-        policy_settings: Some(policy),
-    });
+    // policy 视图：调用方注入优先（测试 hermetic）；否则按 env 现解析（与 Computer 同源配方）。
+    let settings =
+        resolve_settings_with_policy(cwd.as_deref(), env, flag_settings_path, policy_settings);
     let refs = intent_reference_ids(name, &intent, settings.settings.get("enabledPlugins"));
     Ok(refs
         .into_iter()

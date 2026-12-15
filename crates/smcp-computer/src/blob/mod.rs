@@ -35,6 +35,9 @@ pub use path_resolver::{
     PathAccessPolicy, PathPullResult, PathResolveError, ProtectedPaths, ReadRoot, ResolveReason,
     ResolvedPath,
 };
+pub(crate) use path_resolver::{
+    resolve_read_roots_and_landing_root_with_policy, resolve_read_roots_with_policy,
+};
 pub use resolver::{BlobResolver, BlobSlicer, ResolvedBlob, SkillBlobResolver, SkillRootLookup};
 pub use thresholds::{
     default_thresholds, BlobThresholds, DEFAULT_CHUNK_MAX_BYTES, DEFAULT_INLINE_BUDGET,

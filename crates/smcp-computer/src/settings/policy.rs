@@ -28,7 +28,7 @@
 //!
 //! **v0.2.1 范围**：实现层级 2/3/4 的本地文件 / 注册表读取；Remote 留 stub、**不发起网络请求**。
 //! 本模块只做 **first-source-wins 选取**，返回原始 dict；类型 / scope 校验由
-//! [`resolve_settings`](crate::settings::scope::resolve_settings) 按 POLICY scope 统一执行（policy-only 字段
+//! [`resolve_settings`] 按 POLICY scope 统一执行（policy-only 字段
 //! `allowedMcpServers` / `deniedMcpServers` 只在该层生效）。
 //!
 //! 条件编译 / Conditional compilation：macOS plist（`plist` crate）与 Windows 注册表（`winreg` crate）读取器
@@ -36,11 +36,14 @@
 //! `[target.'cfg(...)'.dependencies]` off-platform 零成本。Windows 路径 best-effort、**无 CI lane 验证**（与
 //! Python `policy.py` win32 同姿态）。
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use crate::settings::scope::{merge_read, EnvMap};
+use crate::settings::scope::{
+    merge_read, resolve_settings, EnvMap, ResolveSettingsArgs, ResolvedSettings,
+};
 
 // ===========================================================================
 // 常量 / Constants
@@ -367,6 +370,49 @@ pub fn resolve_policy_settings(
     Map::new()
 }
 
+/// 统一 effective policy 视图：实例/宿主注入优先（`Some`），否则按 `env` 现解析（`None`）。
+///
+/// 注入地图是构造期受信接缝（测试 hermetic / 宿主显式策略集成）：`Some(map)` 是**完整替代**（无论
+/// 空/非空都不再读 ambient OS/remote policy，未列出的 ambient 规则全部失效）；`None` 保持既有 ambient
+/// 解析。所有运行期解析点（settings 五层合并、config 快照、governance/ownership、landingRoot/readRoots）
+/// 必须经本函数或 [`resolve_settings_with_policy`]，避免同一实例出现两套 policy 层。
+pub(crate) fn effective_policy_settings<'a>(
+    env: Option<&EnvMap>,
+    injected: Option<&'a Map<String, Value>>,
+) -> Cow<'a, Map<String, Value>> {
+    effective_policy_settings_with(injected, || resolve_policy_settings(env, None, None))
+}
+
+/// [`effective_policy_settings`] 的可测核心：ambient 解析由调用方注入（测试可验证 `Some` 不调用它）。
+pub(crate) fn effective_policy_settings_with<'a>(
+    injected: Option<&'a Map<String, Value>>,
+    resolve_ambient: impl FnOnce() -> Map<String, Value>,
+) -> Cow<'a, Map<String, Value>> {
+    match injected {
+        Some(policy) => Cow::Borrowed(policy),
+        None => Cow::Owned(resolve_ambient()),
+    }
+}
+
+/// 运行期五层 settings 解析的单一配方（landingRoot / readRoots / instance settings / 引用守卫共用）。
+///
+/// 先经 [`effective_policy_settings`] 得到 policy 层，再委托 [`resolve_settings`] 做五层合并；消除各
+/// 调用点重复拼装 `resolve_policy_settings + resolve_settings` 导致的 policy 来源漂移。
+pub(crate) fn resolve_settings_with_policy(
+    cwd: Option<&Path>,
+    env: Option<&EnvMap>,
+    flag_settings_path: Option<&Path>,
+    injected_policy: Option<&Map<String, Value>>,
+) -> ResolvedSettings {
+    let policy = effective_policy_settings(env, injected_policy);
+    resolve_settings(ResolveSettingsArgs {
+        cwd,
+        env,
+        flag_settings_path,
+        policy_settings: Some(policy.as_ref()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,5 +646,89 @@ mod tests {
             resolved.settings.get("allowedMcpServers"),
             Some(&json!(["srv"]))
         );
+    }
+
+    /// #324：统一配方 `resolve_settings_with_policy` 直接采用注入 policy（含 policy-only 字段），
+    /// 空注入 map 为显式无 policy、不崩溃。
+    #[test]
+    fn resolve_settings_with_policy_injects_policy_view_324() {
+        let tmp = TempDir::new().unwrap();
+        let wd = tmp.path().join("wd");
+        let mut env = EnvMap::new();
+        env.insert(
+            crate::settings::scope::XDG_CONFIG_HOME_ENV.to_string(),
+            tmp.path().display().to_string(),
+        );
+        let injected: serde_json::Map<String, Value> =
+            json!({"strictKnownMarketplaces": true, "allowedMcpServers": ["srv"]})
+                .as_object()
+                .unwrap()
+                .clone();
+        // Some(map) 必须直接借用注入 map（短路 ambient OS/remote policy 解析，而非回退）。
+        let borrowed = effective_policy_settings(Some(&env), Some(&injected));
+        assert!(
+            matches!(borrowed, Cow::Borrowed(_)),
+            "Some(injected) must not resolve ambient policy"
+        );
+        assert!(std::ptr::eq(borrowed.as_ref(), &injected));
+        let resolved = resolve_settings_with_policy(Some(&wd), Some(&env), None, Some(&injected));
+        assert_eq!(
+            resolved.settings.get("strictKnownMarketplaces"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            resolved.settings.get("allowedMcpServers"),
+            Some(&json!(["srv"]))
+        );
+
+        // 空注入 map = 显式无 policy：同样必须短路 ambient（Cow::Borrowed，而非 Owned 解析结果）。
+        let empty = serde_json::Map::new();
+        let borrowed_empty = effective_policy_settings(Some(&env), Some(&empty));
+        assert!(
+            matches!(borrowed_empty, Cow::Borrowed(_)),
+            "Some(empty) must short-circuit ambient policy resolution"
+        );
+        assert!(std::ptr::eq(borrowed_empty.as_ref(), &empty));
+        let resolved_empty =
+            resolve_settings_with_policy(Some(&wd), Some(&env), None, Some(&empty));
+        assert!(!resolved_empty.settings.contains_key("allowedMcpServers"));
+    }
+
+    /// #324 复审：非空 ambient policy 下 `Some(empty)` / 非空 partial 注入都是完整替代
+    /// （不调用 ambient resolver、不保留未列出的 ambient 规则）。
+    #[test]
+    fn effective_policy_settings_replaces_non_empty_ambient_completely_324() {
+        let ambient: Map<String, Value> =
+            json!({"allowedMcpServers": ["ambient"], "deniedMcpServers": ["bid"], "strictKnownMarketplaces": true})
+                .as_object()
+                .unwrap()
+                .clone();
+        let partial: Map<String, Value> = json!({"enabledPlugins": {"audit@acme": true}})
+            .as_object()
+            .unwrap()
+            .clone();
+
+        // Some(partial)：不得调用 ambient resolver，结果精确等于注入 map。
+        let with_partial = effective_policy_settings_with(Some(&partial), || {
+            panic!("Some(injected) must not resolve non-empty ambient policy")
+        });
+        assert!(matches!(with_partial, Cow::Borrowed(_)));
+        assert_eq!(with_partial.as_ref(), &partial);
+        assert!(!with_partial.contains_key("deniedMcpServers"));
+        assert!(!with_partial.contains_key("allowedMcpServers"));
+
+        // Some(empty)：即使 ambient 非空也必须完整丢弃（行为级隔离）。
+        let empty = Map::new();
+        let with_empty = effective_policy_settings_with(Some(&empty), || ambient.clone());
+        assert!(matches!(with_empty, Cow::Borrowed(_)));
+        assert!(
+            with_empty.is_empty(),
+            "Some(empty) must fully replace non-empty ambient policy: {:?}",
+            with_empty
+        );
+
+        // None：保持 ambient 解析（对照）。
+        let ambient_only = effective_policy_settings_with(None, || ambient.clone());
+        assert_eq!(ambient_only.as_ref(), &ambient);
     }
 }

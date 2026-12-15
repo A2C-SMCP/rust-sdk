@@ -30,11 +30,9 @@ use crate::inputs::load_plugin_inputs;
 use crate::mcp_clients::bundle_id::resolve_bundle_id;
 use crate::mcp_clients::model::{BundleId, MCPServerConfig, ServerName};
 use crate::settings::installer::{McpHookError, McpInstallHooks};
+use crate::settings::policy::resolve_settings_with_policy;
 use crate::settings::scope::EnvMap;
-use crate::settings::{
-    resolve_policy_settings, resolve_settings, FileSkillGovernanceStore, ResolveSettingsArgs,
-    ResolvedSettings,
-};
+use crate::settings::{FileSkillGovernanceStore, ResolvedSettings};
 use crate::skills::manifest::{MCP_INPUTS_FILENAME, MCP_SERVERS_SUBDIR};
 
 pub mod handler;
@@ -166,13 +164,7 @@ pub fn resolved_settings_with_errors(
     env: Option<&EnvMap>,
     flag_path: Option<&Path>,
 ) -> ResolvedSettings {
-    let policy = resolve_policy_settings(env, None, None);
-    resolve_settings(ResolveSettingsArgs {
-        cwd,
-        env,
-        flag_settings_path: flag_path,
-        policy_settings: Some(&policy),
-    })
+    resolve_settings_with_policy(cwd, env, flag_path, None)
 }
 
 /// 从合并 settings 提取 `enabledPlugins` map（缺失/非对象 → 空 map；#326 共享 helper，skill/plugin 共用）。
