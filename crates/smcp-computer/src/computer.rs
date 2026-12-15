@@ -3918,9 +3918,11 @@ impl<S: Session> Computer<S> {
                 let (result, capability_changed) =
                     manager.remove_server_by_id_with_outcome(id).await;
                 if let Err(error) = result {
-                    // #322：stop 失败但已撤路由/移除活跃 client → 先刷新 capability 再上抛。
+                    // #322 review：stop 失败但已撤路由/移除活跃 client → 先刷新 capability、
+                    // 标 skill 孤儿，再上抛。
                     if capability_changed {
                         self.on_capability_changed().await;
+                        self.mark_mcp_skills_orphaned_after_disconnect(id);
                     }
                     return Err(error);
                 }
@@ -5245,9 +5247,8 @@ impl<S: Session> Computer<S> {
         let stopped = matches!(&result, Ok(true));
         if stopped || capability_changed {
             self.on_capability_changed().await;
-        }
-        if stopped {
-            // #308：确认断开 → 文档化窗口内标孤儿（文件保留；再次 start 恢复）。
+            // #308/#322 review：确认断开（或失败但已撤路由/移除活跃 client）→ 标 skill 孤儿
+            // （与 clear_oauth / stop_all / start 失败同口径）。
             self.mark_mcp_skills_orphaned_after_disconnect(id);
         }
         // #162：停成功（真停或幂等无活跃）→ 清该 bundle 的 McpStopFailed（「停止问题」已解决——含
@@ -12299,6 +12300,83 @@ mod tests {
             computer.capability_revision(),
             after_first,
             "idempotent start must not bump capability"
+        );
+        computer.shutdown().await.unwrap();
+    }
+
+    /// #322 review：失败但未撤路由（无旧路由）不得 bump capability。
+    #[tokio::test]
+    async fn start_failure_without_routes_does_not_bump_capability() {
+        let factory: crate::mcp_clients::manager::ClientFactory =
+            Arc::new(|_, _| Arc::new(ConnectFailClient));
+        let computer = Computer::new(
+            "c",
+            SilentSession::new("t"),
+            None,
+            Some(HashMap::from([("s".to_string(), stdio_with_arg("static"))])),
+            false,
+            false,
+        )
+        .with_client_factory(factory);
+        computer.boot_up().await.unwrap();
+        let before = computer.capability_revision();
+        assert!(computer.start_mcp_client(&bid("s")).await.is_err());
+        assert_eq!(
+            computer.capability_revision(),
+            before,
+            "failed start without withdrawn routes must not bump capability"
+        );
+        computer.shutdown().await.unwrap();
+    }
+
+    fn named_stdio_cfg(name: &str) -> MCPServerConfig {
+        let mut config = stdio_with_arg("static");
+        if let MCPServerConfig::Stdio(ref mut stdio) = config {
+            stdio.name = name.to_string();
+            stdio.bundle_id = Some(bid(name));
+        }
+        config
+    }
+
+    /// #322 review：stop_all 先成功后失败的部分态 → capability 只 bump 一次、只标 changed bundle。
+    #[tokio::test]
+    async fn stop_all_partial_failure_bumps_capability_once() {
+        use crate::mcp_clients::model::MCPClientProtocol;
+        let factory: crate::mcp_clients::manager::ClientFactory =
+            Arc::new(|config, _| match config.name() {
+                "fail-bundle" => Arc::new(DisconnectFailClient) as Arc<dyn MCPClientProtocol>,
+                _ => Arc::new(MockSkillClient {
+                    pages: vec![],
+                    fail: false,
+                    cap_fail: false,
+                    read_text: String::new(),
+                }) as Arc<dyn MCPClientProtocol>,
+            });
+        let configs = HashMap::from([
+            ("fail-bundle".to_string(), named_stdio_cfg("fail-bundle")),
+            ("ok-bundle".to_string(), named_stdio_cfg("ok-bundle")),
+        ]);
+        let computer = Computer::new(
+            "c",
+            SilentSession::new("t"),
+            None,
+            Some(configs),
+            false,
+            false,
+        )
+        .with_client_factory(factory);
+        computer.boot_up().await.unwrap();
+        computer
+            .start_mcp_client(&bid("fail-bundle"))
+            .await
+            .unwrap();
+        computer.start_mcp_client(&bid("ok-bundle")).await.unwrap();
+        let before = computer.capability_revision();
+        assert!(computer.stop_all_mcp_clients().await.is_err());
+        assert_eq!(
+            computer.capability_revision(),
+            before + 1,
+            "partial stop_all failure must bump capability exactly once"
         );
         computer.shutdown().await.unwrap();
     }

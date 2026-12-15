@@ -51,18 +51,11 @@ const CONNECT_TIMEOUT_SECS: u64 = 30;
 /// 不得误判为自然死亡（保留既有 4006/4007 分类）。
 fn is_reqwest_transport_dead_error(e: &reqwest::Error) -> bool {
     // 超时（总超时/读超时）映射为 Kind::Request + TimedOut：慢调用不等于传输死亡，必须排除。
-    e.status()
-        .is_some_and(|status| matches!(status.as_u16(), 502..=504))
-        || (e.status().is_none()
-            && !e.is_timeout()
-            && (e.is_connect() || e.is_request() || e.is_body()))
+    // 带 HTTP status 的错误（error_for_status）是活服务器响应，也不判死。
+    e.status().is_none() && !e.is_timeout() && (e.is_connect() || e.is_request() || e.is_body())
 }
 
 fn is_http_transport_dead_error(error: &rmcp::ServiceError) -> bool {
-    fn unavailable_gateway_status(status: u16) -> bool {
-        // 502/503/504：网关/上游不可用（含系统 HTTP 代理在本地服务下线后返回的 502）。
-        matches!(status, 502..=504)
-    }
     match error {
         rmcp::ServiceError::TransportClosed => true,
         rmcp::ServiceError::TransportSend(dynamic) => {
@@ -75,14 +68,9 @@ fn is_http_transport_dead_error(error: &rmcp::ServiceError) -> bool {
                 return false;
             };
             match http_error {
+                // 仅连接级错误判死；UnexpectedServerResponse（任意 HTTP 4xx/5xx，包括
+                // 503/502 维护页）是活服务器响应，不判死（避免维护窗口把客户端永久置 Error）。
                 StreamableHttpError::Client(e) => is_reqwest_transport_dead_error(e),
-                // rmcp 把非 2xx 响应映射为 UnexpectedServerResponse("HTTP {status}: {body}")；
-                // 只有 5xx 网关不可用算死亡，4xx（401/403/404 等）是活服务器上的鉴权/协议错误。
-                StreamableHttpError::UnexpectedServerResponse(message) => message
-                    .strip_prefix("HTTP ")
-                    .and_then(|rest| rest.get(..3))
-                    .and_then(|code| code.parse::<u16>().ok())
-                    .is_some_and(unavailable_gateway_status),
                 StreamableHttpError::Io(_)
                 | StreamableHttpError::UnexpectedEndOfStream
                 | StreamableHttpError::TransportChannelClosed
@@ -260,6 +248,14 @@ impl HttpMCPClient {
     ) -> Result<reqwest::Client, OAuthError> {
         let mut builder =
             reqwest::Client::builder().timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS));
+        // #322 review：本地 MCP server 不走系统 HTTP 代理（避免代理错误页掩盖真实连接状态）。
+        if url::Url::parse(&self.base.params.url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .is_some_and(|host| matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1"))
+        {
+            builder = builder.no_proxy();
+        }
         builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
             let same_origin = attempt.previous().last().is_some_and(|previous| {
                 previous.scheme() == attempt.url().scheme()
@@ -1972,6 +1968,113 @@ mod tests {
         let closed = rmcp::ServiceError::TransportClosed;
         assert!(should_mark_transport_dead(&closed, 5, 5));
         assert!(!should_mark_transport_dead(&closed, 4, 5));
+    }
+
+    fn transport_send_error(error: StreamableHttpError<reqwest::Error>) -> rmcp::ServiceError {
+        rmcp::ServiceError::TransportSend(rmcp::transport::DynamicTransportError::from_parts(
+            "test-http",
+            std::any::TypeId::of::<()>(),
+            Box::new(error),
+        ))
+    }
+
+    /// #322 review：classifier 分支表——HTTP 状态码（含 5xx 维护页）不判死；连接级错误判死。
+    #[test]
+    fn http_service_error_classification_table() {
+        assert!(is_http_transport_dead_error(
+            &rmcp::ServiceError::TransportClosed
+        ));
+        assert!(!is_http_transport_dead_error(
+            &rmcp::ServiceError::UnexpectedResponse
+        ));
+        assert!(!is_http_transport_dead_error(
+            &rmcp::ServiceError::Timeout {
+                timeout: Duration::from_millis(1),
+            }
+        ));
+        for code in [401u16, 403, 404, 500, 502, 503, 504] {
+            let message = format!("HTTP {code}: maintenance");
+            let error = transport_send_error(StreamableHttpError::UnexpectedServerResponse(
+                std::borrow::Cow::Owned(message),
+            ));
+            assert!(
+                !is_http_transport_dead_error(&error),
+                "HTTP {code} is a live-server response and must not be classified dead"
+            );
+        }
+        assert!(is_http_transport_dead_error(&transport_send_error(
+            StreamableHttpError::UnexpectedEndOfStream
+        )));
+        assert!(is_http_transport_dead_error(&transport_send_error(
+            StreamableHttpError::TransportChannelClosed
+        )));
+        assert!(is_http_transport_dead_error(&transport_send_error(
+            StreamableHttpError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            ))
+        )));
+        let join_error = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async { tokio::spawn(async { panic!("boom") }).await.unwrap_err() });
+        assert!(is_http_transport_dead_error(&transport_send_error(
+            StreamableHttpError::TokioJoinError(join_error)
+        )));
+    }
+
+    /// #322 review：observe 接线的 epoch 行为——旧 epoch 的错误不置 Error，当前 epoch 才置。
+    #[tokio::test]
+    async fn stale_service_epoch_error_does_not_mark_connected_service_error() {
+        let client = HttpMCPClient::new(HttpServerParameters {
+            url: "http://127.0.0.1:1".to_string(),
+            headers: HashMap::new(),
+        });
+        client.base.update_state(ClientState::Connected).await;
+        client.service_epoch.store(2, Ordering::SeqCst);
+
+        client
+            .observe_oauth_service_error(&rmcp::ServiceError::TransportClosed, None, 1)
+            .await;
+        assert_eq!(
+            client.state(),
+            ClientState::Connected,
+            "stale service epoch must not mark the new connection Error"
+        );
+
+        client
+            .observe_oauth_service_error(&rmcp::ServiceError::TransportClosed, None, 2)
+            .await;
+        assert_eq!(
+            client.state(),
+            ClientState::Error,
+            "current service epoch dead transport must mark Error"
+        );
+    }
+
+    /// #322 review：disconnect 取走 service 时递增 epoch（connect 安装侧同型）。
+    #[tokio::test]
+    async fn disconnect_bumps_service_epoch() {
+        let client = HttpMCPClient::new(HttpServerParameters {
+            url: "http://127.0.0.1:1".to_string(),
+            headers: HashMap::new(),
+        });
+        client.base.update_state(ClientState::Connected).await;
+        let transport = rmcp::transport::async_rw::AsyncRwTransport::new_client(
+            tokio::io::empty(),
+            tokio::io::sink(),
+        );
+        let service: RunningService<RoleClient, A2cClientHandler> =
+            rmcp::service::serve_directly(A2cClientHandler::new(None), transport, None);
+        *client.running_service.lock().await = Some(service);
+        client.service_epoch.store(1, Ordering::SeqCst);
+
+        client
+            .disconnect()
+            .await
+            .expect("disconnect from Connected must succeed");
+        assert_eq!(client.service_epoch.load(Ordering::SeqCst), 2);
+        assert_eq!(client.state(), ClientState::Disconnected);
     }
 
     /// #322 S5：连接后传输自然关闭 → 下一次 RPC 惰性置 Error；随后 disconnect 清理并回 Disconnected。

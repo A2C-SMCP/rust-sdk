@@ -281,6 +281,8 @@ struct ProjectionAnchors {
     activation_intents: Weak<RwLock<HashSet<BundleId>>>,
     connection_states: Weak<RwLock<HashMap<BundleId, MCPServerConnectionState>>>,
     active_clients: Weak<RwLock<HashMap<BundleId, StdArc<dyn MCPClientProtocol>>>>,
+    /// #322 review：自然死亡收敛后向 Computer 发连接确认 false（skills 标孤儿）。
+    connection_tx: Weak<RwLock<Option<ConnectionStateSender>>>,
 }
 
 /// 管理器状态 / Manager state
@@ -1029,6 +1031,27 @@ impl MCPServerManager {
         let client: StdArc<dyn MCPClientProtocol> = match config.clone() {
             MCPServerConfig::Http(http) => {
                 let existing = { self.oauth_clients.read().await.get(bundle_id).cloned() };
+                // #322 review：自然死亡后缓存的 Error 态 HTTP client 不可 connect（can_connect 仅
+                // Initialized|Disconnected）；先 best-effort 拆除回 Disconnected，仍不可连则移出缓存
+                // 并新建，避免 start_client_by_id / start_all 永久复用死 client。
+                let existing = match existing {
+                    Some(existing) if existing.state() == ClientState::Error => {
+                        if let Err(error) = existing.disconnect().await {
+                            warn!(
+                                bundle_id = %bundle_id,
+                                error = %error,
+                                "Failed to reset Error-state cached HTTP client; recreating"
+                            );
+                        }
+                        if existing.state() == ClientState::Error {
+                            self.oauth_clients.write().await.remove(bundle_id);
+                            None
+                        } else {
+                            Some(existing)
+                        }
+                    }
+                    other => other,
+                };
                 let concrete = if let Some(existing) = existing {
                     existing.set_notify(notify);
                     existing
@@ -1083,11 +1106,23 @@ impl MCPServerManager {
                 let lifecycle = lifecycle.clone();
                 tokio::spawn(async move {
                     // #322 S5：自然死亡（live Error）经回调收敛 remembered 状态，再发布投影。
+                    let mut converged = false;
                     if to == ClientState::Error {
                         if let Some(dead_client) = client_weak.upgrade() {
                             let lifecycle_guard = lifecycle.lock().await;
-                            Self::converge_error_remembered(&anchors, &owner, &dead_client).await;
+                            converged =
+                                Self::converge_error_remembered(&anchors, &owner, &dead_client)
+                                    .await;
                             drop(lifecycle_guard);
+                        }
+                    }
+                    if converged {
+                        // #322 review：自然死亡 = 确认 down → 通知 Computer 标 skill 孤儿
+                        // （路由保持不动，工具列表与投影一致）。
+                        if let Some(connection_tx) = anchors.connection_tx.upgrade() {
+                            if let Some(tx) = connection_tx.read().await.as_ref() {
+                                let _ = tx.send((owner.clone(), false));
+                            }
                         }
                     }
                     Self::fire_projected(&anchors, &owner).await;
@@ -2322,6 +2357,7 @@ impl MCPServerManager {
             activation_intents: Arc::downgrade(&self.activation_intents),
             connection_states: Arc::downgrade(&self.connection_states),
             active_clients: Arc::downgrade(&self.active_clients),
+            connection_tx: Arc::downgrade(&self.connection_tx),
         }
     }
 
@@ -2335,23 +2371,24 @@ impl MCPServerManager {
     /// 5. remembered 已是 `AuthorizationRequired`（OAuth 清除优先，不得被覆盖）。
     ///
     /// 锁序：lifecycle 锁 → 各 manager 锁（分别获取、不嵌套）；本函数不在任何锁内调用 `fire_projected`。
+    /// 返回是否实际写入了 remembered Error（调用方据此发一次 connection-state=false）。
     async fn converge_error_remembered(
         anchors: &ProjectionAnchors,
         bundle_id: &BundleId,
         dead_client: &StdArc<dyn MCPClientProtocol>,
-    ) {
+    ) -> bool {
         if dead_client.state() != ClientState::Error {
-            return;
+            return false;
         }
         let (Some(activation_intents), Some(active_clients), Some(connection_states)) = (
             anchors.activation_intents.upgrade(),
             anchors.active_clients.upgrade(),
             anchors.connection_states.upgrade(),
         ) else {
-            return;
+            return false;
         };
         if !activation_intents.read().await.contains(bundle_id) {
-            return;
+            return false;
         }
         let is_current = active_clients
             .read()
@@ -2359,16 +2396,17 @@ impl MCPServerManager {
             .get(bundle_id)
             .is_some_and(|current| StdArc::ptr_eq(current, dead_client));
         if !is_current {
-            return;
+            return false;
         }
         let mut states = connection_states.write().await;
         if matches!(
             states.get(bundle_id),
             Some(MCPServerConnectionState::AuthorizationRequired)
         ) {
-            return;
+            return false;
         }
         states.insert(bundle_id.clone(), MCPServerConnectionState::Error);
+        true
     }
 
     /// 经弱锚点升级后的投影发布（[`Self::fire_projected_if_changed`] 的断环形态）：任一锚点已亡
@@ -3642,7 +3680,7 @@ impl MCPServerManager {
                                                 );
                                             }
                                         }
-                                        withdraw_bundle_tool_routes(
+                                        let routes_withdrawn = withdraw_bundle_tool_routes(
                                             &tool_routes,
                                             &disabled_tools,
                                             &tool_projection,
@@ -3650,6 +3688,10 @@ impl MCPServerManager {
                                             &bundle_id,
                                         )
                                         .await;
+                                        // #322 review：OAuth 边界撤路由后须同步 capability / 工具列表。
+                                        if routes_withdrawn {
+                                            manager_ref.notify_capability_changed(&bundle_id).await;
+                                        }
                                         retry_counts.write().await.remove(&bundle_id);
                                     } else {
                                         connection_states.write().await.insert(
@@ -6906,6 +6948,8 @@ mod tests {
             disconnect_calls: AtomicUsize::new(0),
             oauth_required_on_connect: true,
         });
+        let (cap_tx, mut cap_rx) = mpsc::unbounded_channel();
+        manager.set_capability_sender(cap_tx).await;
         manager
             .active_clients
             .write()
@@ -6963,6 +7007,14 @@ mod tests {
         })
         .await
         .expect("OAuth-blocked health reconnect did not retire the client");
+        let cap_bundle = tokio::time::timeout(Duration::from_secs(2), cap_rx.recv())
+            .await
+            .expect("OAuth-blocked retire capability signal not emitted")
+            .expect("capability channel closed");
+        assert_eq!(
+            cap_bundle, bundle_id,
+            "OAuth-required retire that withdrew routes must signal capability change"
+        );
         manager.stop_health_monitor().await;
 
         let runtime = manager.get_server_runtime_statuses().await;
@@ -9544,6 +9596,8 @@ mod tests {
             .unwrap();
         let bundle_id = bid("dead");
         manager.start_client_by_id(&bundle_id).await.unwrap();
+        let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
+        manager.set_connection_sender(conn_tx).await;
         let _ = collect_status_changes(&mut rx, 200).await;
 
         client.update_state(ClientState::Error).await;
@@ -9565,6 +9619,15 @@ mod tests {
         })
         .await
         .expect("live Error callback did not converge remembered state");
+
+        // #322 review：自然死亡 = 确认 down → 发一次 connection-state=false（Computer 标 skill 孤儿）。
+        let (emitted_bundle, connected) =
+            tokio::time::timeout(Duration::from_secs(2), conn_rx.recv())
+                .await
+                .expect("natural-death connection-state event not emitted")
+                .expect("connection-state channel closed");
+        assert_eq!(emitted_bundle, bundle_id);
+        assert!(!connected, "natural death must emit connected=false");
 
         let changes = collect_status_changes(&mut rx, 300).await;
         let (_, last) = changes

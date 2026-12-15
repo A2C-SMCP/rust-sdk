@@ -12,6 +12,7 @@ mod streamable_mock;
 use std::collections::HashMap;
 use std::time::Duration;
 
+use hyper::StatusCode;
 use smcp_computer::mcp_clients::http_client::HttpMCPClient;
 use smcp_computer::mcp_clients::model::{
     BundleId, ClientState, HttpServerParameters, MCPClientError, MCPClientProtocol,
@@ -40,7 +41,7 @@ async fn http_real_transport_death_marks_client_error_and_disconnect_succeeds() 
         .expect("connect failed");
     assert_eq!(client.state(), ClientState::Connected);
 
-    mock.shutdown();
+    mock.shutdown().await;
 
     let error = tokio::time::timeout(TIMEOUT, client.list_tools())
         .await
@@ -90,7 +91,7 @@ async fn manager_converges_http_natural_death_and_stop_succeeds() {
         .expect("status row must exist");
     assert!(row.is_connected(), "initial projection must be Connected");
 
-    mock.shutdown();
+    mock.set_dead(true);
 
     // 真实 RPC 触发传输死亡识别（health_check 默认调用 list_tools）。
     let _health = tokio::time::timeout(TIMEOUT, manager.check_server_health(&bundle_id)).await;
@@ -118,10 +119,31 @@ async fn manager_converges_http_natural_death_and_stop_succeeds() {
         .expect("status row must exist after natural death");
     assert_eq!(row.connection, MCPServerConnectionState::Error);
 
+    // #322 review 🔴1：自然死亡后公开 start_client_by_id / start_all 不得永久复用 Error 态缓存 client。
+    mock.set_dead(false);
+    tokio::time::timeout(TIMEOUT, manager.start_client_by_id(&bundle_id))
+        .await
+        .expect("recovery start timed out")
+        .expect("start after HTTP natural death must recover (must not reuse Error client)");
+    assert_eq!(
+        manager.remembered_connection_state(&bundle_id).await,
+        Some(MCPServerConnectionState::Connected)
+    );
+    let rows = manager.get_server_runtime_statuses().await;
+    let row = rows
+        .iter()
+        .find(|row| row.bundle_id == bundle_id)
+        .expect("status row must exist after recovery");
+    assert!(row.is_connected(), "recovered client must be Connected");
+    assert!(
+        !manager.list_available_tools().await.is_empty(),
+        "recovered client must re-expose its tools"
+    );
+
     let stopped = tokio::time::timeout(TIMEOUT, manager.stop_client_by_id(&bundle_id))
         .await
         .expect("stop timed out")
-        .expect("stop after natural death must succeed");
+        .expect("stop after recovery must succeed");
     assert!(stopped, "stop must report an actual stop");
     let rows = manager.get_server_runtime_statuses().await;
     let row = rows
@@ -133,4 +155,46 @@ async fn manager_converges_http_natural_death_and_stop_succeeds() {
         manager.remembered_connection_state(&bundle_id).await,
         Some(MCPServerConnectionState::Disconnected)
     );
+    mock.shutdown().await;
+}
+
+/// #322 review：活服务器的 HTTP 错误状态（含 5xx 维护页）不得置 Error；401/403 后仍 Connected。
+#[tokio::test]
+async fn http_error_statuses_keep_client_connected() {
+    for status in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
+    ] {
+        let mock = spawn_streamable_mock_with_handle(MockOpts {
+            reject_status: status,
+            ..MockOpts::default()
+        })
+        .await;
+        let client = HttpMCPClient::new(mock_params(&mock));
+        tokio::time::timeout(TIMEOUT, client.connect())
+            .await
+            .expect("connect timed out")
+            .expect("connect failed");
+        let result = tokio::time::timeout(
+            TIMEOUT,
+            client.call_tool("protected", serde_json::json!({})),
+        )
+        .await
+        .expect("call_tool timed out");
+        assert!(result.is_err(), "HTTP {status} must reject tools/call");
+        assert_eq!(
+            client.state(),
+            ClientState::Connected,
+            "live HTTP status {status} must not mark the client Error"
+        );
+        tokio::time::timeout(TIMEOUT, client.disconnect())
+            .await
+            .expect("disconnect timed out")
+            .expect("disconnect failed");
+        mock.shutdown().await;
+    }
 }
