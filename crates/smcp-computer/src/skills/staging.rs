@@ -3266,10 +3266,12 @@ pub(crate) async fn validate_existing_swap_target(
         });
     }
     if let Ok(git_meta) = std::fs::symlink_metadata(final_dir.join(".git")) {
-        if git_meta.file_type().is_symlink() {
+        // #326 九轮 🟡7：仅接受真实 `.git` 目录；symlink 或 regular gitfile（如外部 worktree gitdir）
+        // 可能指向受管边界外的仓库（refresh fetch/reset 可改写外部 gitdir、swap 令主仓 worktree 悬空）。
+        if git_meta.file_type().is_symlink() || !git_meta.is_dir() {
             tracing::error!(
                 marketplace = name,
-                "swap target .git is a symlink; refusing swap (preserve user content)"
+                "swap target .git is not a directory (symlink/gitfile); refusing swap (preserve user content)"
             );
             return Err(MarketplaceStageError::SwapTargetUnmanaged {
                 marketplace: name.to_string(),
@@ -9002,7 +9004,8 @@ mod tests {
         );
         assert_eq!(fs::read(no_origin.join("KEEP")).unwrap(), b"keep");
 
-        // git worktree (.git file pointing to valid gitdir) + matching origin → Ok(true)
+        // #326 九轮 🟡7：git worktree 的 .git 是 regular gitfile（指向外部 gitdir）→ 拒绝，保留工作树文件；
+        // 不复用/改写外部 gitdir，也不让 swap 使主仓 worktree 悬空。
         let main = tmp.path().join("main-repo");
         fs::create_dir_all(&main).unwrap();
         git(&["init", "-q"], &main);
@@ -9022,11 +9025,18 @@ mod tests {
             worktree.join(".git").is_file(),
             "worktree .git must be gitdir file"
         );
+        fs::write(worktree.join("USER-KEEP.txt"), b"keep").unwrap();
+        let err = validate_existing_swap_target(&worktree, "acme", &source, timeout, None)
+            .await
+            .unwrap_err();
         assert!(
-            validate_existing_swap_target(&worktree, "acme", &source, timeout, None)
-                .await
-                .unwrap(),
-            "valid git worktree with matching origin must be recognized as managed clone"
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
+        );
+        assert_eq!(fs::read(worktree.join("USER-KEEP.txt")).unwrap(), b"keep");
+        assert!(
+            worktree.join(".git").is_file(),
+            "worktree gitfile untouched"
         );
     }
 }

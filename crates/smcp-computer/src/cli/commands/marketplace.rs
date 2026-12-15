@@ -13,7 +13,7 @@
 *
 * **#94 后**：add/refresh/remove 的 stage+prune 高层编排已抬到非 CLI 的 [`crate::settings::lifecycle`]，
 * handler **薄化**为：信任门（user-scope）+ 结构化 [`GovernanceError`] / Outcome → 退出码映射；list/info/set
-* 仍直接读写物化账本（[`load_known_marketplaces`] 等）。Trust（§10.5）首见经 [`Confirm`] 回调（REPL=session
+* 仍直接读写物化账本（`known_marketplaces.json` / `installed_plugins.json` 等）。Trust（§10.5）首见经 [`Confirm`] 回调（REPL=session
 * y/N；Typer 非交互无 confirm 且无 `--trust` → 退出码 1），批准后持久化到 user scope `trustedMarketplaces`
 * （CC 模型，§16：`known_marketplaces.json` **不**带 trusted 字段，故 trust **不**属 `skill_home` 治理边界）。
 */
@@ -28,9 +28,10 @@ use super::{
 };
 use crate::settings::installer::McpInstallHooks;
 use crate::settings::lifecycle::{
-    add_marketplace, marketplace_name_taken, refresh_marketplaces, remove_marketplace_detailed,
-    resolve_marketplace_add_request, AddMarketplaceParams, GovernanceError, MarketplaceRefreshRow,
-    MarketplaceRemoveOutcome, RefreshStatus, RemoveMarketplaceParams,
+    add_marketplace, marketplace_name_taken_strict, refresh_marketplaces,
+    remove_marketplace_detailed, resolve_marketplace_add_request, AddMarketplaceParams,
+    GovernanceError, MarketplaceRefreshRow, MarketplaceRemoveOutcome, RefreshStatus,
+    RemoveMarketplaceParams,
 };
 use crate::settings::raw_write;
 use crate::settings::redaction::{
@@ -40,7 +41,8 @@ use crate::settings::redaction::{
 use crate::settings::schema::{is_valid_marketplace_name, FIELD_TRUSTED_MARKETPLACES};
 use crate::settings::scope::{load_settings_file, user_settings_path, EnvMap};
 use crate::settings::store::{
-    load_installed_plugins, load_known_marketplaces, update_known_marketplaces_checked_strict,
+    load_installed_plugins_strict_gc, load_known_marketplaces_strict,
+    update_known_marketplaces_checked_strict,
 };
 use crate::settings::{KnownMarketplaceEntry, KnownMarketplaces, SettingsScope};
 use crate::skills::SkillRegistry;
@@ -150,7 +152,17 @@ fn refresh_rows_json(rows: &[MarketplaceRefreshRow]) -> Vec<Value> {
 
 // ── 读视图辅助 / read-view helpers ───────────────────────────────────────────
 fn load_mps(home: &Path, env: Option<&EnvMap>) -> KnownMarketplaces {
-    load_known_marketplaces(Some(home), env).account
+    // #326 九轮 🔴1/🔴2：展示读必须 strict，损坏时降级空并告警，不触发 loose recovery 改名/备份。
+    match load_known_marketplaces_strict(Some(home), env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "marketplace CLI: known_marketplaces.json strict read failed; displaying empty"
+            );
+            KnownMarketplaces::default()
+        }
+    }
 }
 
 fn source_url(rec: &KnownMarketplaceEntry) -> Option<&str> {
@@ -462,7 +474,16 @@ pub fn marketplace_info(home: &Path, env: Option<&EnvMap>, name: &str, json_outp
         );
     };
 
-    let installed = load_installed_plugins(Some(home), env).account;
+    let installed = match load_installed_plugins_strict_gc(Some(home), env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "marketplace CLI: installed_plugins.json strict read failed; displaying empty"
+            );
+            Default::default()
+        }
+    };
     let suffix = format!("@{name}");
     let plugins = display_plugin_ids(
         installed
@@ -605,16 +626,29 @@ pub(crate) async fn marketplace_remove_with_changes(
 ) -> (i32, bool) {
     let json_output = opts.json_output;
     let display_name = untrusted_name_for_display(name);
-    // 未知校验先于 confirm（保留既有时序：未知直接拒、不弹 confirm）。
-    if !marketplace_name_taken(home, env, name) {
-        return (
-            err(
-                &unknown_marketplace_message(name),
-                json_output,
-                EXIT_USER_ERROR,
-            ),
-            false,
-        );
+    // 未知校验先于 confirm（保留既有时序：未知直接拒、不弹 confirm）；strict 读损坏传播结构化错误。
+    match marketplace_name_taken_strict(home, env, name) {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                err(
+                    &unknown_marketplace_message(name),
+                    json_output,
+                    EXIT_USER_ERROR,
+                ),
+                false,
+            )
+        }
+        Err(e) => {
+            return (
+                err(
+                    &format!("failed to read known_marketplaces.json strictly: {e}"),
+                    json_output,
+                    EXIT_USER_ERROR,
+                ),
+                false,
+            )
+        }
     }
     if let Some(confirm) = opts.confirm {
         if !confirm.confirm(&display_name).await {
@@ -759,27 +793,51 @@ pub fn marketplace_set(
         value.trim().to_lowercase().as_str(),
         "true" | "1" | "yes" | "on"
     );
-    if !load_mps(home, env).marketplaces.contains_key(name) {
-        return err(
-            &unknown_marketplace_message(name),
-            json_output,
-            EXIT_USER_ERROR,
-        );
-    }
-
-    let name_for_write = name.to_string();
-    let res = update_known_marketplaces_checked_strict(Some(home), env, move |file| {
-        if let Some(entry) = file.account.marketplaces.get_mut(&name_for_write) {
-            entry.extra.insert("autoUpdate".to_string(), json!(val));
+    // #326 九轮 🔴1：先 strict 预检（损坏或未知都在锁文件/任何写入前返回结构化错误，零字节变化/零
+    // 文件副作用），再经 strict RMW 锁内复核并更新。
+    match load_known_marketplaces_strict(Some(home), env) {
+        Ok(file) if file.account.marketplaces.contains_key(name) => {}
+        Ok(_) => {
+            return err(
+                &unknown_marketplace_message(name),
+                json_output,
+                EXIT_USER_ERROR,
+            )
         }
-        ((), true)
-    });
-    if let Err(e) = res {
-        return err(
-            &format!("failed to update marketplace: {e}"),
-            json_output,
-            EXIT_USER_ERROR,
-        );
+        Err(e) => {
+            return err(
+                &format!("failed to update marketplace: {e}"),
+                json_output,
+                EXIT_USER_ERROR,
+            )
+        }
+    }
+    let name_for_write = name.to_string();
+    let res: Result<bool, crate::settings::store::SettingsStoreError> =
+        update_known_marketplaces_checked_strict(Some(home), env, move |file| {
+            if let Some(entry) = file.account.marketplaces.get_mut(&name_for_write) {
+                entry.extra.insert("autoUpdate".to_string(), json!(val));
+                (true, true)
+            } else {
+                (false, false)
+            }
+        });
+    match res {
+        Ok(true) => {}
+        Ok(false) => {
+            return err(
+                &unknown_marketplace_message(name),
+                json_output,
+                EXIT_USER_ERROR,
+            )
+        }
+        Err(e) => {
+            return err(
+                &format!("failed to update marketplace: {e}"),
+                json_output,
+                EXIT_USER_ERROR,
+            )
+        }
     }
     if json_output {
         print_json(&json!({ "name": display_name, "autoUpdate": val }));
@@ -2548,5 +2606,51 @@ mod tests {
         .await;
         assert_eq!(code, EXIT_USER_ERROR);
         assert!(!changed, "零变更拒绝不得回报 changed");
+    }
+    /// #326 九轮 🔴1/🟡5：CLI set/remove 在 corrupt known 下 strict 失败、零写、字节不变、无备份，
+    /// 不再 loose 预检改名或误报 unknown marketplace。
+    #[tokio::test]
+    async fn marketplace_set_and_remove_corrupt_known_strict_zero_write_326() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        let known = crate::settings::store::known_marketplaces_path(Some(home), Some(&env));
+        let corrupt = b"{ definitely not valid json";
+        std::fs::create_dir_all(known.parent().unwrap()).unwrap();
+        std::fs::write(&known, corrupt).unwrap();
+
+        let code = marketplace_set(home, Some(&env), "acme", "auto-update", "true", true);
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert_eq!(std::fs::read(&known).unwrap(), corrupt);
+
+        let mut registry = SkillRegistry::new();
+        let (code, changed) = marketplace_remove_with_changes(
+            &mut registry,
+            home,
+            Some(&env),
+            "acme",
+            MarketplaceRemoveOptions {
+                keep_plugins: false,
+                confirm: None,
+                hooks: None,
+                json_output: true,
+            },
+            &std::collections::HashSet::new(),
+        )
+        .await;
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert!(!changed);
+        assert_eq!(std::fs::read(&known).unwrap(), corrupt);
+        let names: Vec<String> = std::fs::read_dir(home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+            "{names:?}"
+        );
     }
 }

@@ -1433,3 +1433,133 @@ fn cli_plugin_commands_corrupt_state_matrix_strict_then_retry_326() {
         }
     }
 }
+
+fn snapshot_files(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+        if !dir.exists() {
+            return;
+        }
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                out.push((rel, fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// #326 九轮 🔴2：真实 `run` 启动遇 corrupt ledger：boot strict 保留损坏文件后，banner/completer
+/// 不得再 loose 读取触发 `.corrupt-*` 改名/备份；skill home 文件集合与字节不变。
+#[test]
+fn cli_run_corrupt_ledger_banner_no_rename_no_backup_326() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    let skill_home = home.join("skill-home");
+    fs::create_dir_all(&skill_home).unwrap();
+    let ledger = skill_home.join("installed_plugins.json");
+    let corrupt = b"{ definitely not valid json";
+    fs::write(&ledger, corrupt).unwrap();
+    let before = snapshot_files(&skill_home);
+
+    let out = run_binary(
+        home,
+        &skill_home,
+        &["--no-color", "--url", "http://127.0.0.1:9", "run"],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "corrupt ledger 不得使 run 致命退出; stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("A2C Computer"),
+        "banner 应正常渲染（0 plugins 降级）: stdout={stdout}"
+    );
+    assert_eq!(
+        snapshot_files(&skill_home),
+        before,
+        "run 启动后 skill home 文件集合/字节必须不变（无 .corrupt-* 备份）"
+    );
+    assert_eq!(fs::read(&ledger).unwrap(), corrupt);
+}
+
+/// #326 九轮 🔴1/🟡4：CLI marketplace dispatch 在 corrupt known + legacy ledger（无 intent）下，
+/// 任何迁移/写盘之前 strict preflight 拦截：skill home 与 XDG config 文件集合/字节不变。
+#[test]
+fn cli_marketplace_dispatch_corrupt_known_legacy_home_file_set_unchanged_326() {
+    use serde_json::json;
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    let skill_home = home.join("skill-home");
+    let xdg = home.join("xdg-config");
+    fs::create_dir_all(&skill_home).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+    let legacy_ledger = serde_json::to_string_pretty(&json!({
+        "version": 1,
+        "plugins": {
+            "alpha@mp-a": [{
+                "installPath": skill_home.join("marketplace/mp-a/plugins/alpha").display().to_string(),
+                "mcpServers": [],
+                "scope": "user"
+            }]
+        }
+    }))
+    .unwrap();
+    fs::write(skill_home.join("installed_plugins.json"), &legacy_ledger).unwrap();
+    let corrupt_known = b"{ definitely not valid json";
+    fs::write(skill_home.join("known_marketplaces.json"), corrupt_known).unwrap();
+    let skill_before = snapshot_files(&skill_home);
+    let xdg_before = snapshot_files(&xdg);
+
+    let out = run_binary(
+        home,
+        &skill_home,
+        &["marketplace", "set", "mp-a", "auto-update=true", "--json"],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "corrupt known must fail strict preflight/set: stdout={stdout} stderr={stderr}"
+    );
+    assert_eq!(snapshot_files(&skill_home), skill_before);
+    assert_eq!(snapshot_files(&xdg), xdg_before);
+    assert!(
+        !skill_home.join("installed_plugins_intent.json").exists(),
+        "preflight 失败不得落空 intent 标记"
+    );
+    assert_eq!(
+        fs::read(skill_home.join("known_marketplaces.json")).unwrap(),
+        corrupt_known
+    );
+    assert_eq!(
+        fs::read(skill_home.join("installed_plugins.json")).unwrap(),
+        legacy_ledger.as_bytes()
+    );
+    let names: Vec<String> = fs::read_dir(&skill_home)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+        "{names:?}"
+    );
+}

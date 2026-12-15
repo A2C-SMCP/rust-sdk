@@ -8318,7 +8318,12 @@ mod tests {
                 "enabledPlugins": {"audit@acme": true}
             }));
             let mut reg = SkillRegistry::new();
-            let report = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default()).await;
+            // #326 九轮 🟡10：该用例与其它 offline 拒绝用例共享 tracing callsite；即使不读日志也必须挂
+            // capture_subscriber（callsite interest 全局缓存，避免并行下其它用例偶发捕获为空）。
+            let (_logs, subscriber) = capture_subscriber();
+            let report = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default())
+                .with_subscriber(subscriber)
+                .await;
             assert_eq!(
                 report.failed,
                 vec!["acme".to_string()],

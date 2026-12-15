@@ -29,7 +29,7 @@ use super::{
 use crate::settings::scope::EnvMap;
 use crate::settings::store::{
     installed_marketplace_order_from_installed, load_installed_plugins_intent_strict,
-    load_known_marketplaces_strict,
+    load_known_marketplaces_strict, preflight_governance_stores_strict,
 };
 use crate::skills::staging::{
     format_manifest_advisory, stage_marketplace_offline_or_clone_guarded, DEFAULT_GIT_TIMEOUT,
@@ -205,9 +205,15 @@ pub(crate) async fn rebuild_registry_with_context(
 ) -> RebuiltRegistryContext {
     let mut registry = SkillRegistry::new();
     let mut diagnostics: Vec<String> = Vec::new();
-    // #326：public `rebuild_registry` 同样处理 legacy home（不再只在 CLI dispatch 迁移）；幂等。
-    // 迁移失败只返回诊断（caller 呈现一次；此处不重复 tracing）。
-    if let Err(e) = crate::settings::installer::migrate_ledger_to_intent_once(home, env) {
+    // #326 九轮 🔴1/🟡4：迁移前先 strict preflight 三治理文件——任意损坏（如 known corrupt + legacy
+    // ledger）时跳过迁移，避免先写空 intent / enabledPlugins；失败零写入。
+    let preflight = preflight_governance_stores_strict(Some(home), env);
+    if let Err(e) = preflight {
+        diagnostics.push(format!(
+            "v0.3.0 ledger-to-intent migration failed (non-blocking): {e}"
+        ));
+    } else if let Err(e) = crate::settings::installer::migrate_ledger_to_intent_once(home, env) {
+        // 迁移失败只返回诊断（caller 呈现一次；此处不重复 tracing）。
         diagnostics.push(format!(
             "v0.3.0 ledger-to-intent migration failed (non-blocking): {e}"
         ));

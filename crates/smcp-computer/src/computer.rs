@@ -2354,11 +2354,20 @@ impl<S: Session> Computer<S> {
                 format!("ledger rematerialize failed for enabled plugin: {pid}"),
             ));
         }
-        // #326 七轮 🟡5：strict 读失败走显式字段，不伪装成 marketplace/plugin 失败；去重后发 Runtime 级诊断。
-        let mut seen_store_files = std::collections::HashSet::new();
-        for failure in &report.store_read_failures {
-            if !seen_store_files.insert(failure.file.as_str()) {
-                continue;
+        // #326 七/八/九轮：strict 读失败走显式字段，不伪装成 marketplace/plugin 失败；同一
+        // `(GovernanceStateReadFailed, Runtime)` 键会互相覆盖，故聚合全部（按 file 去重）到单条 message。
+        if !report.store_read_failures.is_empty() {
+            let mut seen_store_files = std::collections::HashSet::new();
+            let mut details: Vec<String> = Vec::new();
+            for failure in &report.store_read_failures {
+                if !seen_store_files.insert(failure.file.as_str()) {
+                    continue;
+                }
+                details.push(format!(
+                    "{}: {}",
+                    crate::settings::redaction::untrusted_name_for_display(&failure.file),
+                    failure.reason
+                ));
             }
             self.status.record_diagnostic(RuntimeDiagnostic::new(
                 DiagnosticCode::GovernanceStateReadFailed,
@@ -2367,9 +2376,8 @@ impl<S: Session> Computer<S> {
                 DiagnosticOperation::ReadGovernanceState,
                 DiagnosticTarget::Runtime,
                 format!(
-                    "governance state strict read failed ({}): {}; recovery degraded (corrupt files left untouched for manual repair/retry)",
-                    crate::settings::redaction::untrusted_name_for_display(&failure.file),
-                    failure.reason
+                    "governance state strict read failed ({}); recovery degraded (corrupt files left untouched for manual repair/retry)",
+                    details.join("; ")
                 ),
             ));
         }
@@ -3314,14 +3322,31 @@ impl<S: Session> Computer<S> {
         // （降级：迁移失败不阻断 boot，下次 boot 重试）。#121：settings 写目标经 **本实例** `config_env` 解析
         // （与紧随其后的 `reconcile_governance` 读**同源**）——注入实例上下文时，enabledPlugins 迁移写**本实例**
         // User settings，**绝不**误写宿主 `~/.config/.../settings.json`（守 #121 不变量：未注入 → None → ambient）。
-        let migration_ok = match crate::settings::installer::migrate_ledger_to_intent_once(
-            &self.skill_home(),
+        // #326 九轮 🔴1/🟡4：迁移前先 strict preflight 三治理文件——corrupt known/intent/ledger 不得在
+        // 迁移阶段先落空 intent / 写 enabledPlugins；失败零写入并记录独立 GovernanceStateReadFailed 诊断。
+        let preflight_error = crate::settings::store::preflight_governance_stores_strict(
+            Some(&self.skill_home()),
             self.config_env(),
-        ) {
-            Ok(_) => true,
-            Err(e) => {
-                warn!(error = %e, "governance boot: v0.3.0 ledger→intent migration failed (non-blocking)");
-                false
+        )
+        .err();
+        let mut boot_migration_store_error = None;
+        let migration_ok = if let Some(e) = preflight_error {
+            warn!(
+                error = %e,
+                "governance boot: strict governance-state preflight failed; skipping migration (files untouched)"
+            );
+            boot_migration_store_error = Some(e);
+            false
+        } else {
+            match crate::settings::installer::migrate_ledger_to_intent_once(
+                &self.skill_home(),
+                self.config_env(),
+            ) {
+                Ok(_) => true,
+                Err(e) => {
+                    warn!(error = %e, "governance boot: v0.3.0 ledger→intent migration failed (non-blocking)");
+                    false
+                }
             }
         };
         let recovery = if migration_ok {
@@ -3347,13 +3372,29 @@ impl<S: Session> Computer<S> {
             );
             self.status
                 .clear_diagnostics_where(|d| d.source == DiagnosticSource::Governance);
+            let (code, operation, message) = if let Some(e) = &boot_migration_store_error {
+                (
+                    DiagnosticCode::GovernanceStateReadFailed,
+                    DiagnosticOperation::ReadGovernanceState,
+                    format!(
+                        "governance state strict preflight failed: {}; bundled server recovery skipped (files left untouched for retry)",
+                        crate::settings::redaction::sanitize_settings_reason(&e.to_string())
+                    ),
+                )
+            } else {
+                (
+                    DiagnosticCode::LedgerRematerializeFailed,
+                    DiagnosticOperation::LedgerRematerialize,
+                    "governance migration failed; bundled server recovery skipped (files left untouched for retry)".to_string(),
+                )
+            };
             self.status.record_diagnostic(RuntimeDiagnostic::new(
-                DiagnosticCode::LedgerRematerializeFailed,
+                code,
                 DiagnosticSeverity::Degraded,
                 DiagnosticSource::Governance,
-                DiagnosticOperation::LedgerRematerialize,
+                operation,
                 DiagnosticTarget::Runtime,
-                "governance migration/strict ledger read failed; bundled server recovery skipped (files left untouched for retry)".to_string(),
+                message,
             ));
             crate::settings::recovery::GovernanceRecoveryReport::default()
         };
@@ -15443,17 +15484,20 @@ mod tests {
                 .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
             "不得产生 .corrupt-*.bak 备份: {names:?}"
         );
-        // #326 六轮：迁移失败不再仅 warn——记入 Governance Degraded 诊断并降级生命周期。
+        // #326 九轮 🟡11：corrupt ledger 命中迁移前 strict preflight，记录独立
+        // GovernanceStateReadFailed/ReadGovernanceState 诊断并降级生命周期（非 LedgerRematerializeFailed）。
         let snap = computer.status().await;
         assert_eq!(snap.lifecycle, LifecycleState::Degraded);
+        assert_eq!(snap.diagnostics.len(), 1, "{:?}", snap.diagnostics);
         assert!(
-            snap.diagnostics.iter().any(|d| {
-                d.code == DiagnosticCode::LedgerRematerializeFailed
+            snap.diagnostics.iter().all(|d| {
+                d.code == DiagnosticCode::GovernanceStateReadFailed
+                    && d.operation == DiagnosticOperation::ReadGovernanceState
                     && d.severity == DiagnosticSeverity::Degraded
                     && d.source == DiagnosticSource::Governance
                     && d.target == DiagnosticTarget::Runtime
             }),
-            "迁移失败须写 Governance Degraded 诊断: {:?}",
+            "strict preflight 失败须写 GovernanceStateReadFailed 诊断: {:?}",
             snap.diagnostics
         );
         assert!(
@@ -15548,16 +15592,13 @@ mod tests {
                 "{case}: 损坏 intent/known 仅一条治理降级诊断: {:?}",
                 snap.diagnostics
             );
-            let expected_code = if case == "intent" {
-                // corrupt intent 命中 boot 迁移失败分支（保持既有 LedgerRematerializeFailed 语义）。
-                DiagnosticCode::LedgerRematerializeFailed
-            } else {
-                // corrupt known 走 reconciliation strict store read（独立码，不再误标 ledger 重建失败）。
-                DiagnosticCode::GovernanceStateReadFailed
-            };
+            // #326 九轮 🟡11：corrupt intent/known 均在 boot 迁移前 strict preflight 拦截，统一记录
+            // 独立 GovernanceStateReadFailed/ReadGovernanceState 诊断。
+            let expected_code = DiagnosticCode::GovernanceStateReadFailed;
             assert!(
                 snap.diagnostics.iter().all(|d| {
                     d.code == expected_code
+                        && d.operation == DiagnosticOperation::ReadGovernanceState
                         && d.severity == DiagnosticSeverity::Degraded
                         && d.source == DiagnosticSource::Governance
                         && d.target == DiagnosticTarget::Runtime
@@ -16068,6 +16109,57 @@ mod tests {
                 "remove {filename}: {err:?}"
             );
             assert_eq!(std::fs::read(&target).unwrap(), corrupt);
+
+            let err = computer
+                .enable_plugin(
+                    "audit@acme",
+                    crate::settings::installer::EnableOptions::default(),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::settings::installer::PluginInstallError::Store(_)
+                ),
+                "enable {filename}: {err:?}"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), corrupt);
+
+            let err = computer
+                .disable_plugin(
+                    "audit@acme",
+                    crate::settings::installer::DisableOptions::default(),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::settings::installer::PluginInstallError::Store(_)
+                ),
+                "disable {filename}: {err:?}"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), corrupt);
+
+            let err = computer
+                .uninstall_plugin(
+                    "audit@acme",
+                    crate::settings::installer::UninstallOptions::default(),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::settings::installer::PluginInstallError::Store(_)
+                ),
+                "uninstall {filename}: {err:?}"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), corrupt);
             let names: Vec<String> = std::fs::read_dir(&home)
                 .unwrap()
                 .filter_map(Result::ok)
@@ -16176,5 +16268,172 @@ mod tests {
             snap.diagnostics
         );
         assert_eq!(std::fs::read(&intent).unwrap(), corrupt);
+    }
+    /// #326 九轮 🟡12：多文件同时损坏时 store_read_failures 全部收集，status 单条聚合诊断包含全部
+    /// 文件名（不被同一 `(GovernanceStateReadFailed, Runtime)` 键互相覆盖）。
+    #[tokio::test]
+    async fn reconcile_multi_file_corrupt_aggregates_all_store_failures_in_one_diagnostic_326() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env_home = tmp.path().join("env-home");
+        let env_xdg = tmp.path().join("env-xdg");
+        let config_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&env_home).unwrap();
+        std::fs::create_dir_all(&env_xdg).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let env: EnvMap = [
+            ("HOME".to_string(), env_home.to_string_lossy().into_owned()),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                env_xdg.to_string_lossy().into_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let corrupt = b"{ definitely not valid json";
+        for file in [
+            "known_marketplaces.json",
+            "installed_plugins_intent.json",
+            "installed_plugins.json",
+        ] {
+            std::fs::write(home.join(file), corrupt).unwrap();
+        }
+        let computer = Computer::new(
+            "c326multi8",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_config_dir(config_dir)
+        .with_config_env(env)
+        .with_blob_cache_root(tmp.path().join("blob"));
+        let report = computer.reconcile_governance(None, None).await;
+        let mut files: Vec<&str> = report
+            .store_read_failures
+            .iter()
+            .map(|f| f.file.as_str())
+            .collect();
+        files.sort_unstable();
+        assert_eq!(
+            files,
+            vec![
+                "installed_plugins.json",
+                "installed_plugins_intent.json",
+                "known_marketplaces.json"
+            ],
+            "{report:?}"
+        );
+        assert!(report.failed_rematerialize.is_empty(), "{report:?}");
+        let snap = computer.status().await;
+        assert_eq!(
+            snap.diagnostics.len(),
+            1,
+            "multi-file store failures aggregate into single diagnostic: {:?}",
+            snap.diagnostics
+        );
+        let diag = &snap.diagnostics[0];
+        assert_eq!(diag.code, DiagnosticCode::GovernanceStateReadFailed);
+        assert_eq!(diag.operation, DiagnosticOperation::ReadGovernanceState);
+        for needle in [
+            "known_marketplaces.json",
+            "installed_plugins_intent.json",
+            "installed_plugins.json",
+        ] {
+            assert!(
+                diag.message.contains(needle),
+                "aggregated diagnostic must mention {needle}: {}",
+                diag.message
+            );
+        }
+    }
+
+    /// #326 九轮 🔴1/🟡4：corrupt known + 有效 legacy ledger（无 intent）的 boot 必须在迁移前 strict
+    /// preflight 拦截：不写空 intent/enabledPlugins，文件集合与字节完全不变。
+    #[tokio::test]
+    async fn boot_up_corrupt_known_legacy_home_preserves_file_set_326() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("skill-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env_home = tmp.path().join("env-home");
+        let env_xdg = tmp.path().join("env-xdg");
+        std::fs::create_dir_all(&env_home).unwrap();
+        std::fs::create_dir_all(&env_xdg).unwrap();
+        let env: EnvMap = [
+            ("HOME".to_string(), env_home.to_string_lossy().into_owned()),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                env_xdg.to_string_lossy().into_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let legacy_ledger = br#"{"version":1,"plugins":{"audit@acme":[{"installPath":"/tmp/x","mcpServers":[],"scope":"user"}]}}"#;
+        let corrupt_known = b"{ definitely not valid json";
+        std::fs::write(home.join("installed_plugins.json"), legacy_ledger).unwrap();
+        std::fs::write(home.join("known_marketplaces.json"), corrupt_known).unwrap();
+        let snapshot = |dir: &std::path::Path| -> Vec<(String, Vec<u8>)> {
+            let mut out = Vec::new();
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_file() {
+                    out.push((
+                        entry.file_name().to_string_lossy().into_owned(),
+                        std::fs::read(&path).unwrap(),
+                    ));
+                }
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+        let home_before = snapshot(&home);
+        let env_home_before = snapshot(&env_home);
+        let env_xdg_before = snapshot(&env_xdg);
+
+        let computer = Computer::new(
+            "c326bootlegacy8",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_blob_cache_root(tmp.path().join("blob"))
+        .with_config_dir(tmp.path().join("config"))
+        .with_config_env(env);
+        computer.boot_up().await.unwrap();
+
+        assert_eq!(snapshot(&home), home_before, "skill home 文件集合/字节不变");
+        assert_eq!(snapshot(&env_home), env_home_before, "注入 HOME 零写入");
+        assert_eq!(snapshot(&env_xdg), env_xdg_before, "注入 XDG 零写入");
+        assert_eq!(
+            std::fs::read(home.join("known_marketplaces.json")).unwrap(),
+            corrupt_known
+        );
+        assert_eq!(
+            std::fs::read(home.join("installed_plugins.json")).unwrap(),
+            legacy_ledger
+        );
+        assert!(
+            !home.join("installed_plugins_intent.json").exists(),
+            "preflight 失败不得写空 intent 标记"
+        );
+        let snap = computer.status().await;
+        assert_eq!(snap.lifecycle, LifecycleState::Degraded);
+        assert_eq!(snap.diagnostics.len(), 1, "{:?}", snap.diagnostics);
+        assert_eq!(
+            snap.diagnostics[0].code,
+            DiagnosticCode::GovernanceStateReadFailed
+        );
+        assert_eq!(
+            snap.diagnostics[0].operation,
+            DiagnosticOperation::ReadGovernanceState
+        );
+        computer.shutdown().await.unwrap();
     }
 }

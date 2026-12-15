@@ -229,7 +229,46 @@ fn push_store_read_failure(
     });
 }
 
-/// 记录来自 PluginInstallError::Store 的治理状态失败（按错误路径映射文件名；不归因 plugin pid）。
+/// 存储错误路径 → 治理数据文件名（含 `.lock` 旁车映射回所属数据文件）。
+fn store_file_name_for_path(home: &Path, env: Option<&EnvMap>, path: &Path) -> &'static str {
+    let matches = |data: &Path| {
+        if path == data {
+            return true;
+        }
+        let Some(parent) = data.parent() else {
+            return false;
+        };
+        let Some(name) = data.file_name() else {
+            return false;
+        };
+        let mut lock_name = name.to_os_string();
+        lock_name.push(".lock");
+        path.parent() == Some(parent) && path.file_name() == Some(lock_name.as_os_str())
+    };
+    let candidates = [
+        (
+            "known_marketplaces.json",
+            known_marketplaces_path(Some(home), env),
+        ),
+        (
+            "installed_plugins_intent.json",
+            installed_plugins_intent_path(Some(home), env),
+        ),
+        (
+            "installed_plugins.json",
+            installed_plugins_path(Some(home), env),
+        ),
+    ];
+    for (file, data) in candidates {
+        if matches(&data) {
+            return file;
+        }
+    }
+    "governance-state"
+}
+
+/// 记录来自 PluginInstallError::Store 的治理状态**读损坏**（按错误路径映射文件名，含 lock 旁车；
+/// 不归因 plugin pid）。
 fn push_store_failure_from_path(
     report: &mut GovernanceRecoveryReport,
     home: &Path,
@@ -240,16 +279,17 @@ fn push_store_failure_from_path(
         crate::settings::store::SettingsStoreError::Lock { path, .. }
         | crate::settings::store::SettingsStoreError::Io { path, .. } => path,
     };
-    let file = if *path == known_marketplaces_path(Some(home), env) {
-        "known_marketplaces.json"
-    } else if *path == installed_plugins_intent_path(Some(home), env) {
-        "installed_plugins_intent.json"
-    } else if *path == installed_plugins_path(Some(home), env) {
-        "installed_plugins.json"
-    } else {
-        "governance-state"
-    };
+    let file = store_file_name_for_path(home, env, path);
     push_store_read_failure(report, file, error);
+}
+
+/// 是否属于 strict 读损坏（decode/结构/schema InvalidData）；写失败/锁失败不算。
+fn store_error_is_corrupt_read(error: &crate::settings::store::SettingsStoreError) -> bool {
+    matches!(
+        error,
+        crate::settings::store::SettingsStoreError::Io { source, .. }
+            if source.kind() == std::io::ErrorKind::InvalidData
+    )
 }
 
 /// 从 settings 校验错误中筛出 `extraKnownMarketplaces` 声明错误并脱敏 / collect declaration errors.
@@ -688,41 +728,46 @@ pub async fn rematerialize_missing_ledger_records(
     report: &mut GovernanceRecoveryReport,
 ) {
     // 权威 install-set = `installedPlugins` 意图；单次账本快照供「已有记录」判定（逐 pid 只写自身、pid 唯一 →
-    // 快照跨迭代无 staleness）。#326 六/八轮：known/intent/ledger 严格只读（ledger strict_gc 允许手编非标准
+    // 快照跨迭代无 staleness）。#326 六/八/九轮：known/intent/ledger 严格只读（ledger strict_gc 允许手编非标准
     // key，但 malformed record value 仍整文件 fail-closed，不逐 key 跳过）——损坏不算「无记录」，也不得
-    // loose 改名/空写；strict 读失败记入 store_read_failures 降级。
-    // #326 八轮 🟡6：先 strict 读 known；失败则记录后直接返回，避免逐 pid 走 resolve 被误归因为
-    // failed_rematerialize / Plugin 级诊断。
-    if let Err(e) = load_known_marketplaces_strict(Some(home), env) {
+    // loose 改名/空写；先一次性收集三文件 strict 读失败（按 file 去重）后直接返回，避免逐 pid 归因。
+    let known_result = load_known_marketplaces_strict(Some(home), env);
+    let intent_result = load_installed_plugins_intent_strict(Some(home), env);
+    let installed_result = load_installed_plugins_strict_gc(Some(home), env);
+    let mut store_read_failed = false;
+    if let Err(e) = &known_result {
         tracing::error!(
             error = %e,
             "recover: known_marketplaces.json strict read failed; skipping ledger rematerialization"
         );
-        push_store_read_failure(report, "known_marketplaces.json", &e);
+        push_store_read_failure(report, "known_marketplaces.json", e);
+        store_read_failed = true;
+    }
+    if let Err(e) = &intent_result {
+        tracing::error!(
+            error = %e,
+            "recover: installed_plugins_intent.json strict read failed; skipping ledger rematerialization"
+        );
+        push_store_read_failure(report, "installed_plugins_intent.json", e);
+        store_read_failed = true;
+    }
+    if let Err(e) = &installed_result {
+        tracing::error!(
+            error = %e,
+            "recover: installed_plugins.json strict read failed; skipping ledger rematerialization"
+        );
+        push_store_read_failure(report, "installed_plugins.json", e);
+        store_read_failed = true;
+    }
+    if store_read_failed {
         return;
     }
-    let intent = match load_installed_plugins_intent_strict(Some(home), env) {
-        Ok(file) => file.account,
-        Err(e) => {
-            tracing::error!(
-                error = %e,
-                "recover: installed_plugins_intent.json strict read failed; skipping ledger rematerialization"
-            );
-            push_store_read_failure(report, "installed_plugins_intent.json", &e);
-            return;
-        }
+    let (Ok(_known), Ok(intent), Ok(installed)) = (known_result, intent_result, installed_result)
+    else {
+        return;
     };
-    let installed = match load_installed_plugins_strict_gc(Some(home), env) {
-        Ok(file) => file.account,
-        Err(e) => {
-            tracing::error!(
-                error = %e,
-                "recover: installed_plugins.json strict read failed; skipping ledger rematerialization"
-            );
-            push_store_read_failure(report, "installed_plugins.json", &e);
-            return;
-        }
-    };
+    let intent = intent.account;
+    let installed = installed.account;
 
     for pid in &intent.installed_plugins {
         // 仅合法 marketplace plugin 恢复归属（非法 key / 本地-only 跳过，与 collect/recover 同构）。
@@ -749,15 +794,32 @@ pub async fn rematerialize_missing_ledger_records(
                 tracing::info!(plugin = %pid, "recover: rebuilt ledger record from installedPlugins intent (§63)");
                 report.rematerialized_plugins.push(pid.clone());
             }
-            Err(PluginInstallError::Store(e)) => {
-                // #326 八轮 🟡6：store 错误归 store_read_failures（不伪装为 plugin 物化失败）。
+            Err(PluginInstallError::Store(e)) if store_error_is_corrupt_read(&e) => {
+                // #326 八轮/九轮：仅读损坏归 store_read_failures（不伪装为 plugin 物化失败）；损坏 fail-closed
+                // 停止后续 pid。
                 tracing::error!(
                     plugin = %pid,
                     error = %e,
-                    "recover: rematerialize hit governed store failure; recording store failure and stopping"
+                    "recover: rematerialize hit governed state read corruption; recording store failure and stopping"
                 );
                 push_store_failure_from_path(report, home, env, &e);
                 return;
+            }
+            Err(PluginInstallError::Store(e)) => {
+                // #326 九轮 🟡9：写/锁失败归 rematerialize 失败（逐 pid 降级继续），不报 governance read failed。
+                let file = match &e {
+                    crate::settings::store::SettingsStoreError::Lock { path, .. }
+                    | crate::settings::store::SettingsStoreError::Io { path, .. } => {
+                        store_file_name_for_path(home, env, path)
+                    }
+                };
+                tracing::warn!(
+                    plugin = %pid,
+                    file,
+                    error = %e,
+                    "recover: rematerialize write/lock failed (degraded, continuing)"
+                );
+                report.failed_rematerialize.push(pid.clone());
             }
             Err(e) => {
                 tracing::warn!(plugin = %pid, error = %e, "recover: rematerialize ledger record failed (degraded, non-blocking)");
@@ -2802,5 +2864,64 @@ mod tests {
             failure.reason
         );
         assert_eq!(fs::read(&ledger).unwrap(), raw);
+    }
+    /// #326 九轮 🟡9：rematerialize 写/锁失败归 failed_rematerialize（不误报 store_read_failures、
+    /// 不提前停止后续 pid）；`.lock` 旁车路径映射回数据文件名。
+    #[tokio::test]
+    async fn rematerialize_write_lock_failure_classified_as_pid_failure_326() {
+        let tmp = TempDir::new().unwrap();
+        let (home, _src) = setup_installed(&tmp).await;
+        let ledger = crate::settings::store::installed_plugins_path(Some(&home), None);
+        fs::remove_file(&ledger).unwrap();
+        let lock = home.join("installed_plugins.json.lock");
+        let _ = fs::remove_file(&lock);
+        fs::create_dir_all(&lock).unwrap();
+
+        let mut report = GovernanceRecoveryReport::default();
+        rematerialize_missing_ledger_records(&home, None, &Map::new(), &mut report).await;
+        assert!(
+            report.store_read_failures.is_empty(),
+            "write/lock failure must not be reported as governance read failure: {report:?}"
+        );
+        assert_eq!(report.failed_rematerialize, vec!["audit@acme".to_string()]);
+        assert!(report.rematerialized_plugins.is_empty());
+        assert!(!ledger.exists());
+    }
+
+    /// #326 九轮 🟡9：lock 旁车路径映射回数据文件名（不落入 governance-state 占位）。
+    #[test]
+    fn store_file_name_for_path_maps_lock_sidecar_326() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let lock_of = |data: std::path::PathBuf| {
+            data.with_file_name(format!(
+                "{}.lock",
+                data.file_name().unwrap().to_string_lossy()
+            ))
+        };
+        assert_eq!(
+            store_file_name_for_path(
+                home,
+                None,
+                &lock_of(known_marketplaces_path(Some(home), None))
+            ),
+            "known_marketplaces.json"
+        );
+        assert_eq!(
+            store_file_name_for_path(
+                home,
+                None,
+                &lock_of(installed_plugins_intent_path(Some(home), None))
+            ),
+            "installed_plugins_intent.json"
+        );
+        assert_eq!(
+            store_file_name_for_path(
+                home,
+                None,
+                &lock_of(installed_plugins_path(Some(home), None))
+            ),
+            "installed_plugins.json"
+        );
     }
 }

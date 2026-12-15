@@ -420,10 +420,22 @@ fn make_store(home: &Path, env: Option<&EnvMap>) -> FileSkillGovernanceStore {
 }
 
 /// `known_marketplaces.json` 是否已含该名 / whether the ledger already knows this marketplace name。
+/// strict 版本的存在性查询：损坏 known 直接返回 Err（CLI 据此传播结构化错误，不误报 unknown）。
+pub(crate) fn marketplace_name_taken_strict(
+    home: &Path,
+    env: Option<&EnvMap>,
+    name: &str,
+) -> Result<bool, SettingsStoreError> {
+    Ok(load_known_marketplaces_strict(Some(home), env)?
+        .account
+        .marketplaces
+        .contains_key(name))
+}
+
 #[must_use]
 pub fn marketplace_name_taken(home: &Path, env: Option<&EnvMap>, name: &str) -> bool {
-    match load_known_marketplaces_strict(Some(home), env) {
-        Ok(file) => file.account.marketplaces.contains_key(name),
+    match marketplace_name_taken_strict(home, env, name) {
+        Ok(found) => found,
         Err(e) => {
             tracing::warn!(
                 error = %e,
@@ -890,6 +902,71 @@ pub async fn add_marketplace(
         }
         RegistrationClaim::Inserted => {
             let snapshot = registry.clone();
+            // #326 九轮 🟡8：known 缺失但目录已有匹配 source 的健康 clone（含用户文件/本地提交）时优先
+            // 复用并登记，不 swap 覆盖；无法证明托管/异源则 fail-closed 保留旧目录。
+            let existing_managed = match validate_existing_swap_target(
+                &final_dir,
+                &name,
+                &source,
+                DEFAULT_GIT_TIMEOUT,
+                env,
+            )
+            .await
+            {
+                Ok(managed) => managed,
+                Err(e) => {
+                    rollback_marketplace_registration(home, env, &name, &source);
+                    return Err(e.into());
+                }
+            };
+            if existing_managed {
+                // 现有 clone 的清单身份也须与本次注册名一致（不健康则 fail-closed 保留旧树）。
+                let existing_manifest_name_ok = read_marketplace_manifest(&final_dir)
+                    .ok()
+                    .and_then(|m| crate::skills::manifest::marketplace_manifest_name(&m).ok())
+                    .as_deref()
+                    == Some(name.as_str());
+                if !existing_manifest_name_ok {
+                    rollback_marketplace_registration(home, env, &name, &source);
+                    return Err(GovernanceError::Validation(
+                        MarketplaceStageError::ManifestUnreadable,
+                    ));
+                }
+                // 复用既有 clone（不 swap/不删用户文件或本地提交）；丢弃仅用于 name 解析的 staging clone。
+                drop(prepared);
+                let staged = materialize_marketplace_clone(
+                    &name,
+                    &source,
+                    &final_dir,
+                    registry,
+                    home,
+                    MarketplaceMaterializeOptions {
+                        auto_update: params.auto_update,
+                        changed: true,
+                        refresh: false,
+                        env,
+                        recorder: Some(store.as_recorder()),
+                        manifest_name_baseline: Some(&name),
+                        plugin_filter: None,
+                    },
+                )
+                .await;
+                if let Some(failure) = staged.failure {
+                    *registry = snapshot;
+                    rollback_marketplace_registration(home, env, &name, &source);
+                    return Err(GovernanceError::Validation(failure));
+                }
+                let skills = staged.registered;
+                return Ok(MarketplaceAddOutcome {
+                    name,
+                    url: request.url,
+                    skills,
+                    no_clone: false,
+                    changed: true,
+                    created: true,
+                    flags_updated: false,
+                });
+            }
             let committed = match commit_prepared_marketplace(
                 prepared,
                 home,
@@ -4441,5 +4518,131 @@ mod tests {
         assert!(fs::read_dir(existing)
             .unwrap()
             .any(|e| e.unwrap().file_name() == "KEEP-ME.txt"));
+    }
+    /// #326 九轮 🟡8：known 缺失但目录已有同源健康 clone（含用户未跟踪文件/本地提交）时 add 复用并登记，
+    /// 不 swap/discard；本地提交与用户文件保持。
+    #[tokio::test]
+    async fn add_inserted_reuses_existing_managed_clone_preserving_local_changes_326() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        let repo = dir.path().join("repo");
+        let src = build_repo(&repo, "acme");
+        let url = src["url"].as_str().unwrap().to_string();
+        let final_dir = home.join("marketplace/acme");
+        fs::create_dir_all(final_dir.parent().unwrap()).unwrap();
+        git(&["clone", "-q", &url, final_dir.to_str().unwrap()], home);
+        fs::write(final_dir.join("LOCAL-COMMIT.txt"), b"local commit").unwrap();
+        git(&["add", "-A"], &final_dir);
+        git(&["commit", "-qm", "local change"], &final_dir);
+        fs::write(final_dir.join("USER-KEEP.txt"), b"important user content").unwrap();
+        let head_before = rev_parse(&final_dir, "HEAD");
+
+        let mut registry = SkillRegistry::new();
+        let outcome = add_marketplace(
+            &mut registry,
+            home,
+            Some(&env),
+            &url,
+            AddMarketplaceParams::default(),
+        )
+        .await
+        .expect("existing managed same-source clone should be reused");
+        assert!(outcome.changed && outcome.created, "{outcome:?}");
+        assert_eq!(rev_parse(&final_dir, "HEAD"), head_before);
+        assert_eq!(
+            fs::read(final_dir.join("USER-KEEP.txt")).unwrap(),
+            b"important user content",
+            "未跟踪用户文件必须保留"
+        );
+        assert_eq!(
+            fs::read(final_dir.join("LOCAL-COMMIT.txt")).unwrap(),
+            b"local commit",
+            "本地提交内容必须保留"
+        );
+        assert!(registry.contains("audit:code-review"));
+        assert!(
+            load_known_marketplaces_strict(Some(home), Some(&env))
+                .unwrap()
+                .account
+                .marketplaces
+                .contains_key("acme"),
+            "复用路径仍须登记 known_marketplaces"
+        );
+    }
+
+    /// #326 九轮 🟡13：broken symlink final_dir 在 refresh/add 均 fail-closed，symlink 与盘外目标不变。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn broken_symlink_final_dir_refresh_and_add_fail_closed_326() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let repo = dir.path().join("repo");
+        let src = build_repo(&repo, "acme");
+        let url = src["url"].as_str().unwrap().to_string();
+        fs::create_dir_all(home.join("marketplace")).unwrap();
+        let missing_target = dir.path().join("missing-target");
+        let link = home.join("marketplace/acme");
+        symlink(&missing_target, &link).unwrap();
+
+        let mut registry = SkillRegistry::new();
+        let err = add_marketplace(
+            &mut registry,
+            home,
+            None,
+            &url,
+            AddMarketplaceParams::default(),
+        )
+        .await
+        .expect_err("broken symlink final dir must fail closed on add");
+        assert!(matches!(err, GovernanceError::Validation(_)), "{err:?}");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "broken symlink 必须保留"
+        );
+        assert!(!missing_target.exists());
+        assert!(registry.is_empty());
+
+        update_known_marketplaces(
+            move |f| {
+                f.account.marketplaces.insert(
+                    "acme".to_string(),
+                    KnownMarketplaceEntry {
+                        manifest_name_baseline: Some("acme".to_string()),
+                        source: json!({"type": "git", "url": url}),
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(home),
+            None,
+        )
+        .unwrap();
+        let names_before: Vec<String> = fs::read_dir(home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let rows = refresh_marketplaces(&mut registry, home, None, "all").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].status, RefreshStatus::Failed, "{rows:?}");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "broken symlink 必须保留"
+        );
+        assert!(!missing_target.exists());
+        let names_after: Vec<String> = fs::read_dir(home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names_after, names_before, "refresh 不得新增文件/备份");
     }
 }

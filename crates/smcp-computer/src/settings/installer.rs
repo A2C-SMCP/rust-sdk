@@ -1727,6 +1727,22 @@ async fn install_plugin_inner(
                 *refreshed_working_copy = Some(copy);
             }
             Err(failure) => {
+                // #326 九轮 🔴3：换目录 unmanaged / 路径守卫 WorkDirIo 必须硬失败上抛，不能降级继续
+                // （后续 ensure 不校验 origin，会从异源无关仓物化并写 intent/ledger）。
+                if matches!(
+                    failure,
+                    crate::skills::MarketplaceStageError::SwapTargetUnmanaged { .. }
+                        | crate::skills::MarketplaceStageError::WorkDirIo { .. }
+                ) {
+                    tracing::error!(
+                        marketplace = %marketplace,
+                        error = %failure,
+                        "install: marketplace refresh rejected by work-dir guard; aborting without fallback"
+                    );
+                    return Err(PluginInstallError::Staging(SkillStagingError(
+                        failure.to_string(),
+                    )));
+                }
                 // §5.14 refresh 改名 / 清单坏：validation 拒绝（稳定 reason 日志 + 结构化错误），旧注册/
                 // 内容/能力保持 active。
                 if let Some(reason) = failure.manifest_identity_reason() {
@@ -11047,6 +11063,35 @@ mod tests {
                 "uninstall {filename}: {err:?}"
             );
             assert_eq!(fs::read(&target).unwrap(), corrupt);
+
+            let err = disable_plugin(
+                "audit@acme",
+                &mut reg,
+                &home,
+                DisableOptions {
+                    env: Some(&env),
+                    ..Default::default()
+                },
+                &non_plugin,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, PluginInstallError::Store(_)),
+                "disable {filename}: {err:?}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), corrupt);
+
+            let err =
+                materialize_plugin_record("audit@acme", &home, Some(&env), Duration::from_secs(5))
+                    .await
+                    .unwrap_err();
+            assert!(
+                matches!(err, PluginInstallError::Store(_)),
+                "materialize_record {filename}: {err:?}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), corrupt);
             let names: Vec<String> = fs::read_dir(&home)
                 .unwrap()
                 .filter_map(Result::ok)
@@ -11058,5 +11103,124 @@ mod tests {
                 "{filename}: zero writes/no backups"
             );
         }
+    }
+    /// #326 九轮 🔴3：install(refresh:true) 遇既有 unmanaged/异源目录必须硬失败上抛（不降级继续
+    /// ensure 物化），零 intent/ledger/known 写入、保留用户文件。
+    #[tokio::test]
+    async fn install_refresh_unmanaged_existing_dir_hard_fails_326() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let source = build_source_repo_with_servers(&repo, &[]);
+        let home = tmp.path().join("home");
+        fs::create_dir_all(home.join("marketplace/acme")).unwrap();
+        let env = xdg_only(&tmp);
+        let existing = home.join("marketplace/acme");
+        git(&["init", "-q"], &existing);
+        git(
+            &["remote", "add", "origin", "https://example.com/other.git"],
+            &existing,
+        );
+        fs::write(existing.join("USER-KEEP.txt"), b"important user content").unwrap();
+        seed_known_entry(&home, &env, "acme", source, Some("acme"));
+        let known_path = known_marketplaces_path(Some(&home), Some(&env));
+        let known_before = fs::read(&known_path).unwrap();
+
+        let mut reg = SkillRegistry::new();
+        let err = install_plugin(
+            "audit@acme",
+            &mut reg,
+            &home,
+            InstallOptions {
+                refresh: true,
+                env: Some(&env),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("unmanaged existing dir must hard-fail refresh");
+        assert!(
+            matches!(err, PluginInstallError::Staging(_)),
+            "unexpected error variant: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("managed git clone"),
+            "error should identify unmanaged target: {err}"
+        );
+        assert_eq!(
+            fs::read(existing.join("USER-KEEP.txt")).unwrap(),
+            b"important user content",
+            "既有用户文件必须保留"
+        );
+        assert_eq!(fs::read(&known_path).unwrap(), known_before);
+        assert!(!installed_plugins_path(Some(&home), Some(&env)).exists());
+        assert!(
+            !crate::settings::store::installed_plugins_intent_path(Some(&home), Some(&env))
+                .exists()
+        );
+        assert!(reg.is_empty());
+        let names: Vec<String> = fs::read_dir(&home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+            "{names:?}"
+        );
+    }
+
+    /// #326 九轮 🟡13：broken symlink final_dir → install refresh 路径守卫硬失败、零写、symlink 保留。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_refresh_broken_symlink_final_dir_hard_fails_326() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let source = build_source_repo_with_servers(&repo, &[]);
+        let home = tmp.path().join("home");
+        fs::create_dir_all(home.join("marketplace")).unwrap();
+        let env = xdg_only(&tmp);
+        let missing_target = tmp.path().join("missing-target");
+        let link = home.join("marketplace/acme");
+        symlink(&missing_target, &link).unwrap();
+        seed_known_entry(&home, &env, "acme", source, Some("acme"));
+        let mut reg = SkillRegistry::new();
+        let err = install_plugin(
+            "audit@acme",
+            &mut reg,
+            &home,
+            InstallOptions {
+                refresh: true,
+                env: Some(&env),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("broken symlink final dir must hard-fail refresh");
+        assert!(
+            matches!(
+                err,
+                PluginInstallError::Staging(_) | PluginInstallError::Precondition(_)
+            ),
+            "broken symlink final dir must fail closed: {err:?}"
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "broken symlink 必须保留"
+        );
+        assert!(!missing_target.exists());
+        assert!(!installed_plugins_path(Some(&home), Some(&env)).exists());
+        assert!(
+            !crate::settings::store::installed_plugins_intent_path(Some(&home), Some(&env))
+                .exists()
+        );
+        assert!(reg.is_empty());
     }
 }
