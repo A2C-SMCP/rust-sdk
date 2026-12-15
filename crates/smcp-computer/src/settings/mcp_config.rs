@@ -1803,9 +1803,10 @@ mod tests {
     /// plugin 的 bundled **显示名** → MUST 落 [`McpApprovalStatus::Pending`]（弹批准框），MUST NOT 免批准直挂。
     ///
     /// **覆盖边界（勿高估）**：本测覆盖 `resolve_mcp_config` + `gate_mcp_servers` 两个纯函数（**门层**），
-    /// **不**覆盖真正做出挂载决定的 `cli::approval::run_mcp_approval`（该函数全仓无测试、缺 cwd/env 注入
-    /// 接缝）。故若有人把「进门后豁免」重新写进 `run_mcp_approval` 自身，本测与 `const _` 签名 pin **都抓不到**
-    /// —— 而那正是指南 §2 danger 块所禁的「以任何形状复活」。补该层 e2e 守护是后续项。
+    /// 不覆盖 `cli::approval::run_mcp_approval` 内的挂载判定；后者自 #324 三审起消费实例
+    /// `config_dir`/`config_env`/effective policy/归一 flag 与 managed-mcp 路径，并有 CLI 门控注入测试
+    /// （`run_mcp_approval_consumes_instance_*_324`）覆盖实例接缝；若有人把「进门后豁免」重新写进
+    /// `run_mcp_approval` 自身，仍应另补以 `mcp.json` 声明为输入的端到端拒绝用例。
     ///
     /// 攻击链：clone 来的仓库带 `.tfrobot/mcp.json` 声明 `audit-mcp`（= 受害者装过的 `audit@acme` 插件的
     /// bundled 名，**公开信息**）→ 旧档④ `bundled.contains(name)` 命中 → `Enabled` → `cli/approval.rs` 无提示、
