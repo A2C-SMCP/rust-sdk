@@ -16,14 +16,21 @@ use std::path::Path;
 use console::style;
 
 use crate::settings::scope::EnvMap;
-use crate::settings::store::load_installed_plugins;
+use crate::settings::store::load_installed_plugins_strict_gc;
 
-/// installed plugin 数（读失败不打断启动 → 0）/ installed-plugin count (never break boot)。
+/// installed plugin 数（strict 只读；损坏不打断启动 → 0 且不触发 loose recovery 改名）/
+/// installed-plugin count (strict read; corrupt → 0 without recovery rename)。
 fn installed_plugin_count(home: &Path, env: Option<&EnvMap>) -> usize {
-    load_installed_plugins(Some(home), env)
-        .account
-        .plugins
-        .len()
+    match load_installed_plugins_strict_gc(Some(home), env) {
+        Ok(file) => file.account.plugins.len(),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "banner: installed_plugins.json strict read failed; displaying 0 plugins"
+            );
+            0
+        }
+    }
 }
 
 /// zero-state（0 plugins AND 0 servers）→ 引导框；否则一行摘要 / zero-state box or one-line summary。
@@ -67,4 +74,33 @@ pub fn render_banner(
         style("A2C Computer").bold(),
         style(&coords).dim()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    /// #326 九轮 🔴2：banner 读损坏 ledger 时 strict 降级 0、字节不变、不产生 `.corrupt-*` 备份。
+    #[test]
+    fn banner_corrupt_ledger_does_not_rename_or_backup_326() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let ledger = crate::settings::store::installed_plugins_path(Some(home), None);
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&ledger, corrupt).unwrap();
+        assert_eq!(installed_plugin_count(home, None), 0);
+        assert_eq!(std::fs::read(&ledger).unwrap(), corrupt);
+        let names: Vec<String> = std::fs::read_dir(home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+            "{names:?}"
+        );
+    }
 }

@@ -930,10 +930,17 @@ async fn refresh_staged_fallback_same_commit_is_unchanged() {
     )
     .await
     .unwrap();
-    // 破坏 fetch（移除 origin）→ 走 staged clone 回退；远端未变 → 同 HEAD → unchanged。
+    // 破坏 fetch（禁止本地 file 协议传输；origin 仍保留且与 source 同源）→ 走 staged clone 回退；
+    // 远端未变 → 同 HEAD → unchanged。
     let clone = clone_dir(&home, "team-tools");
     git(
-        &["-C", clone.to_str().unwrap(), "remote", "remove", "origin"],
+        &[
+            "-C",
+            clone.to_str().unwrap(),
+            "config",
+            "protocol.file.allow",
+            "never",
+        ],
         td.path(),
     );
     let rows = refresh_marketplaces(&mut reg, &home, Some(&env), "all").await;

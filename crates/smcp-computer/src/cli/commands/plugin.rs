@@ -32,8 +32,8 @@ use crate::mcp_clients::model::BundleId;
 use crate::settings::redaction::{redact_plugin_id_for_display, untrusted_name_for_display};
 
 use super::{
-    file_store, msg_dim, msg_err, ok_msg, print_json, resolved_settings, Confirm, EXIT_OK,
-    EXIT_USER_ERROR,
+    enabled_plugins_with_diagnostics, file_store, msg_dim, msg_err, ok_msg, print_json, Confirm,
+    EXIT_OK, EXIT_USER_ERROR,
 };
 use crate::settings::installer::{
     disable_plugin, enable_plugin_with_reclaim, install_plugin, uninstall_plugin_detailed,
@@ -42,7 +42,11 @@ use crate::settings::installer::{
 };
 use crate::settings::reconciler::{gc_plugins, McpTeardown, SkillGovernanceStore};
 use crate::settings::scope::EnvMap;
+#[cfg(test)]
 use crate::settings::store::{load_installed_plugins, load_installed_plugins_intent};
+use crate::settings::store::{
+    load_installed_plugins_intent_strict, load_installed_plugins_strict_gc,
+};
 use crate::settings::InstalledPluginRecord;
 use crate::skills::SkillRegistry;
 
@@ -52,7 +56,22 @@ fn plugin_error_payload(msg: &str, error_code: Option<&str>) -> Value {
     json!({ "error": error_code.unwrap_or("error"), "message": msg })
 }
 
+#[cfg(test)]
+thread_local! {
+    static LAST_PLUGIN_ERROR: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn last_plugin_error() -> String {
+    LAST_PLUGIN_ERROR.with(|slot| slot.borrow().clone().unwrap_or_default())
+}
+
 fn plugin_err(msg: &str, json_output: bool, code: i32, error_code: Option<&str>) -> i32 {
+    #[cfg(test)]
+    LAST_PLUGIN_ERROR.with(|slot| {
+        *slot.borrow_mut() = Some(msg.to_string());
+    });
     if json_output {
         print_json(&plugin_error_payload(msg, error_code));
     } else {
@@ -83,34 +102,35 @@ fn uninstall_failure_error_code(err: &PluginInstallError) -> Option<&'static str
 }
 
 // ── 内部辅助 / internal helpers ──────────────────────────────────────────────
-/// `<plugin>@<marketplace>` → `(plugin, marketplace)`；格式非法 → `None`。
+/// `<plugin>@<marketplace>` → `(plugin, marketplace)`；非法 key → `None`（严格治理 key 解析，复用 schema helper）。
 fn split_plugin_id(plugin_id: &str) -> Option<(&str, &str)> {
-    let (plugin, marketplace) = plugin_id.split_once('@')?;
-    (!plugin.is_empty() && !marketplace.is_empty()).then_some((plugin, marketplace))
+    crate::settings::schema::split_enabled_plugin_key(plugin_id)
 }
 
-/// 读 `installed_plugins.json` 中某 plugin 的全部 scope 记录 / all install records of a plugin。
+/// 读 `installed_plugins.json` 中某 plugin 的全部 scope 记录（strict_gc：损坏返回 Err、不改名）/
+/// all install records of a plugin (strict read; corrupt → Err without rename)。
+fn installed_records_checked(
+    home: &Path,
+    env: Option<&EnvMap>,
+    plugin_id: &str,
+) -> Result<Vec<InstalledPluginRecord>, crate::settings::store::SettingsStoreError> {
+    let installed = load_installed_plugins_strict_gc(Some(home), env)?;
+    Ok(installed
+        .account
+        .plugins
+        .get(plugin_id)
+        .cloned()
+        .unwrap_or_default())
+}
+
+/// 测试用薄 wrapper（生产路径一律走 [`installed_records_checked`]）。
+#[cfg(test)]
 fn installed_records(
     home: &Path,
     env: Option<&EnvMap>,
     plugin_id: &str,
 ) -> Vec<InstalledPluginRecord> {
-    load_installed_plugins(Some(home), env)
-        .account
-        .plugins
-        .get(plugin_id)
-        .cloned()
-        .unwrap_or_default()
-}
-
-/// 五层合并视图的 `enabledPlugins` 映射（`id → bool`）/ merged enabledPlugins map。
-///
-/// v0.3.0：调用方仅把 `== Some(true)` 视为启用（absent / `false` 均未启用）。#98：project/local 锚定 `cwd`（`None` → 进程 cwd）。
-fn enabled_plugins_view(cwd: Option<&Path>, env: Option<&EnvMap>) -> Map<String, Value> {
-    match resolved_settings(cwd, env, None).get("enabledPlugins") {
-        Some(Value::Object(map)) => map.clone(),
-        _ => Map::new(),
-    }
+    installed_records_checked(home, env, plugin_id).unwrap_or_default()
 }
 
 /// JSON 字符串数组 → `"a, b"`（空 → `"—"`）/ join a JSON string array for display。
@@ -139,7 +159,7 @@ pub struct PluginInstallOptions<'a> {
     pub scope: &'a str,
     /// project/local scope 的锚定目录（#98：进程 cwd；`user` scope 不需要）/ anchor dir for project/local。
     pub project_path: Option<&'a str>,
-    /// git tag/SHA 锁版本（`--version`）/ version override。
+    /// 仅写入账本 `version` 字段（`--version`）；不锁定/不改变 source 内容（内容锁定请在源仓库侧固定 commit/ref）/ ledger-only version metadata.
     pub version: Option<&'a str>,
     /// MCP 注入回调（REPL 装配；Typer 非交互 `None` = ledger-only）/ MCP hooks。
     pub hooks: Option<&'a dyn McpInstallHooks>,
@@ -170,7 +190,7 @@ pub async fn plugin_install(
     let json_output = opts.json_output;
     if split_plugin_id(plugin_id).is_none() {
         return plugin_err(
-            &format!("invalid plugin id {plugin_id:?} (expected '<plugin>@<marketplace>')"),
+            &crate::settings::schema::invalid_plugin_id_message(plugin_id),
             json_output,
             EXIT_USER_ERROR,
             None,
@@ -392,7 +412,17 @@ pub async fn plugin_enable_with_paths(
     hooks: Option<&dyn McpInstallHooks>,
     json_output: bool,
 ) -> i32 {
-    let records = installed_records(home, env, plugin_id);
+    let records = match installed_records_checked(home, env, plugin_id) {
+        Ok(records) => records,
+        Err(e) => {
+            return plugin_err(
+                &format!("failed to read installed_plugins.json strictly: {e}"),
+                json_output,
+                EXIT_USER_ERROR,
+                None,
+            )
+        }
+    };
     if records.is_empty() {
         return plugin_err(
             &format!("plugin {plugin_id:?} not installed (install it first)"),
@@ -470,7 +500,17 @@ pub async fn plugin_disable(
     hooks: Option<&dyn McpInstallHooks>,
     json_output: bool,
 ) -> i32 {
-    let records = installed_records(home, env, plugin_id);
+    let records = match installed_records_checked(home, env, plugin_id) {
+        Ok(records) => records,
+        Err(e) => {
+            return plugin_err(
+                &format!("failed to read installed_plugins.json strictly: {e}"),
+                json_output,
+                EXIT_USER_ERROR,
+                None,
+            )
+        }
+    };
     if records.is_empty() {
         return plugin_err(
             &format!("plugin {plugin_id:?} not installed (no-op)"),
@@ -509,6 +549,9 @@ pub async fn plugin_disable(
 }
 
 /// 列出 installed plugin（默认 enabled；`available` 含 disabled）/ list installed plugins。
+///
+/// 公开库入口不向宿主 stderr 写诊断（仅 `tracing::warn!`）；CLI dispatch 渲染诊断，REPL 经
+/// `plugin_list_with_settings` 呈现。#326 复审。
 pub fn plugin_list(
     home: &Path,
     env: Option<&EnvMap>,
@@ -516,9 +559,61 @@ pub fn plugin_list(
     available: bool,
     json_output: bool,
 ) -> i32 {
-    let installed = load_installed_plugins(Some(home), env).account;
-    let intent = load_installed_plugins_intent(Some(home), env).account;
-    let enabled_map = enabled_plugins_view(cwd, env);
+    let (enabled_map, diagnostics) = enabled_plugins_with_diagnostics(cwd, env, None);
+    for line in &diagnostics {
+        tracing::warn!(diagnostic = %line, "plugin_list settings diagnostic");
+    }
+    plugin_list_with_enabled(home, env, &enabled_map, available, json_output)
+}
+
+/// flag-aware REPL [`plugin_list`]（#326）：`--settings` flag 层参与 enabled 视图；诊断输出 stderr（REPL
+/// 无外层 dispatch 呈现）。
+pub(crate) fn plugin_list_with_settings(
+    home: &Path,
+    env: Option<&EnvMap>,
+    cwd: Option<&Path>,
+    flag_settings_path: Option<&Path>,
+    available: bool,
+    json_output: bool,
+) -> i32 {
+    let (enabled_map, diagnostics) = enabled_plugins_with_diagnostics(cwd, env, flag_settings_path);
+    for line in &diagnostics {
+        eprintln!("{line}");
+    }
+    plugin_list_with_enabled(home, env, &enabled_map, available, json_output)
+}
+
+/// 预解析 enabled 视图的列表渲染（CLI dispatch 复用 `rebuild_registry_with_context` 的同一次 settings
+/// 解析结果，诊断由 dispatch 单一呈现；#326 复审）。
+pub(crate) fn plugin_list_with_enabled(
+    home: &Path,
+    env: Option<&EnvMap>,
+    enabled_map: &Map<String, Value>,
+    available: bool,
+    json_output: bool,
+) -> i32 {
+    let installed = match load_installed_plugins_strict_gc(Some(home), env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            return plugin_err(
+                &format!("failed to read installed_plugins.json strictly: {e}"),
+                json_output,
+                EXIT_USER_ERROR,
+                None,
+            )
+        }
+    };
+    let intent = match load_installed_plugins_intent_strict(Some(home), env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            return plugin_err(
+                &format!("failed to read installed_plugins_intent.json strictly: {e}"),
+                json_output,
+                EXIT_USER_ERROR,
+                None,
+            )
+        }
+    };
 
     let mut rows: Vec<Value> = Vec::new();
     for (pid, records) in &installed.plugins {
@@ -527,7 +622,7 @@ pub fn plugin_list(
             continue;
         }
         // v0.3.0：仅 enabledPlugins==true 视为启用（absent / false 均未启用，installed_disabled）。
-        let enabled = enabled_map.get(pid) == Some(&Value::Bool(true));
+        let enabled = crate::settings::schema::is_plugin_enabled_in(Some(enabled_map), pid);
         if !enabled && !available {
             continue;
         }
@@ -602,6 +697,8 @@ fn redact_record_mcp_servers(records: &mut Value) {
 }
 
 /// plugin 详情：scope / installPath / version / commitSha / enabled / bundledMcpServers / installedAt。
+///
+/// 公开库入口不向宿主 stderr 写诊断（仅 `tracing::warn!`）。#326 复审。
 pub fn plugin_info(
     home: &Path,
     env: Option<&EnvMap>,
@@ -609,8 +706,50 @@ pub fn plugin_info(
     cwd: Option<&Path>,
     json_output: bool,
 ) -> i32 {
-    // v0.3.0：权威「已安装」= installedPlugins 意图（账本记录仅供详情展示）。
-    let intent = load_installed_plugins_intent(Some(home), env).account;
+    let (enabled_map, diagnostics) = enabled_plugins_with_diagnostics(cwd, env, None);
+    for line in &diagnostics {
+        tracing::warn!(diagnostic = %line, "plugin_info settings diagnostic");
+    }
+    plugin_info_with_enabled(home, env, plugin_id, &enabled_map, json_output)
+}
+
+/// flag-aware REPL [`plugin_info`]（#326）：flag 层参与 enabled 判定；诊断输出 stderr。
+pub(crate) fn plugin_info_with_settings(
+    home: &Path,
+    env: Option<&EnvMap>,
+    plugin_id: &str,
+    cwd: Option<&Path>,
+    flag_settings_path: Option<&Path>,
+    json_output: bool,
+) -> i32 {
+    let (enabled_map, diagnostics) = enabled_plugins_with_diagnostics(cwd, env, flag_settings_path);
+    for line in &diagnostics {
+        eprintln!("{line}");
+    }
+    plugin_info_with_enabled(home, env, plugin_id, &enabled_map, json_output)
+}
+
+/// 预解析 enabled 视图的详情渲染（CLI dispatch 复用同一次 settings 解析结果；诊断由 dispatch 单一呈现；
+/// #326 复审）。
+pub(crate) fn plugin_info_with_enabled(
+    home: &Path,
+    env: Option<&EnvMap>,
+    plugin_id: &str,
+    enabled_map: &Map<String, Value>,
+    json_output: bool,
+) -> i32 {
+    // v0.3.0：权威「已安装」= installedPlugins 意图（账本记录仅供详情展示）；strict 读失败返回结构化错误。
+    let intent = match load_installed_plugins_intent_strict(Some(home), env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            return plugin_err(
+                &format!("failed to read installed_plugins_intent.json strictly: {e}"),
+                json_output,
+                EXIT_USER_ERROR,
+                None,
+            )
+        }
+    };
     if !intent.installed_plugins.contains(plugin_id) {
         return plugin_err(
             &format!("plugin {plugin_id:?} not installed"),
@@ -619,9 +758,19 @@ pub fn plugin_info(
             None,
         );
     }
-    let records = installed_records(home, env, plugin_id);
+    let records = match installed_records_checked(home, env, plugin_id) {
+        Ok(records) => records,
+        Err(e) => {
+            return plugin_err(
+                &format!("failed to read installed_plugins.json strictly: {e}"),
+                json_output,
+                EXIT_USER_ERROR,
+                None,
+            )
+        }
+    };
     // v0.3.0：仅 enabledPlugins==true 视为启用（absent / false 均未启用）。
-    let enabled = enabled_plugins_view(cwd, env).get(plugin_id) == Some(&Value::Bool(true));
+    let enabled = crate::settings::schema::is_plugin_enabled_in(Some(enabled_map), plugin_id);
 
     if json_output {
         let mut records_json = serde_json::to_value(&records).unwrap_or(Value::Null);
@@ -664,9 +813,10 @@ pub fn plugin_info(
     EXIT_OK
 }
 
-/// #325 六次复审 🟡9：gc 严格预读（ledger + intent）——损坏状态返回用户错（已打印），不触发 loose
-/// recovery 的 `.corrupt` 备份/改名/空写。文件式 store 的 strict 读；CLI 一次性分发在迁移/registry 重建
-/// 之前先调用本函数，确保预读先于任何 loose 读取。
+/// #325 六次复审 🟡9 / #326 五轮：plugin 命令严格预读（ledger + intent + known）——损坏状态返回用户错
+/// （已打印），不触发 loose recovery 的 `.corrupt` 备份/改名/空写。文件式 store 的 strict 读；CLI 一次性
+/// 分发与 REPL `dispatch_plugin` 在迁移/registry 重建/handler 之前对所有 plugin 子命令调用本函数，
+/// 确保预读先于任何 loose 读取。
 pub(crate) fn plugin_gc_strict_preflight(
     home: &Path,
     env: Option<&EnvMap>,
@@ -1442,7 +1592,8 @@ mod tests {
             serde_json::to_string(&json!({ "enabledPlugins": { "figma@acme": false } })).unwrap(),
         )
         .unwrap();
-        let view = enabled_plugins_view(cwd, Some(&env));
+        let (view, _) =
+            crate::cli::commands::enabled_plugins_with_diagnostics(cwd, Some(&env), None);
         assert_eq!(view.get("figma@acme"), Some(&Value::Bool(false)));
     }
 
@@ -1808,5 +1959,90 @@ mod tests {
         );
         assert!(ext.join("keep").exists(), "不得清理外部树");
         assert!(registry.contains("audit:code-review"), "不得注销 SKILL");
+    }
+    /// #326 九/十轮 🟡6/🟡12：SDK 直接调用 plugin handler（enable/disable/list/info）遇 corrupt
+    /// ledger strict 失败（用户错）——文案明确指出 strict ledger 读失败而非 not installed；不改名
+    /// `.corrupt-*`、字节不变、零写入。
+    #[tokio::test]
+    async fn plugin_enable_disable_direct_call_corrupt_ledger_strict_326() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        let ledger = crate::settings::store::installed_plugins_path(Some(home), Some(&env));
+        let intent_path =
+            crate::settings::store::installed_plugins_intent_path(Some(home), Some(&env));
+        let intent_body = br#"{"version":1,"installedPlugins":["audit@acme"]}"#;
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        std::fs::write(&intent_path, intent_body).unwrap();
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&ledger, corrupt).unwrap();
+        let mut registry = SkillRegistry::new();
+        let assert_strict_ledger_message = |what: &str| {
+            let msg = last_plugin_error();
+            assert!(
+                msg.contains("failed to read installed_plugins.json strictly"),
+                "{what}: direct-call error must identify strict ledger read failure: {msg}"
+            );
+            assert!(
+                msg.contains("installed_plugins.json")
+                    && (msg.contains("corrupt") || msg.contains("I/O error")),
+                "{what}: error must carry corrupt ledger detail: {msg}"
+            );
+            assert!(
+                !msg.contains("not installed"),
+                "{what}: corrupt ledger must not be misreported as not installed: {msg}"
+            );
+        };
+
+        let code = plugin_enable_with_paths(
+            &mut registry,
+            home,
+            Some(&env),
+            "audit@acme",
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert_strict_ledger_message("enable");
+
+        let code = plugin_disable(
+            &mut registry,
+            home,
+            Some(&env),
+            "audit@acme",
+            &HashSet::new(),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert_strict_ledger_message("disable");
+
+        let code = plugin_list_with_enabled(home, Some(&env), &Map::new(), false, true);
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert_strict_ledger_message("list");
+
+        let code = plugin_info_with_enabled(home, Some(&env), "audit@acme", &Map::new(), true);
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert_strict_ledger_message("info");
+
+        assert_eq!(std::fs::read(&ledger).unwrap(), corrupt);
+        assert_eq!(std::fs::read(&intent_path).unwrap(), intent_body);
+        let names: Vec<String> = std::fs::read_dir(home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak") && !n.ends_with(".lock")),
+            "{names:?}"
+        );
     }
 }

@@ -26,11 +26,13 @@
 //!   2. [`TRUSTED_SCOPE_ONLY_FIELDS`]：审批门 **enable 方向**判据；出现在 **project** scope → 过滤 + 记错
 //!      （杜绝**不受信 scope 自我批准**，#143 / 协议 `mcp-approval-gate-alignment.md` §2.1）。
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
+use indexmap::IndexSet;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use url::Url;
 
 use smcp::utils::path_norm::{native_platform, normalize_path, PathPlatform};
@@ -309,6 +311,71 @@ pub fn is_valid_enabled_plugin_key(key: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// 拆分合法 `<plugin>@<marketplace>` key → `(plugin, marketplace)`；非法 → `None`。
+///
+/// #326：**严格治理 key 解析**单一权威（复用 [`is_valid_enabled_plugin_key`]）；skill/plugin/reconciler/
+/// installer/recovery/store 统一经此解析，避免各自 `split_once('@')` / `strip_suffix('@mp')` 漂移。
+/// 例外：marketplace migration 的 legacy 别名改写 / gc 清理手编非标准 pid key（#314）保持**宽松**
+/// 解析（不能因 key 非标准而漏清理/漏迁移），注释已显式区分。
+pub(crate) fn split_enabled_plugin_key(key: &str) -> Option<(&str, &str)> {
+    if !is_valid_enabled_plugin_key(key) {
+        return None;
+    }
+    key.split_once('@')
+}
+
+/// 非法 plugin id 的统一错误文案（installer / CLI handler / REPL 共用，#326）。
+pub(crate) fn invalid_plugin_id_message(plugin_id: &str) -> String {
+    format!(
+        "invalid plugin id {plugin_id:?} (expect '<plugin>@<marketplace>', strict kebab, each ≤64)"
+    )
+}
+
+/// 合并 `enabledPlugins` map 是否显式启用某合法 plugin id（absent / false / 非法 key → false）。
+pub(crate) fn is_plugin_enabled_in(
+    enabled_plugins: Option<&Map<String, Value>>,
+    plugin_id: &str,
+) -> bool {
+    split_enabled_plugin_key(plugin_id).is_some()
+        && enabled_plugins
+            .and_then(|map| map.get(plugin_id))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+/// 某 marketplace 下 `enabledPlugins == true` 的 plugin 名集（合法 key + 归属校验）。
+pub(crate) fn enabled_plugin_names_for_marketplace(
+    marketplace: &str,
+    enabled_plugins: Option<&Map<String, Value>>,
+) -> HashSet<String> {
+    let Some(map) = enabled_plugins else {
+        return HashSet::new();
+    };
+    map.iter()
+        .filter(|(_, value)| matches!(value, Value::Bool(true)))
+        .filter_map(|(key, _)| split_enabled_plugin_key(key))
+        .filter(|(_, mp)| *mp == marketplace)
+        .map(|(plugin, _)| plugin.to_string())
+        .collect()
+}
+
+/// 某 marketplace 下 `installedPlugins` 意图 ∧ `enabledPlugins == true` 的 plugin 名集。
+pub(crate) fn installed_enabled_plugin_names_for_marketplace(
+    marketplace: &str,
+    installed: &IndexSet<String>,
+    enabled_plugins: Option<&Map<String, Value>>,
+) -> HashSet<String> {
+    let Some(map) = enabled_plugins else {
+        return HashSet::new();
+    };
+    installed
+        .iter()
+        .filter(|pid| split_enabled_plugin_key(pid).is_some_and(|(_, mp)| mp == marketplace))
+        .filter(|pid| map.get(pid.as_str()).and_then(Value::as_bool) == Some(true))
+        .filter_map(|pid| split_enabled_plugin_key(pid).map(|(plugin, _)| plugin.to_string()))
+        .collect()
 }
 
 /// git url 形态是否合规（scp-like 或 ssh/git/http(s)/file scheme）/ Whether a git url is well-formed.
@@ -927,6 +994,111 @@ mod tests {
         for (key, ok) in cases {
             assert_eq!(is_valid_enabled_plugin_key(key), ok, "plugin key: {key:?}");
         }
+    }
+
+    #[test]
+    fn test_enabled_plugin_key_helpers_and_intersections_326() {
+        // 非法 key 表驱动：helper 一律拒绝（split None / 不启用 / 不归属）。
+        let too_long_plugin = format!("{}@mp", "a".repeat(65));
+        let too_long_mp = format!("alpha@{}", "m".repeat(65));
+        for invalid in [
+            "foo",
+            "foo@",
+            "@mp",
+            "Bad_Name@mp",
+            "a@b@c",
+            "foo@Bad",
+            "",
+            too_long_plugin.as_str(),
+            too_long_mp.as_str(),
+        ] {
+            assert!(
+                split_enabled_plugin_key(invalid).is_none(),
+                "invalid key: {invalid:?}"
+            );
+            assert!(!is_plugin_enabled_in(
+                Some(&Map::from_iter([(invalid.to_string(), Value::Bool(true))])),
+                invalid
+            ));
+        }
+        assert_eq!(
+            split_enabled_plugin_key("frontend-design@my-team-skills"),
+            Some(("frontend-design", "my-team-skills"))
+        );
+
+        // 非 bool（"true"/1/null）、显式 false、absent 一律未启用；仅严格 bool true 视为启用。
+        let enabled = Map::from_iter([
+            ("a@mp-a".to_string(), Value::Bool(true)),
+            ("b@mp-a".to_string(), Value::Bool(false)),
+            ("c@mp-a".to_string(), Value::String("true".to_string())),
+            ("d@mp-a".to_string(), Value::from(1)),
+            ("e@mp-a".to_string(), Value::Null),
+            ("f@mp-b".to_string(), Value::Bool(true)),
+            ("g@mp-a".to_string(), Value::Bool(true)),
+            ("Bad_Name@mp-a".to_string(), Value::Bool(true)),
+        ]);
+        assert!(is_plugin_enabled_in(Some(&enabled), "a@mp-a"));
+        for not_enabled in [
+            "b@mp-a",
+            "c@mp-a",
+            "d@mp-a",
+            "e@mp-a",
+            "absent@mp-a",
+            "Bad_Name@mp-a",
+            "nope",
+        ] {
+            assert!(
+                !is_plugin_enabled_in(Some(&enabled), not_enabled),
+                "must not be enabled: {not_enabled:?}"
+            );
+        }
+        assert!(!is_plugin_enabled_in(None, "a@mp-a"));
+
+        assert_eq!(
+            enabled_plugin_names_for_marketplace("mp-a", Some(&enabled)),
+            HashSet::from(["a".to_string(), "g".to_string()])
+        );
+        assert!(enabled_plugin_names_for_marketplace("mp-a", None).is_empty());
+
+        // installed ∧ enabled 交集（保留 installed 合法 key 归属，非法/未启用/absent 排除）。
+        let installed: IndexSet<String> = [
+            "alpha@mp-a",
+            "beta@mp-a",
+            "gamma@mp-b",
+            "alpha@mp-b",
+            "delta@mp-a",
+            "Bad_Name@mp-a",
+            "no-at",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let enabled2 = Map::from_iter([
+            ("alpha@mp-a".to_string(), Value::Bool(true)),
+            ("beta@mp-a".to_string(), Value::Bool(false)),
+            ("gamma@mp-b".to_string(), Value::Bool(true)),
+            ("alpha@mp-b".to_string(), Value::Bool(true)),
+            ("delta@mp-a".to_string(), Value::Bool(true)),
+            ("Bad_Name@mp-a".to_string(), Value::Bool(true)),
+            ("orphan@mp-a".to_string(), Value::Bool(true)),
+        ]);
+        assert_eq!(
+            installed_enabled_plugin_names_for_marketplace("mp-a", &installed, Some(&enabled2)),
+            HashSet::from(["alpha".to_string(), "delta".to_string()])
+        );
+        assert_eq!(
+            installed_enabled_plugin_names_for_marketplace("mp-b", &installed, Some(&enabled2)),
+            HashSet::from(["alpha".to_string(), "gamma".to_string()])
+        );
+        assert!(installed_enabled_plugin_names_for_marketplace(
+            "mp-c",
+            &installed,
+            Some(&enabled2)
+        )
+        .is_empty());
+        assert!(
+            installed_enabled_plugin_names_for_marketplace("mp-a", &installed, None).is_empty()
+        );
     }
 
     #[test]

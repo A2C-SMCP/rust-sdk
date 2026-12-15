@@ -84,9 +84,10 @@ use crate::skills::sources::{
     compare_marketplace_sources, marketplace_clone_url, MarketplaceSourceRelation,
 };
 use crate::skills::staging::{
-    dir_resolves_within, external_plugin_dir, git_head_sha, git_remote_origin, is_git_repo_root,
-    path_walk_within_root, read_manifest_at_head, refresh_marketplace_clone, same_source_url,
-    stage_marketplace_skills_checked, validate_manifest_plugins_array,
+    dir_resolves_within, external_plugin_dir, format_manifest_advisory, git_head_sha,
+    git_remote_origin, is_git_repo_root, path_walk_within_root, read_manifest_at_head,
+    refresh_marketplace_clone, same_source_url, stage_marketplace_skills_checked,
+    validate_manifest_plugins_array, validate_marketplace_clone_offline_reuse,
     validate_marketplace_manifest_for_offline_reuse, KnownMarketplaceRecorder,
     MarketplaceStageOptions, MarketplaceStageOutcome, PathWalkError, DEFAULT_GIT_TIMEOUT,
     EXTERNAL_PLUGINS_NS,
@@ -463,22 +464,15 @@ pub(crate) fn intent_reference_ids(
 /// 某 marketplace 下**启用**（`true`）的 plugin 名集合 / Enabled (`true`) plugin names for a marketplace。
 ///
 /// `enabledPlugins` key 形如 `<plugin>@<mp>`；返回去掉 `@<mp>` 后缀的 `<plugin>` 集合，作
-/// [`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills) 的 plugin_filter（缺启用项 → 空集 → 仅 clone catalog、不注册 SKILL）。
+/// [`stage_marketplace_skills`](crate::skills::staging::stage_marketplace_skills) 的 plugin_filter（缺启用项
+/// → 空集：reconciler 仍调用 stage → 仅 clone catalog、不注册 SKILL；CLI `rebuild_registry` 对空集
+/// marketplace 直接跳过不 clone，两者按调用方语义区分）。
 fn enabled_plugin_names_for(marketplace: &str, declared: &Map<String, Value>) -> HashSet<String> {
-    let Some(Value::Object(raw)) = declared.get("enabledPlugins") else {
-        return HashSet::new();
+    let enabled = match declared.get("enabledPlugins") {
+        Some(Value::Object(map)) => Some(map),
+        _ => None,
     };
-    let suffix = format!("@{marketplace}");
-    let mut names: HashSet<String> = HashSet::new();
-    for (key, enabled) in raw {
-        if matches!(enabled, Value::Bool(true))
-            && is_valid_enabled_plugin_key(key)
-            && key.ends_with(&suffix)
-        {
-            names.insert(key[..key.len() - suffix.len()].to_string());
-        }
-    }
-    names
+    crate::settings::schema::enabled_plugin_names_for_marketplace(marketplace, enabled)
 }
 
 // ===========================================================================
@@ -700,7 +694,7 @@ pub(crate) fn remove_plugin_install_path(
 /// `plugin` 给定时再按 `<plugin>:` 前缀过滤）。**含孤儿**：installed_disabled plugin 的 SKILL 在 Registry
 /// 中保留为 orphan（不投影但占名），prune / gc（显式删除入口）时必须一并注销，否则同名跨源守卫会阻止换源。
 /// **§5.14 同名不同源拒绝路径 MUST NOT 调用本函数**——旧注册的 SKILL（含孤儿）必须保持可用。
-fn unregister_marketplace_skills(
+pub(crate) fn unregister_marketplace_skills(
     registry: &mut SkillRegistry,
     marketplace: &str,
     plugin: Option<&str>,
@@ -1511,7 +1505,16 @@ pub async fn reconcile(
             // #325：离线复用先按 refresh 同一策略校验清单（name 策略 + `plugins` 数组结构），
             // 非法（损坏/缺 name/非法 name/plugins 非数组/有 baseline 时改名）归 `failed`（validation）。
             let baseline = baseline_snapshot.as_deref();
-            match validate_marketplace_manifest_for_offline_reuse(name, baseline, &clone_dir, home)
+            match validate_marketplace_clone_offline_reuse(
+                name,
+                baseline,
+                &source_for_stage,
+                &clone_dir,
+                home,
+                timeout,
+                options.env,
+            )
+            .await
             {
                 Ok(decision) => {
                     offline_applied_baseline = Some(decision.applied_baseline.clone());
@@ -1527,6 +1530,7 @@ pub async fn reconcile(
                             timeout: Some(timeout),
                             env: options.env,
                             recorder,
+                            offline: true,
                         },
                     )
                     .await;
@@ -1536,10 +1540,12 @@ pub async fn reconcile(
                         Some((staged.commit_sha.clone(), staged.manifest_digest.clone()));
                     MarketplaceStageOutcome {
                         registered: staged.registered,
+                        failed_plugins: staged.failed_plugins,
                         changed: false,
                         failure: staged.failure,
                         failure_class: staged.failure_class,
                         advisory: decision.advisory,
+                        applied_baseline: decision.applied_baseline,
                         commit_sha: staged.commit_sha,
                     }
                 }
@@ -1556,11 +1562,16 @@ pub async fn reconcile(
                 }
             }
         };
-        if let Some((kind, message)) = &outcome.advisory {
+        if let Some(line) = format_manifest_advisory(
+            "reconcile",
+            name,
+            &outcome.advisory,
+            outcome.applied_baseline.as_deref(),
+        ) {
             tracing::warn!(
                 marketplace = %name,
-                advisory = ?kind,
-                message = %message,
+                applied_baseline = ?outcome.applied_baseline,
+                advisory = %line,
                 "reconcile: legacy manifest-name advisory"
             );
         }
@@ -2058,7 +2069,9 @@ pub async fn gc_plugins(
         let Some(records) = installed.plugins.get(pid) else {
             continue;
         };
-        // pid = "<plugin>@<mp>"；无 '@' → marketplace 空（无法识别独占 clone，installPath 保守保留）。
+        // pid = "<plugin>@<mp>"；GC 清理用**宽松**解析（#314：保留手编非标准 pid key 的清理能力）——
+        // 无 '@' / 非法 key → marketplace 空（无法识别独占 clone，installPath 保守保留）。严格治理 key
+        // 解析统一走 `settings::schema::split_enabled_plugin_key`。
         let (plugin, marketplace) = pid.split_once('@').unwrap_or((pid.as_str(), ""));
         // 停摘自足：依赖名单在账本记录移除**之前**取得，且仅依赖账本自身字段——与 installPath 树是否删除无关
         // （#271 后共享 catalog 内的树不再被本函数删除）。
@@ -8268,5 +8281,78 @@ mod tests {
             .load_known_marketplaces()
             .marketplaces
             .contains_key("acme"));
+    }
+
+    /// #326 六轮：离线复用统一校验含 git 根；缺 manifest（legacy baseline=None）与非 git catalog 均
+    /// fail-closed（不注册/不写账本、不半恢复）。
+    #[tokio::test]
+    async fn reconcile_offline_rejects_missing_manifest_legacy_and_non_git_catalog_326() {
+        for (case, baseline, remove_git, remove_manifest) in [
+            ("missing-manifest-legacy", None, false, true),
+            ("non-git-catalog", Some("acme"), true, false),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let repo = make_marketplace_repo(tmp.path(), "review code");
+            let home = tmp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let url = format!("file://{}", repo.display());
+            let clone_dir = clone_catalog(&home, &url, "acme");
+            if remove_git {
+                std::fs::remove_dir_all(clone_dir.join(".git")).unwrap();
+            }
+            if remove_manifest {
+                std::fs::remove_file(clone_dir.join(".tfrobot-plugin/marketplace.json")).unwrap();
+            }
+            let store = MemStore::default();
+            store.record_with_baseline(
+                KnownMarketplaceRecord {
+                    name: "acme",
+                    source: &serde_json::json!({"type": "git", "url": url}),
+                    install_location: &clone_dir,
+                    commit_sha: None,
+                    auto_update: false,
+                    changed: false,
+                },
+                baseline,
+            );
+            let d = declared(serde_json::json!({
+                "extraKnownMarketplaces": {"acme": {"source": {"type": "git", "url": url}}},
+                "enabledPlugins": {"audit@acme": true}
+            }));
+            let mut reg = SkillRegistry::new();
+            // #326 九轮 🟡10：该用例与其它 offline 拒绝用例共享 tracing callsite；即使不读日志也必须挂
+            // capture_subscriber（callsite interest 全局缓存，避免并行下其它用例偶发捕获为空）。
+            let (_logs, subscriber) = capture_subscriber();
+            let report = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default())
+                .with_subscriber(subscriber)
+                .await;
+            assert_eq!(
+                report.failed,
+                vec!["acme".to_string()],
+                "{case}: {report:?}"
+            );
+            assert!(
+                report.up_to_date.is_empty()
+                    && report.updated.is_empty()
+                    && report.registered_skills.is_empty(),
+                "{case}: {report:?}"
+            );
+            assert!(!reg.contains("audit:code-review"), "{case}");
+            assert_eq!(
+                *store.known_update_calls.lock().unwrap(),
+                0,
+                "{case}: 失败不得写账本"
+            );
+            assert_eq!(
+                store
+                    .load_known_marketplaces()
+                    .marketplaces
+                    .get("acme")
+                    .and_then(|e| e.manifest_name_baseline.clone())
+                    .as_deref(),
+                baseline,
+                "{case}: baseline 不变"
+            );
+        }
     }
 }

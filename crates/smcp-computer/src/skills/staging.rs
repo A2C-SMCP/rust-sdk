@@ -1028,6 +1028,15 @@ pub(crate) async fn git_remote_origin(
         );
         return None;
     }
+    git_remote_origin_at_verified_root(clone_dir, timeout, env).await
+}
+
+/// 读取已验证为 git 仓库根的目录 origin（不再重复 `rev-parse --show-toplevel`）。
+async fn git_remote_origin_at_verified_root(
+    clone_dir: &Path,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Option<String> {
     let dir = clone_dir.to_string_lossy().into_owned();
     run_git(&["-C", &dir, "remote", "get-url", "origin"], timeout, env)
         .await
@@ -1522,6 +1531,7 @@ pub(crate) async fn locate_plugin_root(
         timeout,
         env,
         &mut tx,
+        true,
     )
     .await;
     match &result {
@@ -1598,6 +1608,7 @@ pub(crate) async fn locate_plugin_root_tx(
     timeout: Duration,
     env: Option<&EnvMap>,
     tx: &mut ExternalPluginTx,
+    allow_network_clone: bool,
 ) -> Result<(PathBuf, Option<String>), SkillStagingError> {
     // #325 五次复审 🔴4：catalog 路径先过共享边界守卫（catalog 自身/中间段 symlink/逃逸 → fail-closed，
     // 在任何读清单/plugin root 之前）。
@@ -1662,6 +1673,11 @@ pub(crate) async fn locate_plugin_root_tx(
                 .await
             {
                 Some(head) => Some(head),
+                None if !allow_network_clone => {
+                    return Err(SkillStagingError::new(
+                        "external plugin tree missing or unusable; offline mode does not clone",
+                    ));
+                }
                 None => {
                     // #325 七次复审 🔴1：外部树替换纳入事务——先把旧目录移入 guarded 备份（不存在则记新建），
                     // 全部 plugin 成功后由外层 commit 丢弃备份；失败由调用方 rollback 还原/删除。
@@ -1752,6 +1768,7 @@ async fn stage_one_plugin(
     timeout: Duration,
     env: Option<&EnvMap>,
     tx: &mut ExternalPluginTx,
+    offline: bool,
 ) -> Result<Vec<String>, SkillStagingError> {
     let (plugin_root, version_fallback) = locate_plugin_root_tx(
         marketplace,
@@ -1765,6 +1782,7 @@ async fn stage_one_plugin(
         timeout,
         env,
         tx,
+        !offline,
     )
     .await?;
     let plugin_manifest = read_plugin_metadata_checked(&plugin_root).map_err(|e| {
@@ -1896,6 +1914,9 @@ pub struct MarketplaceStageOptions<'a> {
     pub env: Option<&'a EnvMap>,
     /// `known_marketplaces.json` 记录器（`None` → 跳过记录，#67 注入）/ store recorder。
     pub recorder: Option<&'a dyn KnownMarketplaceRecorder>,
+    /// `true` → 严格离线复用：缺失/不可用的外部 Git plugin 树不得 clone（逐 plugin 降级），仅本地树可复用。
+    /// #326 七轮 🟡8：rebuild/recovery/reconcile 离线分支必须置 true；默认 false（显式 refresh/install 在线路径）。
+    pub offline: bool,
 }
 
 /// clone/refresh **单个** marketplace 并物化其 plugin SKILL → 注册进 Registry / Stage one marketplace's SKILLs。
@@ -1905,11 +1926,13 @@ pub struct MarketplaceStageOptions<'a> {
 /// 非数组时返回 `failure: Some(...)` 且不写 recorder/账本，管理调用方（recovery / install / enable /
 /// reconcile）fail-closed 使用该结果。
 ///
-/// # ⚠️ 低层原语（#267 审查 🟡6 / #325 强制守卫）
-/// `refresh = true` 时本函数走**原地 `git pull`**，**不**执行 §5.14 来料清单名预校验。管理入口
-/// （`marketplace refresh` / `reconcile` / `install_plugin{refresh:true}`）MUST NOT 直接以
-/// `refresh=true` 调用本函数——它们必须经 `refresh_marketplace_working_copy` / `refresh_marketplace_clone`
-/// 的守卫路径（fetch → 清单校验 → ff / staged swap）。
+/// # ⚠️ 低层原语（#267 审查 🟡6 / #325 强制守卫 / #326 六轮）
+/// `refresh = true` 时本函数走**原地 `git pull`**，**不**执行 §5.14 来料清单名预校验；clone 缺失时亦走
+/// 低层 `git_clone_marketplace`（**不**做 baseline/§5.14 清单身份预校验，也没有 known baseline 参数）。
+/// 管理入口（rebuild / recovery / `marketplace add/refresh` / `reconcile` / install/enable ensure）MUST NOT
+/// 直接依赖本函数做身份校验——它们必须经 `refresh_marketplace_clone` / `refresh_marketplace_working_copy` /
+/// `stage_marketplace_offline_or_clone_guarded` / 共享 installer ensure 的守卫路径（fetch → 清单校验 →
+/// ff / staged swap 或离线校验）。
 ///
 /// #325 起守卫**强制**：clone 已存在且 `refresh=true` 时本函数直接拒绝执行（ERROR + 返回空，不 pull、
 /// 不写账本）。clone 缺失时 `refresh=true` 仍正常 clone（无既有内容可绕过）。crate 内测试夹具如需
@@ -1924,7 +1947,8 @@ pub async fn stage_marketplace_skills(
     // #325 七次复审 🟡13：失败（守卫/清单/结构）必须回滚 staging 前 registry 快照并返回空——不得把
     // failure 前已部分注册的 SKILL 留在 registry（rebuild_registry 等公开调用方据此 fail-closed）。
     let snapshot = registry.clone();
-    let result = stage_marketplace_skills_inner(name, source, registry, home, options, false).await;
+    let result =
+        stage_marketplace_skills_inner(name, source, registry, home, options, false, true).await;
     if result.failure.is_some() {
         *registry = snapshot;
         Vec::new()
@@ -1942,6 +1966,8 @@ pub async fn stage_marketplace_skills(
 pub(crate) struct MarketplaceStageResult {
     /// 本次成功注册 / 刷新的 SKILL 名列表。
     pub registered: Vec<String>,
+    /// #326 十二轮 🟡5：per-plugin 降级跳过/失败但未升级整体失败的 plugin 名（供 recovery 不误报 restored）。
+    pub failed_plugins: Vec<String>,
     /// 守卫/预检失败（`Some` = 必须 fail-closed；`None` = 成功或仅 plugin 级降级跳过）。
     pub failure: Option<MarketplaceStageError>,
     /// 失败细分类（#325 七次复审 🟡15；供 refresh 独立诊断码；不改变公开错误变体）。
@@ -1969,6 +1995,7 @@ fn stage_failure_class(
 ) -> MarketplaceStageResult {
     MarketplaceStageResult {
         registered: Vec::new(),
+        failed_plugins: Vec::new(),
         failure: Some(failure),
         failure_class,
         commit_sha: None,
@@ -1984,7 +2011,18 @@ pub(crate) async fn stage_marketplace_skills_checked(
     home: &Path,
     options: MarketplaceStageOptions<'_>,
 ) -> MarketplaceStageResult {
-    stage_marketplace_skills_inner(name, source, registry, home, options, false).await
+    stage_marketplace_skills_inner(name, source, registry, home, options, false, true).await
+}
+
+/// 离线 no-clone 结构化 stage：缺失 catalog clone 时返回结构化失败，绝不 clone（#326 十二轮 🟡6）。
+pub(crate) async fn stage_marketplace_skills_checked_no_clone(
+    name: &str,
+    source: &Value,
+    registry: &mut SkillRegistry,
+    home: &Path,
+    options: MarketplaceStageOptions<'_>,
+) -> MarketplaceStageResult {
+    stage_marketplace_skills_inner(name, source, registry, home, options, false, false).await
 }
 
 /// #325（crate 内部/测试夹具）：显式允许低层 `refresh=true` 的原地 `git pull`（绕过 §5.14 来料校验）。
@@ -1998,7 +2036,7 @@ pub(crate) async fn stage_marketplace_skills_unguarded(
     home: &Path,
     options: MarketplaceStageOptions<'_>,
 ) -> Vec<String> {
-    stage_marketplace_skills_inner(name, source, registry, home, options, true)
+    stage_marketplace_skills_inner(name, source, registry, home, options, true, true)
         .await
         .registered
 }
@@ -2010,6 +2048,7 @@ async fn stage_marketplace_skills_inner(
     home: &Path,
     options: MarketplaceStageOptions<'_>,
     allow_unguarded_refresh: bool,
+    allow_clone_missing: bool,
 ) -> MarketplaceStageResult {
     let timeout = options.timeout.unwrap_or(DEFAULT_GIT_TIMEOUT);
     let env = options.env;
@@ -2061,9 +2100,17 @@ async fn stage_marketplace_skills_inner(
         } else {
             Ok(())
         }
-    } else {
+    } else if allow_clone_missing {
         changed = true;
         git_clone_marketplace(&url, &clone_dir, home, timeout, env).await
+    } else {
+        tracing::error!(
+            marketplace = name,
+            "stage_marketplace_skills: offline/no-clone mode refusing clone for missing clone"
+        );
+        return stage_failure(MarketplaceStageError::CloneFailed {
+            marketplace: name.to_string(),
+        });
     };
     if let Err(e) = clone_result {
         tracing::error!(marketplace = name, error = %e, "clone/refresh failed, skipped");
@@ -2092,7 +2139,7 @@ async fn stage_marketplace_skills_inner(
     }
     let manifest_digest = manifest_digest(&manifest);
 
-    let (registered, failure) = stage_plugins_from_manifest(
+    let (registered, failed_plugins, failure) = stage_plugins_from_manifest(
         name,
         &manifest,
         &clone_dir,
@@ -2103,6 +2150,7 @@ async fn stage_marketplace_skills_inner(
         options.refresh,
         timeout,
         env,
+        options.offline,
     )
     .await;
     // #325 五次复审 🟡7：守卫/清单失败不写账本记录（fail-closed）；仅健康 stage 记录。
@@ -2120,6 +2168,7 @@ async fn stage_marketplace_skills_inner(
     }
     MarketplaceStageResult {
         registered,
+        failed_plugins,
         failure,
         failure_class: None,
         commit_sha,
@@ -2140,15 +2189,21 @@ async fn stage_plugins_from_manifest(
     refresh: bool,
     timeout: Duration,
     env: Option<&EnvMap>,
-) -> (Vec<String>, Option<MarketplaceStageError>) {
+    offline: bool,
+) -> (Vec<String>, Vec<String>, Option<MarketplaceStageError>) {
     let mut registered: Vec<String> = Vec::new();
+    let mut failed_plugins: Vec<String> = Vec::new();
     let Some(plugins) = manifest_plugins_array(manifest) else {
         tracing::error!(
             marketplace = name,
             "manifest 'plugins' is not an array, skipped"
         );
         // #325 六次复审 🟡7：结构非法 → ManifestUnreadable（fail-closed）。
-        return (registered, Some(MarketplaceStageError::ManifestUnreadable));
+        return (
+            registered,
+            failed_plugins,
+            Some(MarketplaceStageError::ManifestUnreadable),
+        );
     };
 
     let plugin_root_base = resolve_plugin_root_base(manifest);
@@ -2186,6 +2241,7 @@ async fn stage_plugins_from_manifest(
             timeout,
             env,
             &mut tx,
+            offline,
         )
         .await
         {
@@ -2202,8 +2258,10 @@ async fn stage_plugins_from_manifest(
                     if let Err(rb2) = tx.rollback() {
                         tracing::error!(marketplace = name, error = %rb2, "external plugin tree rollback also failed");
                     }
+                    failed_plugins.push(plugin_name.clone());
                     return (
                         registered,
+                        failed_plugins,
                         Some(MarketplaceStageError::WorkDirIo {
                             marketplace: name.to_string(),
                         }),
@@ -2222,19 +2280,23 @@ async fn stage_plugins_from_manifest(
                             "external plugin tree rollback failed after guard failure"
                         );
                     }
+                    failed_plugins.push(plugin_name.clone());
                     return (
                         registered,
+                        failed_plugins,
                         Some(MarketplaceStageError::WorkDirIo {
                             marketplace: name.to_string(),
                         }),
                     );
                 }
+                // #326 十二轮 🟡5：per-plugin 降级失败记录 plugin 名，供 recovery 不计入 restored_plugins。
+                failed_plugins.push(plugin_name);
             }
         }
     }
-    // 全部 plugin 成功（含 per-plugin 降级跳过）：提交外部树事务，丢弃旧树备份。
+    // 全部 plugin 处理完毕（含 per-plugin 降级跳过）：提交外部树事务，丢弃旧树备份。
     tx.commit();
-    (registered, None)
+    (registered, failed_plugins, None)
 }
 
 // ===========================================================================
@@ -2257,6 +2319,11 @@ pub enum MarketplaceStageError {
     /// 工作目录 rename / swap 失败。
     #[error("marketplace work-dir operation failed for {marketplace:?}")]
     WorkDirIo { marketplace: String },
+    /// 既有 marketplace 目录存在但无法证明为匹配 source 的托管 git clone（fail-closed 保留用户内容）。
+    #[error(
+        "existing directory for marketplace {marketplace:?} is not a managed git clone for the requested source; refusing to replace (preserve user content)"
+    )]
+    SwapTargetUnmanaged { marketplace: String },
     /// 清单缺失、不可读或结构非法（如 `plugins` 非数组）。
     #[error("marketplace manifest is missing or unreadable")]
     ManifestUnreadable,
@@ -2311,6 +2378,8 @@ impl MarketplaceStageError {
 pub(crate) struct MarketplaceStageOutcome {
     /// 本次成功注册 / 刷新的 SKILL 名。
     pub registered: Vec<String>,
+    /// #326 十二轮 🟡5：per-plugin 失败但未升级整体失败的 plugin 名。
+    pub failed_plugins: Vec<String>,
     /// 本次是否实际提交了新内容（clone / pull / swap）。
     pub changed: bool,
     /// `Some` = 未提交任何内容，旧 clone / 旧能力不变。
@@ -2319,6 +2388,8 @@ pub(crate) struct MarketplaceStageOutcome {
     pub failure_class: Option<MarketplaceFailureClass>,
     /// 成功路径的 legacy advisory（类别 + 已可安全展示的文案）。
     pub advisory: Option<(ManifestAdvisory, String)>,
+    /// 本次校验/物化绑定的清单名 baseline（`None` = 不写/保留既有；供调用方决定是否 pin）/#326。
+    pub applied_baseline: Option<String>,
     /// 本次校验/物化绑定的 commit sha（ff=validated sha / swap=after_sha / 同 commit=当前 HEAD；
     /// 供 rebind 落账前重验「当前 HEAD 仍是本次提交的 commit」，拒绝并发 HEAD 前进）。
     pub commit_sha: Option<String>,
@@ -2360,13 +2431,16 @@ pub(crate) enum MarketplaceFailureClass {
     ManifestPathUnsafe,
     /// manifest `plugins` 缺失/非数组（结构非法）。
     ManifestStructureInvalid,
+    /// #326 十轮 🟡9：既有 clone 的 untracked 文件保全冲突/复制失败——可恢复的降级错误（旧 catalog 仍可用），
+    /// 不等同于目录守卫拒绝（`SwapTargetUnmanaged` / 真路径守卫 `WorkDirIo`）。
+    UntrackedPreservationFailed,
 }
 
 /// 内部携带失败细分类的 stage 错误（不改变公开 [`MarketplaceStageError`] 变体）。
 #[derive(Debug)]
-struct ClassifiedStageError {
-    error: MarketplaceStageError,
-    class: Option<MarketplaceFailureClass>,
+pub(crate) struct ClassifiedStageError {
+    pub(crate) error: MarketplaceStageError,
+    pub(crate) class: Option<MarketplaceFailureClass>,
 }
 
 impl ClassifiedStageError {
@@ -2563,12 +2637,13 @@ pub(crate) fn require_manifest_plugins_array(
     validate_manifest_plugins_array(manifest).map_err(|_| MarketplaceStageError::ManifestUnreadable)
 }
 
-/// #325：离线复用既有 clone 前的清单校验（与 refresh 路径同一策略）。
+/// #325：离线复用既有 clone 前的清单校验（与 refresh 路径同一策略，但**清单文件缺失一律 fail**）。
 ///
 /// 复用 [`apply_manifest_policy`]（结构校验 `plugins` 数组 + baseline 语义；legacy `baseline = None`
 /// 接受 name 缺失/非法/改名并返回 advisory），返回完整 [`PolicyDecision`]（含 `applied_baseline`，
-/// 供 reconciler 持久化 legacy 观测基线）；清单缺失/损坏一律 `ManifestUnreadable`（离线复用没有上游
-/// 来料可自愈，不得报健康）。
+/// 供 reconciler 持久化 legacy 观测基线）。**`ManifestLoad::Missing`（清单文件缺失）无论 baseline 是否为
+/// None 均视为 `ManifestUnreadable`**（离线复用没有上游来料可自愈，不得报健康；ensure 可随后走 guarded
+/// staged-swap 修复，其他离线复用入口 fail-closed）。路径不安全/内容损坏同样拒绝。
 pub(crate) fn validate_marketplace_manifest_for_offline_reuse(
     registered: &str,
     baseline: Option<&str>,
@@ -2587,7 +2662,154 @@ pub(crate) fn validate_marketplace_manifest_for_offline_reuse(
         });
     }
     let load = ManifestLoad::from_disk(clone_dir);
+    if matches!(load, ManifestLoad::Missing) {
+        tracing::error!(
+            marketplace = %untrusted_name_for_display(registered),
+            "offline marketplace clone is missing manifest; refusing reuse"
+        );
+        return Err(MarketplaceStageError::ManifestUnreadable);
+    }
     apply_manifest_policy(registered, baseline, &load).map_err(|ce| ce.error)
+}
+
+/// 统一离线复用校验（#326 六轮/十轮/十一轮）：清单/baseline 校验 + 共享 existing-clone 身份校验
+/// （路径 + git 仓库根 + origin 同源 + gitfile 策略：非破坏性复用允许合法 worktree gitfile，拒绝 `.git` symlink）。
+///
+/// 身份校验单次探测 git 根 + origin（避免重复 root 探针）；离线非 git 目录映射 `WorkDirIo`。
+/// reconciler / materialize_plugin(离线账本重建) / staging helper / ensure 共用，避免「phase1 复用校验通过但
+/// phase1.5/2 因非 git catalog 或异源仓半恢复」的口径漂移。失败 fail-closed，零读写。
+pub(crate) async fn validate_marketplace_clone_offline_reuse(
+    registered: &str,
+    baseline: Option<&str>,
+    source: &Value,
+    clone_dir: &Path,
+    home: &Path,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Result<PolicyDecision, MarketplaceStageError> {
+    let decision =
+        validate_marketplace_manifest_for_offline_reuse(registered, baseline, clone_dir, home)?;
+    match inspect_existing_git_clone_target(clone_dir, registered, source, timeout, env, true)
+        .await?
+    {
+        ExistingCloneProbe::Managed => Ok(decision),
+        ExistingCloneProbe::Missing | ExistingCloneProbe::NotGit { .. } => {
+            tracing::error!(
+                marketplace = %untrusted_name_for_display(registered),
+                "offline marketplace clone is not a git repository root; refusing reuse"
+            );
+            Err(MarketplaceStageError::WorkDirIo {
+                marketplace: registered.to_string(),
+            })
+        }
+    }
+}
+
+/// 非破坏性复用探测（#326 十一轮 🟡5/🟢9）：区分可复用 / 不存在或空非 git 目录（可 fallback clone）/
+/// 终态拒绝。`ManifestNameChanged/Missing/Invalid/Unreadable`、`WorkDirIo`、`SwapTargetUnmanaged`
+/// 均作为终态错误直接上抛；仅缺失目录 / 空非 git 目录返回 `Ok(None)`。
+pub(crate) async fn probe_existing_clone_for_offline_reuse(
+    registered: &str,
+    baseline: Option<&str>,
+    source: &Value,
+    clone_dir: &Path,
+    home: &Path,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Result<Option<PolicyDecision>, MarketplaceStageError> {
+    if !dir_resolves_within(clone_dir, home) {
+        tracing::error!(
+            marketplace = %untrusted_name_for_display(registered),
+            "add reuse probe: clone path escapes SKILL Home or is symlink; refusing"
+        );
+        return Err(MarketplaceStageError::WorkDirIo {
+            marketplace: registered.to_string(),
+        });
+    }
+    let meta = match std::fs::symlink_metadata(clone_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(MarketplaceStageError::WorkDirIo {
+                marketplace: registered.to_string(),
+            })
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(MarketplaceStageError::WorkDirIo {
+            marketplace: registered.to_string(),
+        });
+    }
+    let non_empty = std::fs::read_dir(clone_dir)
+        .map(|mut rd| rd.next().is_some())
+        .unwrap_or(true);
+    if !non_empty {
+        return Ok(None);
+    }
+    // #326 十二轮 🟡9：先做廉价清单校验，再跑 git root/origin 探测；清单损坏/改名候选零 git 子进程。
+    // 仅既无 `.git` 条目又无清单文件的普通目录直接归 unmanaged（不读盘、不触 git）；其余任何候选
+    // （含无 `.git` 的损坏清单目录）都先按清单优先分类，再判定 git 身份。
+    let has_git_entry = std::fs::symlink_metadata(clone_dir.join(".git")).is_ok();
+    let manifest_present = std::fs::symlink_metadata(
+        clone_dir
+            .join(crate::skills::manifest::MARKETPLACE_MANIFEST_DIR)
+            .join(crate::skills::manifest::MARKETPLACE_MANIFEST),
+    )
+    .is_ok();
+    if !has_git_entry && !manifest_present {
+        tracing::error!(
+            marketplace = %untrusted_name_for_display(registered),
+            "add reuse probe: existing directory is not a git repository root and contains files; refusing (preserve user content)"
+        );
+        return Err(MarketplaceStageError::SwapTargetUnmanaged {
+            marketplace: registered.to_string(),
+        });
+    }
+    let decision =
+        validate_marketplace_manifest_for_offline_reuse(registered, baseline, clone_dir, home)?;
+    if !has_git_entry {
+        tracing::error!(
+            marketplace = %untrusted_name_for_display(registered),
+            "add reuse probe: existing directory is not a git repository root; refusing (preserve user content)"
+        );
+        return Err(MarketplaceStageError::SwapTargetUnmanaged {
+            marketplace: registered.to_string(),
+        });
+    }
+    match inspect_existing_git_clone_target(clone_dir, registered, source, timeout, env, true)
+        .await?
+    {
+        ExistingCloneProbe::Managed => Ok(Some(decision)),
+        ExistingCloneProbe::Missing | ExistingCloneProbe::NotGit { .. } => {
+            tracing::error!(
+                marketplace = %untrusted_name_for_display(registered),
+                "add reuse probe: existing directory is not a managed git repository root; refusing (preserve user content)"
+            );
+            Err(MarketplaceStageError::SwapTargetUnmanaged {
+                marketplace: registered.to_string(),
+            })
+        }
+    }
+}
+
+/// 统一 legacy manifest-name advisory 文案（含 `applied_baseline`；#326 六轮）。
+///
+/// ensure / rebuild / recovery / reconcile / materialize_offline 共用，避免各处丢弃 applied_baseline。
+pub(crate) fn format_manifest_advisory(
+    scope: &str,
+    marketplace: &str,
+    advisory: &Option<(ManifestAdvisory, String)>,
+    applied_baseline: Option<&str>,
+) -> Option<String> {
+    let (kind, message) = advisory.as_ref()?;
+    let kind = match kind {
+        ManifestAdvisory::Mismatch => "mismatch",
+        ManifestAdvisory::Missing => "missing",
+        ManifestAdvisory::Invalid => "invalid",
+    };
+    Some(format!(
+        "{scope}: marketplace {marketplace:?} legacy manifest-name advisory ({kind}, applied_baseline={applied_baseline:?}): {message}"
+    ))
 }
 
 /// 回滚失败标记的**sidecar** 后缀：`.trash/<id>.rollback-failed`（与不可信的旧 clone 树物理隔离；
@@ -2769,12 +2991,12 @@ fn reset_swap_failpoints() {
     SWAP_FAIL_MARKER_CREATE.with(|c| c.set(false));
 }
 
-/// 测试辅助：设置 failpoint 后执行 `f`，返回前重置（panic 时守卫也会重置）。
+/// 测试辅助：设置 failpoint 后 await `f`，返回前重置（panic 时守卫也会重置）。
 #[cfg(test)]
-pub(crate) fn with_swap_failpoints<R>(
+pub(crate) async fn with_swap_failpoints<R>(
     rename_fail_mask: u32,
     fail_marker_create: bool,
-    f: impl FnOnce() -> R,
+    f: impl std::future::Future<Output = R>,
 ) -> R {
     struct Guard;
     impl Drop for Guard {
@@ -2786,7 +3008,7 @@ pub(crate) fn with_swap_failpoints<R>(
     SWAP_RENAME_FAIL_MASK.with(|c| c.set(rename_fail_mask));
     SWAP_FAIL_MARKER_CREATE.with(|c| c.set(fail_marker_create));
     let _guard = Guard;
-    f()
+    f.await
 }
 
 /// swap 内 rename（测试可注入失败）；仅在 `swap_staged_into_place` 内使用。
@@ -2964,6 +3186,26 @@ impl Drop for StagedMarketplaceClone {
         if !self.committed {
             // #325 五次复审 🟡8：Drop 清理同样经路径守卫（symlink/逃逸拒绝；普通文件 safe remove_file）。
             let _ = remove_workdir_entry(&self.dir, &self.home);
+            // #326 十二轮 🟡11：清理空 `.staging` 父目录（仅空目录可删，并发 staging 不受影响）。
+            cleanup_empty_staging_parent(&self.dir, &self.home);
+        }
+    }
+}
+
+/// staging 临时条目移除后，若 `.staging` 父目录为空则一并清理（symlink/逃逸守卫后仅 remove_dir）。
+fn cleanup_empty_staging_parent(path: &Path, home: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if parent.file_name().and_then(|n| n.to_str()) != Some(MARKETPLACE_STAGING_NS) {
+        return;
+    }
+    if !dir_resolves_within(parent, home) {
+        return;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(parent) {
+        if !meta.file_type().is_symlink() && meta.is_dir() {
+            let _ = std::fs::remove_dir(parent);
         }
     }
 }
@@ -2999,6 +3241,7 @@ pub(crate) async fn clone_marketplace_to_staging(
         .map_err(|e| {
             // 失败零残留：清理 half-clone 的 `.staging/<id>`（不等 24h sweep；仅守卫通过才删）。
             let _ = remove_workdir_entry(&dir, home);
+            cleanup_empty_staging_parent(&dir, home);
             // 保留脱敏后的 git 原因（run_git 已 sanitize），避免 CLI "see logs" 却无日志。
             tracing::error!(error = %e, "marketplace clone failed");
             MarketplaceStageError::CloneFailed {
@@ -3161,14 +3404,159 @@ impl CommittedMarketplace {
     }
 }
 
+/// existing-clone 单次身份探测结果（#326 十一轮 🟡9：合并 root+origin 探测，避免重复 git 子进程）。
+enum ExistingCloneProbe {
+    /// 目录不存在（缺失）。
+    Missing,
+    /// 目录存在但不是 git 仓库根（附是否非空）。
+    NotGit { non_empty: bool },
+    /// 合法 git 仓库根且 origin 与请求 source 同源。
+    Managed,
+}
+
+/// 共享 existing-clone 身份校验（#326 十轮/十一轮）：路径元数据（symlink/非目录拒绝）+ `.git` 策略
+/// （symlink 拒绝；`allow_gitfile` 决定 worktree regular gitfile 是否允许）+ git 仓库根 + origin 同源。
+/// 单次调用只执行一次 git 根探测与一次 origin 读取。
+///
+/// - `allow_gitfile=false`（swap / fetch 原地改写路径）：仅接受真实 `.git` 目录——regular gitfile（worktree）
+///   可能指向受管边界外的 gitdir，swap 会令主仓 worktree 悬空、refresh 可能改写外部 gitdir。
+/// - `allow_gitfile=true`（非破坏性复用：add 幂等/复用、离线校验）：接受合法 worktree gitfile；只读/物化
+///   不改写 git 元数据。
+async fn inspect_existing_git_clone_target(
+    final_dir: &Path,
+    name: &str,
+    source: &Value,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+    allow_gitfile: bool,
+) -> Result<ExistingCloneProbe, MarketplaceStageError> {
+    let meta = match std::fs::symlink_metadata(final_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ExistingCloneProbe::Missing)
+        }
+        Err(_) => {
+            return Err(MarketplaceStageError::WorkDirIo {
+                marketplace: name.to_string(),
+            })
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(MarketplaceStageError::WorkDirIo {
+            marketplace: name.to_string(),
+        });
+    }
+    if let Ok(git_meta) = std::fs::symlink_metadata(final_dir.join(".git")) {
+        let is_gitfile = !git_meta.is_dir();
+        if git_meta.file_type().is_symlink() || (is_gitfile && !allow_gitfile) {
+            tracing::error!(
+                marketplace = name,
+                allow_gitfile,
+                "existing clone .git is a symlink or disallowed gitfile; refusing (preserve user content)"
+            );
+            return Err(MarketplaceStageError::SwapTargetUnmanaged {
+                marketplace: name.to_string(),
+            });
+        }
+    }
+    let non_empty = std::fs::read_dir(final_dir)
+        .map(|mut rd| rd.next().is_some())
+        .unwrap_or(true);
+    if !is_git_repo_root(final_dir, timeout, env).await {
+        return Ok(ExistingCloneProbe::NotGit { non_empty });
+    }
+    let requested = marketplace_clone_url(source).ok();
+    let Some(origin) = git_remote_origin_at_verified_root(final_dir, timeout, env).await else {
+        tracing::error!(
+            marketplace = name,
+            "existing clone git repository has no readable origin; refusing (preserve user content)"
+        );
+        return Err(MarketplaceStageError::SwapTargetUnmanaged {
+            marketplace: name.to_string(),
+        });
+    };
+    let origin_source = serde_json::json!({"type": "git", "url": origin});
+    let same = requested
+        .as_deref()
+        .is_some_and(|url| same_source_url(url, &origin))
+        || compare_marketplace_sources(source, &origin_source) == MarketplaceSourceRelation::Same;
+    if !same {
+        tracing::error!(
+            marketplace = name,
+            "existing clone git origin does not match requested source; refusing (preserve user content)"
+        );
+        return Err(MarketplaceStageError::SwapTargetUnmanaged {
+            marketplace: name.to_string(),
+        });
+    }
+    Ok(ExistingCloneProbe::Managed)
+}
+
+async fn validate_existing_git_clone_target(
+    final_dir: &Path,
+    name: &str,
+    source: &Value,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+    allow_gitfile: bool,
+) -> Result<bool, MarketplaceStageError> {
+    match inspect_existing_git_clone_target(final_dir, name, source, timeout, env, allow_gitfile)
+        .await?
+    {
+        ExistingCloneProbe::Missing => Ok(false),
+        ExistingCloneProbe::NotGit { non_empty: false } => Ok(false),
+        ExistingCloneProbe::NotGit { non_empty: true } => {
+            tracing::error!(
+                marketplace = name,
+                "existing directory is not a valid git repository root and contains files; refusing (preserve user content)"
+            );
+            Err(MarketplaceStageError::SwapTargetUnmanaged {
+                marketplace: name.to_string(),
+            })
+        }
+        ExistingCloneProbe::Managed => Ok(true),
+    }
+}
+
+/// 校验既有 swap 目标：不存在/空非 git 目录 → `Ok(false)`（可自愈替换）；有效 git 仓库根且 origin 与
+/// 请求 source 同源 → `Ok(true)`（托管 clone）；其它非 git 非空/非仓库根/`.git` symlink/regular gitfile
+/// （git worktree 外部 gitdir）/origin 不匹配 → `Err(SwapTargetUnmanaged)` fail-closed 保留旧目录与用户内容。
+pub(crate) async fn validate_existing_swap_target(
+    final_dir: &Path,
+    name: &str,
+    source: &Value,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Result<bool, MarketplaceStageError> {
+    validate_existing_git_clone_target(final_dir, name, source, timeout, env, false).await
+}
+
+/// 非破坏性复用校验（add 幂等/复用；#326 十轮 🟡8）：与 [`validate_existing_swap_target`] 同样校验路径、
+/// git 仓库根与 origin 同源，但**允许**合法 worktree regular gitfile（不会 swap/改写外部 gitdir）。
+pub(crate) async fn validate_existing_clone_reuse_target(
+    final_dir: &Path,
+    name: &str,
+    source: &Value,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Result<bool, MarketplaceStageError> {
+    validate_existing_git_clone_target(final_dir, name, source, timeout, env, true).await
+}
+
 /// 把 staging clone 原子换入 `<home>/marketplace/<name>`（旧内容先移入 `.trash`）/ Swap into place.
 ///
 /// #325 六次复审 🟡12：旧 clone 移入 trash **之前**先创建 sidecar `.rollback-failed` 标记（创建失败
 /// 立即中止且不碰旧 clone）；成功提交/成功回滚时清理标记；回滚失败/崩溃则标记留存保护旧树。
-fn swap_staged_into_place(
+///
+/// #326 八轮 🔴2：既有目录必须经 [`validate_existing_swap_target`] 证明是匹配 source 的托管 git clone
+/// （真实仓库根 + origin 同源），否则 fail-closed 保留用户内容。
+async fn swap_staged_into_place(
     mut staged: StagedMarketplaceClone,
     home: &Path,
     name: &str,
+    source: &Value,
+    timeout: Duration,
+    env: Option<&EnvMap>,
 ) -> Result<CommittedMarketplace, MarketplaceStageError> {
     let final_dir = marketplace_skill_dir(home, name, &[]);
     // #325 四次复审：final_dir / staged.dir / trash 路径全部先过共享边界守卫，未验证路径不 rename/remove。
@@ -3190,6 +3578,10 @@ fn swap_staged_into_place(
             marketplace: name.to_string(),
         });
     }
+    // #326 八轮 🔴2：既有目录必须证明是匹配请求 source 的托管 git clone（真实仓库根 + origin 同源）；
+    // 空非 git 目录允许自愈替换，非 git 非空/无效 .git/无关 git 仓 fail-closed 保留用户内容。
+    let _managed_existing =
+        validate_existing_swap_target(&final_dir, name, source, timeout, env).await?;
     if let Some(parent) = final_dir.parent() {
         std::fs::create_dir_all(parent).map_err(|_| MarketplaceStageError::WorkDirIo {
             marketplace: name.to_string(),
@@ -3256,12 +3648,16 @@ fn swap_staged_into_place(
 }
 
 /// 提交已准备的 add（swap 就位，不写账本）/ Commit a prepared add into `<home>/marketplace/<name>`.
-pub(crate) fn commit_prepared_marketplace(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn commit_prepared_marketplace(
     prepared: PreparedMarketplaceAdd,
     home: &Path,
+    source: &Value,
+    timeout: Duration,
+    env: Option<&EnvMap>,
 ) -> Result<CommittedMarketplace, MarketplaceStageError> {
     let name = prepared.manifest_name.clone();
-    swap_staged_into_place(prepared.staged, home, &name)
+    swap_staged_into_place(prepared.staged, home, &name, source, timeout, env).await
 }
 
 /// [`materialize_marketplace_clone`] 选项 / options for materializing a committed clone.
@@ -3312,7 +3708,7 @@ pub(crate) async fn materialize_marketplace_clone(
         return stage_failure_class(MarketplaceStageError::ManifestUnreadable, Some(class));
     }
     let manifest_digest = manifest_digest(&manifest);
-    let (registered, failure) = stage_plugins_from_manifest(
+    let (registered, failed_plugins, failure) = stage_plugins_from_manifest(
         name,
         &manifest,
         clone_dir,
@@ -3323,6 +3719,7 @@ pub(crate) async fn materialize_marketplace_clone(
         options.refresh,
         timeout,
         options.env,
+        false,
     )
     .await;
     // #325 五次复审 🟡7：失败（守卫拒绝 / 清单坏 / plugins 非数组）不写账本元数据，直接 fail-closed。
@@ -3343,6 +3740,7 @@ pub(crate) async fn materialize_marketplace_clone(
     }
     MarketplaceStageResult {
         registered,
+        failed_plugins,
         failure,
         failure_class: None,
         commit_sha,
@@ -3718,7 +4116,7 @@ async fn git_reset_hard(
 ///
 /// 该半部供两条路径复用：① [`refresh_marketplace_clone`]（refresh/reconcile：刷新后物化）；
 /// ② `install_plugin{refresh:true}` 的**物化前改名校验**（拒绝时任何外部 plugin clone / registry 都未触碰）。
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) async fn refresh_marketplace_working_copy(
     name: &str,
     source: &Value,
@@ -3733,7 +4131,7 @@ pub(crate) async fn refresh_marketplace_working_copy(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn refresh_marketplace_working_copy_classified(
+pub(crate) async fn refresh_marketplace_working_copy_classified(
     name: &str,
     source: &Value,
     home: &Path,
@@ -3767,6 +4165,11 @@ async fn refresh_marketplace_working_copy_classified(
     }
 
     if clone_dir.exists() {
+        // #326 八轮 🔴2：先校验既有目标是匹配 source 的托管 clone；非 git 非空/无效 .git/无关 git 仓
+        // fail-closed（不 fetch/clone/替换，保留用户内容）。
+        validate_existing_swap_target(&clone_dir, name, source, timeout, env)
+            .await
+            .map_err(ClassifiedStageError::plain)?;
         // #325：非仓库根目录（如 skill home 位于用户 git 仓库内、clone 目录是普通目录）禁止执行
         // fetch/merge——git 会沿父目录发现父仓库并改写其 FETCH_HEAD / refs / 工作树；直接走 staged
         // clone 自愈（校验后原子 swap 替换脏/非法目录），不触碰父仓库。
@@ -3787,7 +4190,13 @@ async fn refresh_marketplace_working_copy_classified(
         //   - fetch 失败 + 本地不合法 → fail-closed 本地身份拒绝（不得让脏工作树进入物化）；
         //   - fetch 失败 + 本地合法 → 既有 staged clone 回退。
         let local_load = ManifestLoad::from_disk(&clone_dir);
-        let local = apply_manifest_policy(name, baseline, &local_load);
+        // #326 六轮：本地 clone 缺 manifest 一律视为本地不合法（即使 legacy baseline=None），使上游健康时
+        // 走 staged clone 自愈、不可达时 fail-closed；不得把缺清单当健康 working copy 复用。
+        let local = if matches!(local_load, ManifestLoad::Missing) {
+            Err(ClassifiedStageError::manifest_unreadable(None))
+        } else {
+            apply_manifest_policy(name, baseline, &local_load)
+        };
 
         match fetch_incoming_manifest(&clone_dir, timeout, env).await {
             Ok((incoming_load, incoming_sha)) => {
@@ -3886,8 +4295,8 @@ async fn refresh_marketplace_working_copy_classified(
 ///
 /// `git ls-files --others -z` 列出全部 untracked（含被 ignore 的 `.DS_Store` 等）；无路径碰撞时复制到
 /// staged 树（随后 swap 进新树），碰撞（上游新增同路径 / 父路径被 symlink 占用）或复制失败则返回 Err，
-/// 调用方 fail-closed 放弃 swap、保留旧 clone 与用户文件（不得静默丢弃）。旧目录非 git 仓库时无
-/// untracked 语义、直接跳过。
+/// 调用方 fail-closed 放弃 swap、保留旧 clone 与用户文件（不得静默丢弃）。旧目录非 git 仓库：空目录可安全
+/// 替换（自愈空 catalog），**非空目录 fail-closed 保留旧树**（无法区分用户附加文件，绝不静默丢弃）。
 async fn preserve_untracked_files_into_staged(
     old_clone: &Path,
     staged: &Path,
@@ -3898,6 +4307,14 @@ async fn preserve_untracked_files_into_staged(
         return Ok(());
     }
     if !is_git_repo_root(old_clone, timeout, env).await {
+        let non_empty = std::fs::read_dir(old_clone)
+            .map(|mut rd| rd.next().is_some())
+            .unwrap_or(true);
+        if non_empty {
+            return Err(SkillStagingError::new(
+                "existing catalog is not a git repository root and contains files; refusing to replace (preserve user content)",
+            ));
+        }
         return Ok(());
     }
     let dir_s = old_clone.to_string_lossy().into_owned();
@@ -3971,6 +4388,9 @@ async fn refresh_working_copy_via_staged_clone(
 ) -> Result<MarketplaceWorkingCopy, ClassifiedStageError> {
     // 旧内容若无 clone 则视为「有变化」（自愈）；有 clone 则按 HEAD 比较，避免同 commit 重 clone 误报 Updated。
     let clone_dir = marketplace_skill_dir(home, name, &[]);
+    validate_existing_swap_target(&clone_dir, name, source, timeout, env)
+        .await
+        .map_err(ClassifiedStageError::plain)?;
     let before_sha = if clone_dir.exists() {
         git_head_sha(&clone_dir, timeout, env).await
     } else {
@@ -3998,15 +4418,17 @@ async fn refresh_working_copy_via_staged_clone(
                 error = %e,
                 "refresh: untracked file collision or copy failure; keeping old clone"
             );
-            return Err(ClassifiedStageError::plain(
-                MarketplaceStageError::WorkDirIo {
+            return Err(ClassifiedStageError {
+                error: MarketplaceStageError::WorkDirIo {
                     marketplace: name.to_string(),
                 },
-            ));
+                class: Some(MarketplaceFailureClass::UntrackedPreservationFailed),
+            });
         }
     }
-    let committed =
-        swap_staged_into_place(staged, home, name).map_err(ClassifiedStageError::plain)?;
+    let committed = swap_staged_into_place(staged, home, name, source, timeout, env)
+        .await
+        .map_err(ClassifiedStageError::plain)?;
     let after_sha = git_head_sha(&committed.dir, timeout, env).await;
     let changed = before_sha != after_sha;
     Ok(MarketplaceWorkingCopy {
@@ -4077,6 +4499,7 @@ pub(crate) async fn refresh_marketplace_clone(
         let failure_class = staged.failure_class;
         let advisory = copy.advisory.clone();
         let commit_sha = copy.commit_sha.clone();
+        let applied_baseline = copy.applied_baseline.clone();
         // #325 六次复审 🔴5：物化失败必须回滚工作副本（swap 还原旧树 / ff reset HEAD）并恢复
         // registry 快照；不得先 discard_trash 删除旧 clone。
         if let Err(rollback_err) = copy.rollback(timeout, env).await {
@@ -4089,25 +4512,157 @@ pub(crate) async fn refresh_marketplace_clone(
         *registry = registry_snapshot;
         return MarketplaceStageOutcome {
             registered: Vec::new(),
+            failed_plugins: Vec::new(),
             changed: false,
             failure: Some(failure),
             failure_class,
             advisory,
+            applied_baseline,
             commit_sha,
         };
     }
     let advisory = copy.advisory.clone();
     let commit_sha = copy.commit_sha.clone();
+    let applied_baseline = copy.applied_baseline.clone();
     let changed = copy.changed;
     copy.discard_trash();
     MarketplaceStageOutcome {
         registered: staged.registered,
+        failed_plugins: staged.failed_plugins,
         changed,
         failure: None,
         failure_class: None,
         advisory,
+        applied_baseline,
         commit_sha,
     }
+}
+
+/// #326 五/六轮：rebuild/recovery 的 marketplace stage 统一入口。
+///
+/// - **已存在 clone**：经统一 [`validate_marketplace_clone_offline_reuse`]（清单/baseline/path + git 根）
+///   校验；合法则离线复用（`refresh=false` 不触网）；任何不合法（清单缺失/损坏/改名、非 git 根、路径
+///   守卫）→ **fail-closed 返回 structured failure**（不触网、不改写旧树；**不**走 guarded refresh）。
+/// - **clone 缺失**：走 guarded [`refresh_marketplace_clone`]（baseline/§5.14 清单名校验 + staged swap；
+///   绝不走 unguarded `stage_marketplace_skills` 的直 clone）。
+/// - 失败结构化返回，registry 由调用方/refresh 恢复快照；不注册任何内容前失败。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stage_marketplace_offline_or_clone_guarded(
+    name: &str,
+    source: &Value,
+    baseline: Option<&str>,
+    auto_update: bool,
+    registry: &mut SkillRegistry,
+    home: &Path,
+    plugin_filter: &HashSet<String>,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+    recorder: Option<&dyn KnownMarketplaceRecorder>,
+) -> MarketplaceStageOutcome {
+    stage_marketplace_offline_or_clone_guarded_with_mode(
+        name,
+        source,
+        baseline,
+        auto_update,
+        registry,
+        home,
+        plugin_filter,
+        timeout,
+        env,
+        recorder,
+        false,
+    )
+    .await
+}
+
+/// 带 offline/no-clone 模式的 guarded stage（#326 十二轮 🟡6）：`offline_no_clone=true` 时缺失 clone
+/// 返回结构化 `CloneFailed` 失败、绝不 clone/写盘；存在 clone 时内部 stage 同样禁止缺目录 fallback clone。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stage_marketplace_offline_or_clone_guarded_with_mode(
+    name: &str,
+    source: &Value,
+    baseline: Option<&str>,
+    auto_update: bool,
+    registry: &mut SkillRegistry,
+    home: &Path,
+    plugin_filter: &HashSet<String>,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+    recorder: Option<&dyn KnownMarketplaceRecorder>,
+    offline_no_clone: bool,
+) -> MarketplaceStageOutcome {
+    let clone_dir = marketplace_skill_dir(home, name, &[]);
+    if clone_dir.exists() {
+        // 既有 clone：统一离线校验；不合法 fail-closed（不触网、不改写），只有缺失 clone 才 guarded clone。
+        let decision = match validate_marketplace_clone_offline_reuse(
+            name, baseline, source, &clone_dir, home, timeout, env,
+        )
+        .await
+        {
+            Ok(decision) => decision,
+            Err(failure) => {
+                tracing::error!(
+                    marketplace = name,
+                    error = %failure,
+                    "offline marketplace reuse rejected (manifest/baseline/git-root/path); fail-closed"
+                );
+                return MarketplaceStageOutcome {
+                    failure: Some(failure),
+                    ..MarketplaceStageOutcome::default()
+                };
+            }
+        };
+        let options = MarketplaceStageOptions {
+            plugin_filter: Some(plugin_filter),
+            auto_update,
+            refresh: false,
+            timeout: Some(timeout),
+            env,
+            recorder,
+            offline: true,
+        };
+        let staged = if offline_no_clone {
+            stage_marketplace_skills_checked_no_clone(name, source, registry, home, options).await
+        } else {
+            stage_marketplace_skills_checked(name, source, registry, home, options).await
+        };
+        return MarketplaceStageOutcome {
+            registered: staged.registered,
+            failed_plugins: staged.failed_plugins,
+            changed: false,
+            failure: staged.failure,
+            failure_class: staged.failure_class,
+            advisory: decision.advisory,
+            applied_baseline: decision.applied_baseline,
+            commit_sha: staged.commit_sha,
+        };
+    }
+    if offline_no_clone {
+        tracing::error!(
+            marketplace = name,
+            "offline/no-clone guarded stage: marketplace clone missing; refusing clone (structured failure)"
+        );
+        return MarketplaceStageOutcome {
+            failure: Some(MarketplaceStageError::CloneFailed {
+                marketplace: name.to_string(),
+            }),
+            ..MarketplaceStageOutcome::default()
+        };
+    }
+    refresh_marketplace_clone(
+        name,
+        source,
+        registry,
+        home,
+        baseline,
+        auto_update,
+        timeout,
+        env,
+        recorder,
+        Some(plugin_filter),
+        false,
+    )
+    .await
 }
 
 // ===========================================================================
@@ -5949,15 +6504,11 @@ mod tests {
         let parent_manifest_before =
             fs::read(parent.join(".tfrobot-plugin/marketplace.json")).unwrap();
 
-        // skill home 在父仓库内；clone 是普通目录（非 git 仓库根，含合法清单）。
+        // skill home 在父仓库内；clone 是空的普通目录（非 git 仓库根）→ staged clone 自愈。
+        // 非空非 git 目录按 #326 六轮 fail-closed（不静默清除用户内容）。
         let home = parent.join("home");
         let clone = marketplace_skill_dir(&home, "acme", &[]);
-        fs::create_dir_all(clone.join(".tfrobot-plugin")).unwrap();
-        fs::write(
-            clone.join(".tfrobot-plugin/marketplace.json"),
-            r#"{"name":"acme","plugins":[]}"#,
-        )
-        .unwrap();
+        fs::create_dir_all(&clone).unwrap();
         let source = serde_json::json!({"type": "git", "url": upstream_url});
 
         let copy = refresh_marketplace_working_copy(
@@ -6200,7 +6751,8 @@ mod tests {
             committed: false,
             home: home_b.clone(),
         };
-        let err = swap_staged_into_place(staged, &home_b, "acme")
+        let err = swap_staged_into_place(staged, &home_b, "acme", &source, timeout, None)
+            .await
             .expect_err("swap final_dir 逃逸必须拒绝");
         assert!(
             matches!(err, MarketplaceStageError::WorkDirIo { .. }),
@@ -6213,6 +6765,11 @@ mod tests {
         let home_c = tmp.path().join("home-c");
         let final_dir = home_c.join("marketplace/acme");
         fs::create_dir_all(&final_dir).unwrap();
+        git(&["init", "-q"], &final_dir);
+        git(
+            &["remote", "add", "origin", source["url"].as_str().unwrap()],
+            &final_dir,
+        );
         fs::write(final_dir.join("SENTINEL"), b"old").unwrap();
         let outside_c = tmp.path().join("outside-c");
         fs::create_dir_all(&outside_c).unwrap();
@@ -6226,7 +6783,8 @@ mod tests {
             committed: false,
             home: home_c.clone(),
         };
-        let err = swap_staged_into_place(staged_c, &home_c, "acme")
+        let err = swap_staged_into_place(staged_c, &home_c, "acme", &source, timeout, None)
+            .await
             .expect_err("swap trash symlink 必须拒绝");
         assert!(
             matches!(err, MarketplaceStageError::WorkDirIo { .. }),
@@ -6469,8 +7027,8 @@ mod tests {
     /// #325 五次复审 🟡8：Drop / discard_trash 逃逸拒绝（盘外目标不动）；普通文件 trash 按 remove_file；
     /// swap 遇 final_dir 普通文件 fail-closed（不删文件、staged Drop 清理）。
     #[cfg(unix)]
-    #[test]
-    fn drop_discard_trash_and_swap_guard_escape_and_files_325() {
+    #[tokio::test]
+    async fn drop_discard_trash_and_swap_guard_escape_and_files_325() {
         use std::os::unix::fs::symlink;
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
@@ -6538,7 +7096,17 @@ mod tests {
             committed: false,
             home: home2.clone(),
         };
-        let err = swap_staged_into_place(staged, &home2, "acme").unwrap_err();
+        let swap_source = serde_json::json!({"type": "git", "url": "https://example.com/acme.git"});
+        let err = swap_staged_into_place(
+            staged,
+            &home2,
+            "acme",
+            &swap_source,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(err, MarketplaceStageError::WorkDirIo { .. }),
             "{err:?}"
@@ -7196,8 +7764,10 @@ mod tests {
 
     /// #325 六次复审 🟡12：swap sidecar 标记生命周期与 failpoint 真实失败分支。
     #[cfg(unix)]
-    #[test]
-    fn swap_failpoint_marker_lifecycle_and_cleanup_325() {
+    #[tokio::test]
+    async fn swap_failpoint_marker_lifecycle_and_cleanup_325() {
+        let swap_source = serde_json::json!({"type": "git", "url": "https://example.com/acme.git"});
+        let timeout = Duration::from_secs(5);
         fn touch_old(path: &Path) {
             let status = std::process::Command::new("touch")
                 .args(["-t", "202001010000", path.to_str().unwrap()])
@@ -7220,6 +7790,12 @@ mod tests {
         fn setup_old(home: &Path) -> PathBuf {
             let final_dir = marketplace_skill_dir(home, "acme", &[]);
             fs::create_dir_all(&final_dir).unwrap();
+            // #326 八轮 🔴2：swap 要求匹配 source 的真实 git 仓库 root；本夹具模拟既有托管 clone。
+            git(&["init", "-q"], &final_dir);
+            git(
+                &["remote", "add", "origin", "https://example.com/acme.git"],
+                &final_dir,
+            );
             fs::write(final_dir.join("OLD"), b"old").unwrap();
             final_dir
         }
@@ -7231,9 +7807,13 @@ mod tests {
             fs::create_dir_all(home.join("marketplace")).unwrap();
             let final_dir = setup_old(&home);
             let staged = make_staged(&home, b"new");
-            let committed =
-                with_swap_failpoints(0, false, || swap_staged_into_place(staged, &home, "acme"))
-                    .expect("swap 成功");
+            let committed = with_swap_failpoints(
+                0,
+                false,
+                swap_staged_into_place(staged, &home, "acme", &swap_source, timeout, None),
+            )
+            .await
+            .expect("swap 成功");
             assert_eq!(fs::read(final_dir.join("NEW")).unwrap(), b"new");
             let trash_root = marketplace_work_dir(&home, MARKETPLACE_TRASH_NS, "");
             let entries: Vec<PathBuf> = fs::read_dir(&trash_root)
@@ -7260,8 +7840,12 @@ mod tests {
             let final_dir = setup_old(&home);
             let staged = make_staged(&home, b"new");
             let staged_dir = staged.dir.clone();
-            let res =
-                with_swap_failpoints(0, true, || swap_staged_into_place(staged, &home, "acme"));
+            let res = with_swap_failpoints(
+                0,
+                true,
+                swap_staged_into_place(staged, &home, "acme", &swap_source, timeout, None),
+            )
+            .await;
             assert!(res.is_err());
             assert_eq!(fs::read(final_dir.join("OLD")).unwrap(), b"old");
             assert!(!final_dir.join("NEW").exists());
@@ -7276,9 +7860,12 @@ mod tests {
             fs::create_dir_all(home.join("marketplace")).unwrap();
             let final_dir = setup_old(&home);
             let staged = make_staged(&home, b"new");
-            let res = with_swap_failpoints(1 << 2, false, || {
-                swap_staged_into_place(staged, &home, "acme")
-            });
+            let res = with_swap_failpoints(
+                1 << 2,
+                false,
+                swap_staged_into_place(staged, &home, "acme", &swap_source, timeout, None),
+            )
+            .await;
             assert!(res.is_err());
             assert_eq!(fs::read(final_dir.join("OLD")).unwrap(), b"old");
             assert!(!final_dir.join("NEW").exists());
@@ -7297,9 +7884,12 @@ mod tests {
             let final_dir = setup_old(&home);
             let staged = make_staged(&home, b"new");
             let staged_dir = staged.dir.clone();
-            let res = with_swap_failpoints((1 << 2) | (1 << 3), false, || {
-                swap_staged_into_place(staged, &home, "acme")
-            });
+            let res = with_swap_failpoints(
+                (1 << 2) | (1 << 3),
+                false,
+                swap_staged_into_place(staged, &home, "acme", &swap_source, timeout, None),
+            )
+            .await;
             assert!(res.is_err());
             assert!(!final_dir.exists());
             assert!(!staged_dir.exists(), "staged 由 Drop 清理");
@@ -8099,9 +8689,9 @@ mod tests {
         git(&["add", "-A"], &repo);
         git(&["commit", "-qm", "init"], &repo);
         let url = format!("file://{}", repo.display());
+        // 空非 git 旧目录触发 staged swap；非空非 git 目录 #326 六轮 fail-closed 保留用户内容。
         let old = marketplace_skill_dir(&home, "acme", &[]);
         fs::create_dir_all(&old).unwrap();
-        fs::write(old.join("OLD-CATALOG"), b"old").unwrap();
 
         let source = serde_json::json!({"type": "git", "url": url});
         let copy = refresh_marketplace_working_copy(
@@ -8349,5 +8939,709 @@ mod tests {
         assert!(fs::read_to_string(ext2.join("skills/code-review/SKILL.md"))
             .unwrap()
             .contains("from A"));
+    }
+
+    /// #326 十二轮 🟡9：探测先校验清单（廉价）再探测 git 根/origin——损坏或改名清单候选必须零 git 子进程。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_corrupt_and_renamed_manifest_candidates_zero_git_326() {
+        use std::os::unix::fs::PermissionsExt;
+        for case in ["corrupt", "renamed", "corrupt-no-git"] {
+            let tmp = TempDir::new().unwrap();
+            let repo = tmp.path().join("repo");
+            fs::create_dir_all(repo.join(".tfrobot-plugin")).unwrap();
+            fs::write(
+                repo.join(".tfrobot-plugin/marketplace.json"),
+                r#"{"name":"acme","plugins":[{"name":"audit","source":"./plugins/audit"}]}"#,
+            )
+            .unwrap();
+            let skill = repo.join("plugins/audit/skills/code-review");
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(
+                skill.join("SKILL.md"),
+                "---\nname: code-review\ndescription: review code\n---\nbody",
+            )
+            .unwrap();
+            git(&["init", "-q"], &repo);
+            git(&["add", "-A"], &repo);
+            git(&["commit", "-qm", "init"], &repo);
+            let url = format!("file://{}", repo.display());
+            let home = tmp.path().join("home");
+            let clone = home.join("marketplace/acme");
+            fs::create_dir_all(clone.parent().unwrap()).unwrap();
+            let manifest = clone.join(".tfrobot-plugin/marketplace.json");
+            if case == "corrupt-no-git" {
+                fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+                fs::write(&manifest, b"{ not valid json").unwrap();
+            } else {
+                git(&["clone", "-q", &url, clone.to_str().unwrap()], tmp.path());
+                match case {
+                    "corrupt" => fs::write(&manifest, b"{ not valid json").unwrap(),
+                    _ => {
+                        let text = fs::read_to_string(&manifest)
+                            .unwrap()
+                            .replace("\"acme\"", "\"acme-renamed\"");
+                        fs::write(&manifest, text).unwrap();
+                    }
+                }
+            }
+            let real_git = String::from_utf8(
+                std::process::Command::new("sh")
+                    .args(["-c", "command -v git"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap();
+            let fakebin = tmp.path().join("fakebin");
+            fs::create_dir_all(&fakebin).unwrap();
+            let shim = fakebin.join("git");
+            fs::write(
+                &shim,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GIT_CALL_LOG\"\nexec '{}' \"$@\"\n",
+                    real_git.trim()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+            let log = tmp.path().join("git.log");
+            let env: EnvMap = [
+                (
+                    "PATH".to_string(),
+                    format!(
+                        "{}:{}",
+                        fakebin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                ),
+                (
+                    "GIT_CALL_LOG".to_string(),
+                    log.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect();
+            let source = serde_json::json!({"type": "git", "url": url});
+            let err = probe_existing_clone_for_offline_reuse(
+                "acme",
+                Some("acme"),
+                &source,
+                &clone,
+                &home,
+                Duration::from_secs(10),
+                Some(&env),
+            )
+            .await
+            .expect_err("corrupt/renamed manifest must fail before git probe");
+            match case {
+                "corrupt" | "corrupt-no-git" => assert!(
+                    matches!(err, MarketplaceStageError::ManifestUnreadable),
+                    "{err:?}"
+                ),
+                _ => assert!(
+                    matches!(err, MarketplaceStageError::ManifestNameChanged { .. }),
+                    "{err:?}"
+                ),
+            }
+            assert!(
+                !log.exists(),
+                "{case}: manifest rejection must not spawn any git subprocess"
+            );
+        }
+    }
+
+    /// #326 十二轮 🟡6：offline/no-clone 参数贯穿 guarded stage 与 inner——缺失 clone 返回结构化
+    /// CloneFailed，绝不调用 git clone / 创建目录（覆盖 outer exists 检查后的 TOCTOU 再走 inner）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_no_clone_missing_clone_never_invokes_git_326() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".tfrobot-plugin")).unwrap();
+        fs::write(
+            repo.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"acme","plugins":[{"name":"audit","source":"./plugins/audit"}]}"#,
+        )
+        .unwrap();
+        let skill = repo.join("plugins/audit/skills/code-review");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: code-review\ndescription: review code\n---\nbody",
+        )
+        .unwrap();
+        git(&["init", "-q"], &repo);
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "init"], &repo);
+        let url = format!("file://{}", repo.display());
+        let source = serde_json::json!({"type": "git", "url": url});
+        let real_git = String::from_utf8(
+            std::process::Command::new("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let fakebin = tmp.path().join("fakebin");
+        fs::create_dir_all(&fakebin).unwrap();
+        let shim = fakebin.join("git");
+        fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GIT_CALL_LOG\"\nexec '{}' \"$@\"\n",
+                real_git.trim()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        let log = tmp.path().join("git.log");
+        let env: EnvMap = [
+            (
+                "PATH".to_string(),
+                format!(
+                    "{}:{}",
+                    fakebin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            ),
+            (
+                "GIT_CALL_LOG".to_string(),
+                log.to_string_lossy().into_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let filter: HashSet<String> = std::iter::once("audit".to_string()).collect();
+
+        // inner 直接调用（TOCTOU：目录在 outer 检查后消失）。
+        let home_inner = tmp.path().join("home-inner");
+        fs::create_dir_all(&home_inner).unwrap();
+        let mut reg = SkillRegistry::new();
+        let inner = stage_marketplace_skills_checked_no_clone(
+            "acme",
+            &source,
+            &mut reg,
+            &home_inner,
+            MarketplaceStageOptions {
+                offline: true,
+                timeout: Some(Duration::from_secs(5)),
+                env: Some(&env),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                inner.failure,
+                Some(MarketplaceStageError::CloneFailed { .. })
+            ),
+            "{:?}",
+            inner.failure
+        );
+        assert!(inner.registered.is_empty());
+        assert!(!home_inner.join("marketplace/acme").exists());
+
+        // guarded stage 模式（缺失 clone 直接结构化失败）。
+        let home_guarded = tmp.path().join("home-guarded");
+        fs::create_dir_all(&home_guarded).unwrap();
+        let mut reg2 = SkillRegistry::new();
+        let out = stage_marketplace_offline_or_clone_guarded_with_mode(
+            "acme",
+            &source,
+            Some("acme"),
+            false,
+            &mut reg2,
+            &home_guarded,
+            &filter,
+            Duration::from_secs(5),
+            Some(&env),
+            None,
+            true,
+        )
+        .await;
+        assert!(
+            matches!(out.failure, Some(MarketplaceStageError::CloneFailed { .. })),
+            "{:?}",
+            out.failure
+        );
+        assert!(out.registered.is_empty());
+        assert!(!home_guarded.join("marketplace/acme").exists());
+        assert!(!home_guarded.join("marketplace/.staging").exists());
+        assert!(
+            !log.exists(),
+            "offline/no-clone missing clone must not invoke git: {:?}",
+            log.exists().then(|| fs::read_to_string(&log).unwrap())
+        );
+    }
+
+    /// #326 六轮：rebuild/recovery 统一 stage helper 直接矩阵——既有合法（legacy advisory+applied_baseline）/
+    /// 损坏/manifest 缺失/非 git/缺失 clone，均不触网、不改写旧树。
+    #[tokio::test]
+    async fn stage_offline_or_clone_guarded_matrix_326() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".tfrobot-plugin")).unwrap();
+        fs::write(
+            repo.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"acme-v2","plugins":[{"name":"audit","source":"./plugins/audit"}]}"#,
+        )
+        .unwrap();
+        let skill = repo.join("plugins/audit/skills/code-review");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: code-review\ndescription: review code\n---\nbody",
+        )
+        .unwrap();
+        git(&["init", "-q"], &repo);
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "init"], &repo);
+        let source =
+            serde_json::json!({"type": "git", "url": format!("file://{}", repo.display())});
+        let bad_source =
+            serde_json::json!({"type": "git", "url": "file:///definitely/missing/t326"});
+        let filter: HashSet<String> = std::iter::once("audit".to_string()).collect();
+
+        let home = tmp.path().join("home");
+        fs::create_dir_all(home.join("marketplace")).unwrap();
+        git(
+            &[
+                "clone",
+                "-q",
+                source["url"].as_str().unwrap(),
+                home.join("marketplace/acme").to_str().unwrap(),
+            ],
+            tmp.path(),
+        );
+
+        // 既有合法 git clone（legacy baseline=None 改名 → advisory + applied_baseline）。
+        let mut reg = SkillRegistry::new();
+        let out = stage_marketplace_offline_or_clone_guarded(
+            "acme",
+            &source,
+            None,
+            false,
+            &mut reg,
+            &home,
+            &filter,
+            Duration::from_secs(10),
+            None,
+            None,
+        )
+        .await;
+        assert!(out.failure.is_none(), "{:?}", out.failure);
+        assert!(!out.registered.is_empty());
+        assert!(out.advisory.is_some(), "legacy mismatch advisory expected");
+        assert_eq!(out.applied_baseline.as_deref(), Some("acme-v2"));
+        assert!(reg.contains("audit:code-review"));
+
+        // 损坏 manifest → fail-closed（不触网/不改写）。
+        let manifest = home.join("marketplace/acme/.tfrobot-plugin/marketplace.json");
+        let corrupt = b"{ not valid json";
+        fs::write(&manifest, corrupt).unwrap();
+        let mut reg2 = SkillRegistry::new();
+        let out2 = stage_marketplace_offline_or_clone_guarded(
+            "acme",
+            &source,
+            None,
+            false,
+            &mut reg2,
+            &home,
+            &filter,
+            Duration::from_secs(10),
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                out2.failure,
+                Some(MarketplaceStageError::ManifestUnreadable)
+            ),
+            "{:?}",
+            out2.failure
+        );
+        assert!(out2.registered.is_empty());
+        assert!(out2.applied_baseline.is_none());
+        assert_eq!(fs::read(&manifest).unwrap(), corrupt);
+
+        // manifest 缺失 + baseline=None → fail-closed（不再 legacy 健康；不触网 refresh）。
+        fs::remove_file(&manifest).unwrap();
+        let mut reg3 = SkillRegistry::new();
+        let out3 = stage_marketplace_offline_or_clone_guarded(
+            "acme",
+            &bad_source,
+            None,
+            false,
+            &mut reg3,
+            &home,
+            &filter,
+            Duration::from_secs(10),
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                out3.failure,
+                Some(MarketplaceStageError::ManifestUnreadable)
+            ),
+            "{:?}",
+            out3.failure
+        );
+        assert!(!manifest.exists(), "离线失败不得触网 clone/写回 manifest");
+
+        // 非 git 既有目录（manifest 合法）→ WorkDirIo fail-closed。
+        let home_ng = tmp.path().join("home-non-git");
+        let dir_ng = home_ng.join("marketplace/acme");
+        fs::create_dir_all(dir_ng.join(".tfrobot-plugin")).unwrap();
+        fs::write(
+            dir_ng.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"acme","plugins":[{"name":"audit","source":"./plugins/audit"}]}"#,
+        )
+        .unwrap();
+        let mut reg4 = SkillRegistry::new();
+        let out4 = stage_marketplace_offline_or_clone_guarded(
+            "acme",
+            &bad_source,
+            None,
+            false,
+            &mut reg4,
+            &home_ng,
+            &filter,
+            Duration::from_secs(10),
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(out4.failure, Some(MarketplaceStageError::WorkDirIo { .. })),
+            "{:?}",
+            out4.failure
+        );
+        assert!(out4.registered.is_empty());
+
+        // 缺失 clone + 不可达 source → guarded CloneFailed，不留下 clone。
+        let home_missing = tmp.path().join("home-missing");
+        fs::create_dir_all(&home_missing).unwrap();
+        let mut reg5 = SkillRegistry::new();
+        let out5 = stage_marketplace_offline_or_clone_guarded(
+            "acme",
+            &bad_source,
+            Some("acme"),
+            false,
+            &mut reg5,
+            &home_missing,
+            &filter,
+            Duration::from_secs(5),
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                out5.failure,
+                Some(MarketplaceStageError::CloneFailed { .. })
+            ),
+            "{:?}",
+            out5.failure
+        );
+        assert!(!home_missing.join("marketplace/acme").exists());
+    }
+
+    /// #326 六轮：locate_plugin_root_tx(allow_network_clone=false) 外部 Git plugin 树缺失时不 clone（离线零网络）。
+    #[tokio::test]
+    async fn locate_plugin_root_offline_forbids_external_git_clone_326() {
+        let tmp = TempDir::new().unwrap();
+        let plugin_repo = tmp.path().join("plugin-repo");
+        fs::create_dir_all(&plugin_repo).unwrap();
+        fs::write(plugin_repo.join("README"), b"plugin").unwrap();
+        git(&["init", "-q"], &plugin_repo);
+        git(&["add", "-A"], &plugin_repo);
+        git(&["commit", "-qm", "init"], &plugin_repo);
+        let home = tmp.path().join("home");
+        let catalog = home.join("marketplace/acme");
+        fs::create_dir_all(&catalog).unwrap();
+        let entry = serde_json::json!({
+            "name": "gitplug",
+            "source": {
+                "source": "url",
+                "url": format!("file://{}", plugin_repo.display())
+            }
+        });
+        let entry_map = entry.as_object().unwrap();
+        let mut tx = ExternalPluginTx::new(&home);
+        let err = locate_plugin_root_tx(
+            "acme",
+            "gitplug",
+            entry_map,
+            &catalog,
+            "./plugins",
+            &home,
+            None,
+            false,
+            Duration::from_secs(10),
+            None,
+            &mut tx,
+            false,
+        )
+        .await
+        .expect_err("offline mode must not clone external git plugin tree");
+        assert!(
+            err.to_string().contains("offline mode does not clone"),
+            "{err}"
+        );
+        assert!(
+            !home.join("marketplace/.plugins/acme/gitplug").exists(),
+            "外部 plugin 树不得被 clone"
+        );
+        tx.rollback().unwrap();
+    }
+    /// #326 八轮 🔴2：swap 目标必须是匹配 source 的托管 git clone；覆盖 `.git` 普通文件/空目录/symlink、
+    /// 无关 git 仓、git worktree、空目录自愈与缺失。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn validate_existing_swap_target_git_boundaries_326() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let source = serde_json::json!({"type": "git", "url": "https://example.com/acme.git"});
+        let timeout = Duration::from_secs(10);
+
+        // missing → Ok(false)
+        assert!(!validate_existing_swap_target(
+            &tmp.path().join("missing"),
+            "acme",
+            &source,
+            timeout,
+            None
+        )
+        .await
+        .unwrap());
+        // empty non-git dir → Ok(false) self-heal
+        let empty = tmp.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(
+            !validate_existing_swap_target(&empty, "acme", &source, timeout, None)
+                .await
+                .unwrap()
+        );
+        // valid git repo with matching origin → Ok(true)
+        let managed = tmp.path().join("managed");
+        fs::create_dir_all(&managed).unwrap();
+        git(&["init", "-q"], &managed);
+        git(
+            &["remote", "add", "origin", "https://example.com/acme.git"],
+            &managed,
+        );
+        fs::write(managed.join("f"), b"x").unwrap();
+        assert!(
+            validate_existing_swap_target(&managed, "acme", &source, timeout, None)
+                .await
+                .unwrap()
+        );
+        // unrelated git repo (origin mismatch) → SwapTargetUnmanaged + files preserved
+        let unrelated = tmp.path().join("unrelated");
+        fs::create_dir_all(&unrelated).unwrap();
+        git(&["init", "-q"], &unrelated);
+        git(
+            &["remote", "add", "origin", "https://example.com/other.git"],
+            &unrelated,
+        );
+        fs::write(unrelated.join("KEEP"), b"keep").unwrap();
+        let err = validate_existing_swap_target(&unrelated, "acme", &source, timeout, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
+        );
+        assert_eq!(fs::read(unrelated.join("KEEP")).unwrap(), b"keep");
+
+        // invalid .git regular file → SwapTargetUnmanaged
+        let bad_gitfile = tmp.path().join("bad-gitfile");
+        fs::create_dir_all(&bad_gitfile).unwrap();
+        fs::write(bad_gitfile.join(".git"), b"not a gitdir").unwrap();
+        fs::write(bad_gitfile.join("KEEP"), b"keep").unwrap();
+        let err = validate_existing_swap_target(&bad_gitfile, "acme", &source, timeout, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
+        );
+        // empty .git directory → SwapTargetUnmanaged
+        let empty_git = tmp.path().join("empty-git");
+        fs::create_dir_all(empty_git.join(".git")).unwrap();
+        fs::write(empty_git.join("KEEP"), b"keep").unwrap();
+        let err = validate_existing_swap_target(&empty_git, "acme", &source, timeout, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
+        );
+        // .git symlink → SwapTargetUnmanaged
+        let symlink_git = tmp.path().join("symlink-git");
+        fs::create_dir_all(&symlink_git).unwrap();
+        fs::write(symlink_git.join("KEEP"), b"keep").unwrap();
+        symlink(managed.join(".git"), symlink_git.join(".git")).unwrap();
+        let err = validate_existing_swap_target(&symlink_git, "acme", &source, timeout, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
+        );
+
+        // unrelated git repo without origin/manifest → SwapTargetUnmanaged (not treated as managed catalog)
+        let no_origin = tmp.path().join("no-origin-user-repo");
+        fs::create_dir_all(&no_origin).unwrap();
+        git(&["init", "-q"], &no_origin);
+        fs::write(no_origin.join("KEEP"), b"keep").unwrap();
+        let err = validate_existing_swap_target(&no_origin, "acme", &source, timeout, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
+        );
+        assert_eq!(fs::read(no_origin.join("KEEP")).unwrap(), b"keep");
+
+        // #326 九轮 🟡7：git worktree 的 .git 是 regular gitfile（指向外部 gitdir）→ 拒绝，保留工作树文件；
+        // 不复用/改写外部 gitdir，也不让 swap 使主仓 worktree 悬空。
+        let main = tmp.path().join("main-repo");
+        fs::create_dir_all(&main).unwrap();
+        git(&["init", "-q"], &main);
+        git(
+            &["remote", "add", "origin", "https://example.com/acme.git"],
+            &main,
+        );
+        fs::write(main.join("f"), b"x").unwrap();
+        git(&["add", "-A"], &main);
+        git(&["commit", "-qm", "init"], &main);
+        let worktree = tmp.path().join("worktree");
+        git(
+            &["worktree", "add", "-q", worktree.to_str().unwrap()],
+            &main,
+        );
+        assert!(
+            worktree.join(".git").is_file(),
+            "worktree .git must be gitdir file"
+        );
+        fs::write(worktree.join("USER-KEEP.txt"), b"keep").unwrap();
+        let err = validate_existing_swap_target(&worktree, "acme", &source, timeout, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
+        );
+        assert_eq!(fs::read(worktree.join("USER-KEEP.txt")).unwrap(), b"keep");
+        assert!(
+            worktree.join(".git").is_file(),
+            "worktree gitfile untouched"
+        );
+    }
+
+    /// #326 十轮 🟡7/🟡8：非破坏性复用校验接受合法 git worktree（`.git` gitfile），但共享离线复用
+    /// 校验仍要求 origin 同源（异源同名清单拒绝）；`.git` symlink 依然拒绝。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn validate_existing_clone_reuse_worktree_and_hetero_origin_326() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let timeout = Duration::from_secs(10);
+        let source = serde_json::json!({"type": "git", "url": "https://example.com/acme.git"});
+        let main = tmp.path().join("main-repo");
+        fs::create_dir_all(main.join(".tfrobot-plugin")).unwrap();
+        fs::write(
+            main.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"acme","plugins":[]}"#,
+        )
+        .unwrap();
+        git(&["init", "-q"], &main);
+        git(
+            &["remote", "add", "origin", "https://example.com/acme.git"],
+            &main,
+        );
+        git(&["add", "-A"], &main);
+        git(&["commit", "-qm", "init"], &main);
+        let worktree = tmp.path().join("worktree");
+        git(
+            &["worktree", "add", "-q", worktree.to_str().unwrap()],
+            &main,
+        );
+        assert!(worktree.join(".git").is_file());
+        assert!(
+            validate_existing_clone_reuse_target(&worktree, "acme", &source, timeout, None)
+                .await
+                .unwrap(),
+            "non-destructive reuse must accept legal worktree gitfile"
+        );
+        let decision = validate_marketplace_clone_offline_reuse(
+            "acme",
+            Some("acme"),
+            &source,
+            &worktree,
+            tmp.path(),
+            timeout,
+            None,
+        )
+        .await
+        .expect("offline reuse must accept managed worktree with matching origin");
+        assert_eq!(decision.applied_baseline.as_deref(), Some("acme"));
+
+        // 异源 git 仓 + 同名合法 manifest → 共享离线复用校验拒绝。
+        let hetero = tmp.path().join("hetero");
+        fs::create_dir_all(hetero.join(".tfrobot-plugin")).unwrap();
+        fs::write(
+            hetero.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"acme","plugins":[]}"#,
+        )
+        .unwrap();
+        fs::write(hetero.join("KEEP.txt"), b"keep").unwrap();
+        git(&["init", "-q"], &hetero);
+        git(
+            &["remote", "add", "origin", "https://example.com/other.git"],
+            &hetero,
+        );
+        git(&["add", "-A"], &hetero);
+        git(&["commit", "-qm", "init"], &hetero);
+        let err = validate_marketplace_clone_offline_reuse(
+            "acme",
+            Some("acme"),
+            &source,
+            &hetero,
+            tmp.path(),
+            timeout,
+            None,
+        )
+        .await
+        .expect_err("hetero-origin same-name manifest must be rejected by offline reuse");
+        assert!(
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
+        );
+        assert_eq!(fs::read(hetero.join("KEEP.txt")).unwrap(), b"keep");
+
+        // `.git` symlink → 非破坏性复用仍拒绝（只允许 regular worktree gitfile）。
+        let link_git = tmp.path().join("link-git");
+        fs::create_dir_all(link_git.join(".tfrobot-plugin")).unwrap();
+        fs::write(
+            link_git.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"acme","plugins":[]}"#,
+        )
+        .unwrap();
+        symlink(main.join(".git"), link_git.join(".git")).unwrap();
+        let err = validate_existing_clone_reuse_target(&link_git, "acme", &source, timeout, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
+        );
     }
 }
