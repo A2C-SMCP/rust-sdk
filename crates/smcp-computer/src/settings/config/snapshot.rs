@@ -41,14 +41,15 @@ use crate::mcp_clients::model::{BundleId, MCPServerConfig, MCPServerInput};
 use crate::skills::home::resolve_skill_home;
 
 use super::super::mcp_config::{resolve_mcp_config, ResolveMcpConfigArgs};
-use super::super::recovery::collect_enabled_bundled_servers;
+use super::super::recovery::collect_enabled_bundled_servers_with_accounts;
 use super::super::schema::{validate_settings, SettingsScope, SettingsValidationError};
 use super::super::scope::{
     load_settings_file, merge_layers, resolve_cwd, user_settings_path, workdir_local_settings_path,
     workdir_project_settings_path, EnvMap,
 };
 use super::super::store::{
-    installed_plugins_intent_path, known_marketplaces_path, load_installed_plugins_intent_strict,
+    installed_plugins_intent_path, installed_plugins_path, known_marketplaces_path,
+    load_installed_plugins_intent_strict, load_installed_plugins_strict_gc,
     load_known_marketplaces_strict,
 };
 
@@ -363,8 +364,8 @@ pub struct SnapshotArgs<'a> {
     pub embed_servers: &'a [MCPServerConfig],
 }
 
-/// 快照内部治理 store 读取结果（#326 十一轮 🟡7）：供 governance 复用同一份 strict 读取 account/错误，
-/// 避免双读文件造成并发窗口下投影与诊断矛盾。
+/// 快照内部治理 store 读取结果（#326 十一/十二轮 🟡7）：供 bundled 投影与 governance 复用同一份
+/// strict 读取 account/错误（known/intent/ledger 各读一次），避免双读文件造成并发窗口下投影与诊断矛盾。
 pub(crate) struct SnapshotStoreReadState {
     /// strict 读取的 known account（读取失败时为空）。
     pub(crate) known: crate::settings::reconciler::KnownMarketplaces,
@@ -372,6 +373,10 @@ pub(crate) struct SnapshotStoreReadState {
     pub(crate) known_error: Option<String>,
     /// intent strict 读取失败原因（原始错误文本；调用方负责脱敏展示）。
     pub(crate) intent_error: Option<String>,
+    /// strict 读取的 ledger account（读取失败时为空）。
+    pub(crate) ledger: crate::settings::reconciler::InstalledPlugins,
+    /// ledger strict 读取失败原因（原始错误文本；调用方负责脱敏展示）。
+    pub(crate) ledger_error: Option<String>,
 }
 
 /// 解析统一 `ComputerConfig` 快照 = 多 scope reconcile 投影（读，无写）/ resolve the unified snapshot.
@@ -384,8 +389,8 @@ pub fn resolve_snapshot(args: SnapshotArgs<'_>) -> ComputerConfigSnapshot {
     resolve_snapshot_with_stores(args).0
 }
 
-/// [`resolve_snapshot`] 内部变体：额外返回本次 strict 读取的治理 account/错误，供 governance 投影与诊断
-/// 同源复用（单次读取 known/intent）。
+/// [`resolve_snapshot`] 内部变体：额外返回本次 strict 读取的治理 account/错误，供 bundled 投影与
+/// governance 投影/诊断同源复用（单次读取 known/intent/ledger）。
 pub(crate) fn resolve_snapshot_with_stores(
     args: SnapshotArgs<'_>,
 ) -> (ComputerConfigSnapshot, SnapshotStoreReadState) {
@@ -445,39 +450,10 @@ pub(crate) fn resolve_snapshot_with_stores(
         layers.iter().rev().map(|(_, m)| m.clone()).collect();
     let merged = merge_layers(&low_to_high);
 
-    // --- #137 A4：origin=plugin 读侧投影（协议 `runtime-contract.md` §2.5 第5条：运行期权威配置集 MUST
-    //     携 origin；机制不钉 ⇒ 采 **scope 纯推导**，不落盘、每次从声明式输入重建）。已启用 plugin 的 bundled
-    //     server 以最低基线 `origin=plugin` 追加；文件 scope 已声明同 `bundle_id` 者**吸收**之（user > plugin）。
-    //     home 缺省 → 无账本 → 跳过。plugin 声明 **不进** [`resolve_mcp_config`]（审批门迭代集）——本投影是**独立
-    //     的读侧权威集**，供 managedBy(F1) / `bundled`(#138) / 回收判据(#139) 消费，与审批门输入两条线（F8）。---
-    if let Some(home_path) = home {
-        for rec in collect_enabled_bundled_servers(home_path, env, &merged) {
-            let bid = resolve_bundle_id(&rec.config);
-            if !claimed_bundle_ids.insert(bid) {
-                // 文件 scope（user/project/local/flag/policy）已占用同 bundle_id ⇒ user > plugin，吸收基线。
-                continue;
-            }
-            let name = rec.config.name().to_string();
-            // **不**写 `provenance` 映射：该映射是**写目标消解输入**（写侧只认可写声明面），plugin 基线 runtime-only
-            // 不落盘、不可写（`writable_scope(Plugin)=None`）——若混入，`write_target`/`add_or_update_server` 会把
-            // 「用户声明同 display 名（异 bundle_id）的新 server」误判 plugin-owned 而拒写（回归 #127/#131）。
-            // 读侧权威集（bundled/#138 · managedBy/F1）经 `McpServerView.origin` 表达，与写侧 provenance 两条线。
-            servers.push(McpServerView {
-                name,
-                origin: ProvenanceScope::Plugin,
-                // plugin 非预信任（install∧enable 门保证、不走 settings 信任面；MUST 不进审批门迭代）。
-                trusted_origin: false,
-                // origin == Plugin ⇒ bundled=true（#138 全表 `origin == Plugin` 推导，此条恒真）。
-                bundled: true,
-                config: rec.config,
-            });
-        }
-    }
-    let mcp = McpConfigView { servers };
-
     // --- marketplace 治理 / marketplace governance ---
     // #326 十轮/十一轮 🟡6/🟡7：只读快照必须 strict 读取治理状态（不触发 loose `.corrupt-*` 改名/备份）；
-    // 损坏 → 降级空投影 + 诊断（含路径/原因，脱敏后输出）。原始 account/错误返回给 governance 复用。
+    // 损坏 → 降级空投影 + 诊断（含路径/原因，脱敏后输出）。原始 account/错误返回给 bundled 投影与
+    // governance 复用（单次读取 known/intent/ledger）。
     let mut known_error = None;
     let mk_account = match load_known_marketplaces_strict(home, env) {
         Ok(file) => file.account,
@@ -525,6 +501,57 @@ pub(crate) fn resolve_snapshot_with_stores(
             Default::default()
         }
     };
+    // #326 十二轮 🟡7：ledger 与 known/intent 同为单次 strict 读取，account/错误既供 bundled 投影也供
+    // governance 复用（同一快照投影与诊断严格同源）。
+    let mut ledger_error = None;
+    let ledger_account = match load_installed_plugins_strict_gc(home, env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            ledger_error = Some(e.to_string());
+            diagnostics.push(governance_store_validation_error(
+                "installed_plugins.json",
+                &installed_plugins_path(home, env),
+                &e,
+            ));
+            Default::default()
+        }
+    };
+
+    // --- #137 A4：origin=plugin 读侧投影（协议 `runtime-contract.md` §2.5 第5条：运行期权威配置集 MUST
+    //     携 origin；机制不钉 ⇒ 采 **scope 纯推导**，不落盘、每次从声明式输入重建）。已启用 plugin 的 bundled
+    //     server 以最低基线 `origin=plugin` 追加；文件 scope 已声明同 `bundle_id` 者**吸收**之（user > plugin）。
+    //     home 缺省 → 无账本 → 跳过。plugin 声明 **不进** [`resolve_mcp_config`]（审批门迭代集）——本投影是**独立
+    //     的读侧权威集**，供 managedBy(F1) / `bundled`(#138) / 回收判据(#139) 消费，与审批门输入两条线（F8）。---
+    if let Some(home_path) = home {
+        for rec in collect_enabled_bundled_servers_with_accounts(
+            home_path,
+            &intent_account,
+            &ledger_account,
+            &merged,
+        ) {
+            let bid = resolve_bundle_id(&rec.config);
+            if !claimed_bundle_ids.insert(bid) {
+                // 文件 scope（user/project/local/flag/policy）已占用同 bundle_id ⇒ user > plugin，吸收基线。
+                continue;
+            }
+            let name = rec.config.name().to_string();
+            // **不**写 `provenance` 映射：该映射是**写目标消解输入**（写侧只认可写声明面），plugin 基线 runtime-only
+            // 不落盘、不可写（`writable_scope(Plugin)=None`）——若混入，`write_target`/`add_or_update_server` 会把
+            // 「用户声明同 display 名（异 bundle_id）的新 server」误判 plugin-owned 而拒写（回归 #127/#131）。
+            // 读侧权威集（bundled/#138 · managedBy/F1）经 `McpServerView.origin` 表达，与写侧 provenance 两条线。
+            servers.push(McpServerView {
+                name,
+                origin: ProvenanceScope::Plugin,
+                // plugin 非预信任（install∧enable 门保证、不走 settings 信任面；MUST 不进审批门迭代）。
+                trusted_origin: false,
+                // origin == Plugin ⇒ bundled=true（#138 全表 `origin == Plugin` 推导，此条恒真）。
+                bundled: true,
+                config: rec.config,
+            });
+        }
+    }
+    let mcp = McpConfigView { servers };
+
     let mut installed: Vec<PluginRecordView> =
         Vec::with_capacity(intent_account.installed_plugins.len());
     for id in &intent_account.installed_plugins {
@@ -594,6 +621,8 @@ pub(crate) fn resolve_snapshot_with_stores(
             known: mk_account,
             known_error,
             intent_error,
+            ledger: ledger_account,
+            ledger_error,
         },
     )
 }
@@ -1758,6 +1787,59 @@ mod tests {
                 "{case}: no backup/lock files"
             );
         }
+    }
+
+    /// #326 十二轮 🟡7：ledger strict 读取与 known/intent 同为快照单次读取——同一 snapshot 中
+    /// bundled server 投影、诊断与返回给 governance 的 account/错误严格同源（损坏账本不投影 plugin
+    /// server，且错误同时出现在 state 与 snapshot diagnostics）。
+    #[test]
+    fn snapshot_ledger_strict_read_shared_by_bundled_projection_and_state_326() {
+        let tmp = TempDir::new().unwrap();
+        let env = xdg_env(&tmp);
+        let home = tmp.path().join("home");
+        let wd = tmp.path().join("wd");
+        let install = home.join("plugins").join("audit");
+        seed_enabled_plugin(&home, &install, "plug-srv", "p");
+        write(
+            &user_settings_path(Some(&env)),
+            r#"{"enabledPlugins": {"audit@acme": true}}"#,
+        );
+        let ledger = installed_plugins_path(Some(&home), Some(&env));
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&ledger, corrupt).unwrap();
+
+        let (snap, state) = resolve_snapshot_with_stores(SnapshotArgs {
+            cwd: Some(&wd),
+            env: Some(&env),
+            home: Some(&home),
+            managed_mcp_path: Some(&no_managed(&tmp)),
+            ..Default::default()
+        });
+        assert!(
+            state
+                .ledger_error
+                .as_deref()
+                .is_some_and(|e| e.contains("installed_plugins.json")),
+            "state must carry ledger strict error: {:?}",
+            state.ledger_error
+        );
+        assert!(
+            state.ledger.plugins.is_empty(),
+            "corrupt ledger account must degrade empty"
+        );
+        assert!(
+            snap.mcp.servers.iter().all(|s| s.name != "plug-srv"),
+            "corrupt ledger must not project bundled plugin server in same snapshot: {:?}",
+            snap.mcp.servers
+        );
+        assert!(
+            snap.diagnostics.iter().any(|d| {
+                d.field == "installed_plugins.json" && d.reason.contains("installed_plugins.json")
+            }),
+            "snapshot diagnostics must derive from same strict ledger read: {:?}",
+            snap.diagnostics
+        );
+        assert_eq!(std::fs::read(&ledger).unwrap(), corrupt);
     }
 
     /// #326 十一轮 🟡3：strict intent loader 透传的 local-only（no-`@`）id 不得进入快照投影

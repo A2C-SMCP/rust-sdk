@@ -477,6 +477,8 @@ struct PlanContext {
     plan: MarketplaceMigrationPlan,
     user_path: PathBuf,
     update_declarations: bool,
+    /// strict 读失败的治理文件**结构化路径**（#326 十二轮 🟡10；不从 reason 文本反推，支持含 `": "` 的路径）。
+    corrupt_path: Option<PathBuf>,
     /// `installed_plugins_intent.json` 在本轮开始时缺失（pre-v0.3.0 home）。
     intent_missing: bool,
     /// intent 缺失时用于 seed 的账本/启用 pid 全集（保序去重）。
@@ -497,31 +499,42 @@ fn load_context(
     let user_path = user_settings_path(env);
     // 严格只读：损坏 → 命令级 blocked，不触发 load_* 的 .corrupt 改名备份。
     let mut corrupt: Option<String> = None;
+    let mut corrupt_path: Option<PathBuf> = None;
     let known = match load_known_marketplaces_strict(Some(home), env) {
         Ok(v) => v,
         Err(e) => {
             corrupt = Some(format!("known_marketplaces.json: {e}"));
+            corrupt_path = Some(known_marketplaces_path(Some(home), env));
             empty_known_marketplaces()
         }
     };
     let ledger = match load_installed_plugins_strict(Some(home), env) {
         Ok(v) => v,
         Err(e) => {
-            corrupt.get_or_insert_with(|| format!("installed_plugins.json: {e}"));
+            if corrupt.is_none() {
+                corrupt = Some(format!("installed_plugins.json: {e}"));
+                corrupt_path = Some(installed_plugins_path(Some(home), env));
+            }
             empty_installed_plugins()
         }
     };
     let intent = match load_installed_plugins_intent_strict(Some(home), env) {
         Ok(v) => v,
         Err(e) => {
-            corrupt.get_or_insert_with(|| format!("installed_plugins_intent.json: {e}"));
+            if corrupt.is_none() {
+                corrupt = Some(format!("installed_plugins_intent.json: {e}"));
+                corrupt_path = Some(installed_plugins_intent_path(Some(home), env));
+            }
             empty_installed_plugins_intent()
         }
     };
     let user_map = match raw_write::read_strict_map(&user_path) {
         Ok(v) => v,
         Err(e) => {
-            corrupt.get_or_insert_with(|| format!("{}: {e}", user_path.display()));
+            if corrupt.is_none() {
+                corrupt = Some(format!("{}: {e}", user_path.display()));
+                corrupt_path = Some(user_path.clone());
+            }
             Map::new()
         }
     };
@@ -538,13 +551,12 @@ fn load_context(
             } else {
                 value.is_array()
             };
-            if !ok {
-                corrupt.get_or_insert_with(|| {
-                    format!(
-                        "{}: field {field:?} has an unexpected type",
-                        user_path.display()
-                    )
-                });
+            if !ok && corrupt.is_none() {
+                corrupt = Some(format!(
+                    "{}: field {field:?} has an unexpected type",
+                    user_path.display()
+                ));
+                corrupt_path = Some(user_path.clone());
             }
         }
     }
@@ -557,6 +569,7 @@ fn load_context(
             },
             user_path,
             update_declarations: options.update_declarations,
+            corrupt_path,
             intent_missing: false,
             seed_intent_pids: Vec::new(),
             pre_hashes: BTreeMap::new(),
@@ -767,6 +780,7 @@ fn load_context(
         plan,
         user_path,
         update_declarations: options.update_declarations,
+        corrupt_path: None,
         intent_missing,
         seed_intent_pids,
         pre_hashes,
@@ -2795,11 +2809,12 @@ fn resume_from_journal(
         },
         secrets,
     )?;
-    // #326 十一轮 🟡8：恢复入口即发现治理状态损坏 → 直接 StateCorrupt（不做 seed/写入/空账本报告）。
+    // #326 十一/十二轮 🟡8/🟡10：恢复入口即发现治理状态损坏 → 直接 StateCorrupt（不做 seed/写入/空账本报告）；
+    // 路径取自 load_context 保留的结构化 PathBuf（不从 reason 文本 `split_once(": ")` 反推）。
     if let Some(reason) = &ctx.plan.corrupt {
-        let path = reason
-            .split_once(": ")
-            .map(|(p, _)| PathBuf::from(p))
+        let path = ctx
+            .corrupt_path
+            .clone()
             .unwrap_or_else(|| PathBuf::from("governance-state"));
         return Err(MarketplaceMigrationError::StateCorrupt {
             path,
@@ -4251,5 +4266,62 @@ mod tests {
                 "{case}: no loose backup rename: {names:?}"
             );
         }
+    }
+
+    /// #326 十二轮 🟡10：resume 遇损坏治理文件时 StateCorrupt.path 取自结构化 PathBuf，
+    /// 不从 reason 文本 `split_once(": ")` 反推——含 `": "` 的自定义 home 路径保持完整、不截断/不重复。
+    #[test]
+    fn resume_corrupt_path_with_colon_separator_preserved_326() {
+        let td = TempDir::new().unwrap();
+        let home = td.path().join("home: with colon");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = unit_env(&td);
+        let secrets = SecretStore::new();
+        seed_unit(&home, "old-name", "team-tools");
+        std::fs::write(
+            installed_plugins_intent_path(Some(&home), Some(&env)),
+            r#"{"version":1,"installedPlugins":[]}"#,
+        )
+        .unwrap();
+        let ctx = load_context(
+            &home,
+            Some(&env),
+            None,
+            MarketplaceMigrationOptions::default(),
+            &secrets,
+        )
+        .unwrap();
+        let report = apply_fresh(&ctx, Some(&env), &secrets, Some("after-rename")).unwrap();
+        assert_eq!(report.status(), MigrationStatus::Partial);
+        let journal_path = home.join(MIGRATION_JOURNAL_FILENAME);
+        let mut meta = read_journal(&journal_path).unwrap();
+        let target = known_marketplaces_path(Some(&home), Some(&env));
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&target, corrupt).unwrap();
+        meta.post_hashes
+            .insert("known_marketplaces.json".to_string(), hex(corrupt));
+        write_journal(&home, &meta).unwrap();
+
+        let err = resume_marketplace_name_migration(&home, Some(&env), None, &secrets)
+            .expect_err("corrupt known during resume must fail strict");
+        match err {
+            MarketplaceMigrationError::StateCorrupt { path, reason } => {
+                assert_eq!(
+                    path, target,
+                    "StateCorrupt.path must be the exact structured path (colon preserved)"
+                );
+                assert!(
+                    path.to_string_lossy().contains("home: with colon"),
+                    "colon-separated home must not be truncated: {}",
+                    path.display()
+                );
+                assert!(
+                    reason.starts_with("known_marketplaces.json: "),
+                    "reason keeps structured file prefix: {reason}"
+                );
+            }
+            other => panic!("expected StateCorrupt, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), corrupt);
     }
 }

@@ -1540,6 +1540,7 @@ pub async fn reconcile(
                         Some((staged.commit_sha.clone(), staged.manifest_digest.clone()));
                     MarketplaceStageOutcome {
                         registered: staged.registered,
+                        failed_plugins: staged.failed_plugins,
                         changed: false,
                         failure: staged.failure,
                         failure_class: staged.failure_class,

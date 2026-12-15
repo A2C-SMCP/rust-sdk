@@ -222,19 +222,22 @@ fn load_trusted(env: Option<&EnvMap>) -> Vec<String> {
     read_string_array(&existing, FIELD_TRUSTED_MARKETPLACES)
 }
 
-fn record_trust(name: &str, env: Option<&EnvMap>) -> std::io::Result<()> {
+fn record_trust(name: &str, env: Option<&EnvMap>) -> std::io::Result<bool> {
     let path = user_settings_path(env);
     // #253：strict raw RMW——只改 trustedMarketplaces，保留其余字段（含非法兄弟条目）；
     // 非数组 / 畸形 JSON / 根非对象 → fail-closed（marketplace_add 据此返回用户错误）。
+    // #326 十二轮 🟡3：返回值 = 是否在 settings 锁内实际插入（并发 add 只有独占插入者负责撤销）。
+    let mut inserted = false;
     raw_write::update_raw_settings(&path, false, |map| {
         let arr = raw_write::array_field_mut(map, FIELD_TRUSTED_MARKETPLACES, &path)?;
         if !arr.iter().any(|v| v.as_str() == Some(name)) {
             arr.push(Value::String(name.to_string()));
+            inserted = true;
         }
         Ok(())
     })
     .map_err(raw_write::RawWriteError::into_io_error)?;
-    Ok(())
+    Ok(inserted)
 }
 
 fn revoke_trust(name: &str, env: Option<&EnvMap>) -> std::io::Result<()> {
@@ -274,9 +277,10 @@ pub struct MarketplaceAddOptions<'a> {
 
 /// 添加新 marketplace（trust 门 → clone/读清单定名 → 注册 → 成功落 trust）/ add a marketplace。
 ///
-/// **薄封装**：#272 起注册名由清单顶层 `name` 决定，信任确认只能展示脱敏 URL。#326 十一轮 🔴1：
-/// trust 在 add **提交前**经提交钩子持久化——trust 写失败则 add 完全不执行（known/registry/.plugins
-/// 零净变更）；提交成功后 add 自身失败则 best-effort 撤销本次新增的 trust。
+/// **薄封装**：#272 起注册名由清单顶层 `name` 决定，信任确认只能展示脱敏 URL。#326 十一/十二轮 🔴1：
+/// trust 在 add **提交前**经提交钩子持久化——trust 写失败则中止 add（known/registry/.plugins 三个治理面
+/// 与外部树零净变更，临时 staging clone 由 Drop 清理；不承诺零网络 clone）；提交成功后 add 自身失败则
+/// best-effort 撤销本次独占新增的 trust（预置/并发已存在 trust 保留）。
 pub async fn marketplace_add(
     registry: &mut SkillRegistry,
     home: &Path,
@@ -329,24 +333,21 @@ pub async fn marketplace_add(
             flag_settings_path: opts.flag_settings_path,
             policy_settings: None,
         },
-        |name| {
-            let already_trusted = load_trusted(env).iter().any(|t| t == name);
-            match record_trust(name, env) {
-                Ok(()) => {
-                    if !already_trusted {
-                        newly_trusted = Some(name.to_string());
-                    }
-                    Ok(())
+        |name| match record_trust(name, env) {
+            Ok(inserted) => {
+                if inserted {
+                    newly_trusted = Some(name.to_string());
                 }
-                Err(e) => {
-                    trust_error = Some((name.to_string(), e));
-                    // 回调错误仅用于中止 add；CLI 此处按 trust_error 输出真实错误。
-                    Err(GovernanceError::Validation(
-                        crate::skills::MarketplaceStageError::WorkDirIo {
-                            marketplace: name.to_string(),
-                        },
-                    ))
-                }
+                Ok(())
+            }
+            Err(e) => {
+                trust_error = Some((name.to_string(), e));
+                // 回调错误仅用于中止 add；CLI 此处按 trust_error 输出真实错误。
+                Err(GovernanceError::Validation(
+                    crate::skills::MarketplaceStageError::WorkDirIo {
+                        marketplace: name.to_string(),
+                    },
+                ))
             }
         },
     )
@@ -397,9 +398,10 @@ pub async fn marketplace_add(
             }
             if let Some(name) = newly_trusted {
                 if let Err(revoke_err) = revoke_trust(&name, env) {
-                    msg_dim(&format!(
+                    // #326 十二轮 🟡4：告警写 stderr，绝不污染 `--json` 的 stdout 纯 JSON 输出。
+                    eprintln!(
                         "warning: failed to revoke trust for {name:?} after add failure: {revoke_err}"
-                    ));
+                    );
                 }
             }
             match e {
@@ -1596,7 +1598,7 @@ mod tests {
 
     #[tokio::test]
     async fn trust_write_failure_rolls_back_new_registration() {
-        // #272/#326 十一轮：trust 在提交前经钩子落盘；写失败 → add 不执行（零残留）。
+        // #272/#326 十一/十二轮：trust 在提交前经钩子落盘；写失败 → 三治理面零净变更 + staging 无残留。
         let dir = tempdir().unwrap();
         let home = dir.path();
         let env = test_env(home);
@@ -1620,6 +1622,52 @@ mod tests {
         assert_eq!(code, EXIT_USER_ERROR);
         assert!(load_mps(home, Some(&env)).marketplaces.is_empty());
         assert!(!home.join("marketplace/team-tools").exists());
+        assert!(
+            !home.join("marketplace/.staging").exists(),
+            "trust 失败后 staging 临时 clone 与空 .staging 父目录必须清理无残留"
+        );
+    }
+
+    /// #326 十二轮 🟡11：fresh add 的 trust 钩子在 prepare clone 之后触发——文档只承诺三治理面
+    /// 零净变更，临时 staging clone/空 `.staging` 父目录必须清理，无残留/无 known/无 trust。
+    #[tokio::test]
+    async fn trust_write_failure_fresh_add_cleans_staging_parent_residue_326() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        let url = build_marketplace_repo(&dir.path().join("repo"), "team-tools");
+        let settings_path = user_settings_path(Some(&env));
+        std::fs::create_dir_all(&settings_path).unwrap();
+        let mut registry = SkillRegistry::new();
+        let code = marketplace_add(
+            &mut registry,
+            home,
+            Some(&env),
+            &url,
+            MarketplaceAddOptions {
+                trust: true,
+                json_output: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert!(
+            !home.join("marketplace/.staging").exists(),
+            "empty .staging parent dir must be removed"
+        );
+        assert!(
+            !home.join("marketplace/.trash").exists(),
+            "no trash residue expected"
+        );
+        assert!(!home.join("marketplace/team-tools").exists());
+        assert!(load_known_marketplaces_strict(Some(home), Some(&env))
+            .unwrap()
+            .account
+            .marketplaces
+            .is_empty());
+        assert!(registry.is_empty());
+        assert!(load_trusted(Some(&env)).is_empty());
     }
 
     #[tokio::test]
@@ -1949,6 +1997,58 @@ mod tests {
             !home.join("marketplace/team-tools").exists(),
             "failed add after guard must not leave clone"
         );
+    }
+
+    /// #326 十二轮 🟡3：已存在的 trust 在 add 后续失败时不得被撤销（只有独占插入者才负责 rollback）。
+    #[tokio::test]
+    async fn trust_prewrite_preserves_preexisting_trust_on_add_failure_326() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        let url = build_marketplace_repo(&dir.path().join("repo"), "team-tools");
+        // 预置 trust：重复 record_trust 返回 false，不属本次新增。
+        assert!(record_trust("team-tools", Some(&env)).unwrap());
+        crate::settings::store::update_known_marketplaces(
+            |file| {
+                file.account.marketplaces.insert(
+                    "team-tools".to_string(),
+                    KnownMarketplaceEntry {
+                        manifest_name_baseline: Some("team-tools".to_string()),
+                        source: json!({"type": "git", "url": "https://example.com/other.git"}),
+                        extra: Default::default(),
+                    },
+                );
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        let mut registry = SkillRegistry::new();
+        let code = marketplace_add(
+            &mut registry,
+            home,
+            Some(&env),
+            &url,
+            MarketplaceAddOptions {
+                trust: true,
+                json_output: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert_eq!(
+            load_trusted(Some(&env)),
+            vec!["team-tools".to_string()],
+            "preexisting trust must survive add failure (no erroneous revoke)"
+        );
+        let known = load_known_marketplaces_strict(Some(home), Some(&env)).unwrap();
+        assert_eq!(
+            known.account.marketplaces["team-tools"].source["url"],
+            json!("https://example.com/other.git")
+        );
+        assert!(!home.join("marketplace/team-tools").exists());
+        assert!(!home.join("marketplace/.staging").exists());
     }
 
     /// #326 十一轮 🟡5：`--name` 已知 + 本地终态错误（改名/非 git/ symlink）直接上抛为本地身份/路径
@@ -2786,9 +2886,65 @@ mod tests {
         write_trust_file(&path, r#"{"trustedMarketplaces":["skills"]}"#);
         let before_mtime = trust_mtime(&path);
         let before_bytes = std::fs::read(&path).unwrap();
-        record_trust("skills", Some(&env)).unwrap();
+        let inserted = record_trust("skills", Some(&env)).unwrap();
+        assert!(!inserted, "既有 trust 不得报告为本次插入");
         assert_eq!(trust_mtime(&path), before_mtime);
         assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
+    }
+
+    /// #326 十二轮 🟡3：`record_trust` 返回锁内是否实际插入——预置 trust 保留、重复返回 false；
+    /// 并发同 name 写入仅一个调用者获得 true（独占插入者负责 rollback 撤销），settings 仅一条。
+    #[test]
+    fn record_trust_inserted_flag_preexisting_and_concurrent_single_winner_326() {
+        let dir = tempdir().unwrap();
+        let env = test_env(dir.path());
+        let path = trust_path(&env);
+        write_trust_file(&path, r#"{"keep":1,"trustedMarketplaces":["preexisting"]}"#);
+        assert!(
+            !record_trust("preexisting", Some(&env)).unwrap(),
+            "预置 trust 必须返回 false（不得被调用方撤销）"
+        );
+        assert!(
+            record_trust("new-one", Some(&env)).unwrap(),
+            "首次插入必须返回 true"
+        );
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["keep"], json!(1));
+        assert_eq!(
+            saved["trustedMarketplaces"],
+            json!(["preexisting", "new-one"])
+        );
+
+        // 并发：多个线程同时 record_trust 同一 name，仅一个锁内插入成功。
+        let race_dir = tempdir().unwrap();
+        let race_env = test_env(race_dir.path());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let inserted: Vec<bool> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..6)
+                .map(|_| {
+                    let env = race_env.clone();
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        record_trust("race", Some(&env)).unwrap()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("thread join"))
+                .collect()
+        });
+        assert_eq!(
+            inserted.iter().filter(|b| **b).count(),
+            1,
+            "exactly one caller must perform the lock-scoped insert: {inserted:?}"
+        );
+        assert_eq!(
+            load_trusted(Some(&race_env)),
+            vec!["race".to_string()],
+            "settings must contain a single race entry"
+        );
     }
 
     #[test]

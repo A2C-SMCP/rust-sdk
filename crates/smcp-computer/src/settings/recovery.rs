@@ -71,7 +71,10 @@ use serde_json::{Map, Value};
 use crate::mcp_clients::bundle_id::resolve_bundle_id;
 use crate::mcp_clients::model::{BundleId, MCPServerConfig};
 use crate::settings::installer::{materialize_plugin_record, PluginInstallError};
-use crate::settings::reconciler::{declared_marketplaces, source_for_log, REASON_SOURCE_CONFLICT};
+use crate::settings::reconciler::{
+    declared_marketplaces, source_for_log, InstalledPlugins, InstalledPluginsIntent,
+    REASON_SOURCE_CONFLICT,
+};
 use crate::settings::schema::{
     sanitized_marketplace_error, split_enabled_plugin_key, SettingsScope, SettingsValidationError,
     FIELD_EXTRA_KNOWN_MARKETPLACES,
@@ -86,8 +89,8 @@ use crate::skills::home::marketplace_skill_dir;
 use crate::skills::manifest::load_bundled_servers;
 use crate::skills::registry::SkillRegistry;
 use crate::skills::staging::{
-    dir_resolves_within, format_manifest_advisory, stage_marketplace_offline_or_clone_guarded,
-    DEFAULT_GIT_TIMEOUT,
+    dir_resolves_within, format_manifest_advisory,
+    stage_marketplace_offline_or_clone_guarded_with_mode, DEFAULT_GIT_TIMEOUT,
 };
 use crate::skills::{compare_marketplace_sources, MarketplaceSourceRelation};
 
@@ -530,19 +533,10 @@ pub(crate) async fn recover_marketplace_skills_with_mode(
             .unwrap_or(false);
 
         let snapshot = registry.clone();
-        // #326 十一轮 🟡2：preflight 失败后的只读 recovery 不允许缺 clone 时触网 clone/写盘；
-        // 缺目录直接记 failed_marketplace 并跳过（已有 clone 仍可离线恢复）。
-        if offline_no_clone && !marketplace_skill_dir(home, marketplace, &[]).exists() {
-            tracing::warn!(
-                marketplace = %marketplace,
-                "recover: offline-only recovery (preflight failed) requires existing clone; missing clone skipped without clone/write"
-            );
-            report.failed_marketplaces.push(marketplace.clone());
-            continue;
-        }
-        // #326 五/六轮：已有 clone 统一离线校验（清单/baseline/git 根）；不合法 fail-closed（不触网/不改写）；
-        // 仅缺失 clone 走 guarded refresh_marketplace_clone，绝不走 unguarded 直 clone。
-        let staged = stage_marketplace_offline_or_clone_guarded(
+        // #326 五/六/十一/十二轮：已有 clone 统一离线校验（清单/baseline/git 根）；不合法 fail-closed；
+        // 缺失 clone 仅非 offline_no_clone 时才走 guarded refresh_marketplace_clone。offline_no_clone
+        // 模式下传 guarded stage 与 inner（防 TOCTOU/目录消失后仍 clone），缺失目录返回结构化失败。
+        let staged = stage_marketplace_offline_or_clone_guarded_with_mode(
             marketplace,
             &record.source,
             record.manifest_name_baseline.as_deref(),
@@ -553,6 +547,7 @@ pub(crate) async fn recover_marketplace_skills_with_mode(
             DEFAULT_GIT_TIMEOUT,
             env,
             None,
+            offline_no_clone,
         )
         .await;
         // #325 五次复审 🟡7：stage 守卫拒绝 / clone 失败 / 清单不可读必须 fail-closed——不得把空
@@ -581,6 +576,7 @@ pub(crate) async fn recover_marketplace_skills_with_mode(
             );
         }
         let names = staged.registered;
+        let failed_plugins = staged.failed_plugins;
 
         // 降级判定（对齐 reconcile）：stage 吞错降级 → clone 树仍缺失即视为失败（源不可达 / 缺失且 clone 失败）。
         if !marketplace_skill_dir(home, marketplace, &[]).exists() {
@@ -591,7 +587,17 @@ pub(crate) async fn recover_marketplace_skills_with_mode(
             report.failed_marketplaces.push(marketplace.clone());
             continue;
         }
-        report.restored_plugins.extend(pids.iter().cloned());
+        // #326 十二轮 🟡5：per-plugin 失败不得计入 restored_plugins（并入 failed_rematerialize 诊断）。
+        for pid in pids {
+            let plugin = split_enabled_plugin_key(pid.as_str())
+                .map(|(plugin, _)| plugin)
+                .unwrap_or(pid.as_str());
+            if failed_plugins.iter().any(|failed| failed == plugin) {
+                report.failed_rematerialize.push(pid.clone());
+            } else {
+                report.restored_plugins.push(pid.clone());
+            }
+        }
         report.restored_skills.extend(names);
     }
 
@@ -632,6 +638,9 @@ pub struct BundledServerRecord {
 ///
 /// **无锁、纯读**：不持任何 Registry / manager 锁；调用方在释放 skill 写锁后逐个 `register_server`，避免
 /// 「skill 写锁 → mcp_manager 锁」相反序死锁。解析失败 → WARN 跳过该 plugin（降级、不阻断）。
+///
+/// 快照调用方应改用 `collect_enabled_bundled_servers_with_accounts`，复用同一次 strict 读取的
+/// intent/ledger account（保证同一快照投影与诊断同源、不二次读文件）。
 #[must_use]
 pub fn collect_enabled_bundled_servers(
     home: &Path,
@@ -661,6 +670,17 @@ pub fn collect_enabled_bundled_servers(
             return Vec::new();
         }
     };
+    collect_enabled_bundled_servers_with_accounts(home, &intent, &installed, declared)
+}
+
+/// #326 十二轮 🟡7：用调用方已 strict 读取的 intent/ledger account 投影 bundled servers，
+/// 避免 snapshot 二次读文件导致同一快照投影与诊断不一致。
+pub(crate) fn collect_enabled_bundled_servers_with_accounts(
+    home: &Path,
+    intent: &InstalledPluginsIntent,
+    installed: &InstalledPlugins,
+    declared: &Map<String, Value>,
+) -> Vec<BundledServerRecord> {
     let mut seen: HashSet<BundleId> = HashSet::new();
     let mut out: Vec<BundledServerRecord> = Vec::new();
 
@@ -3003,6 +3023,176 @@ mod tests {
         assert!(
             store_error_is_corrupt_read(&io_err),
             "InvalidData decode failure must be classified as corrupt read"
+        );
+    }
+
+    /// #326 十二轮 🟡5：离线恢复缺失外部 Git plugin 树时逐 plugin 降级跳过——该 pid 不得计入
+    /// restored_plugins，而归入 failed_rematerialize；同 marketplace 的本地 plugin 正常恢复。
+    #[tokio::test]
+    async fn recover_offline_missing_external_git_plugin_tree_attributed_failed_326() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let plugin_repo = tmp.path().join("plugin-repo");
+        let plugin_skill = plugin_repo.join("skills/code-review");
+        fs::create_dir_all(&plugin_skill).unwrap();
+        fs::write(
+            plugin_skill.join("SKILL.md"),
+            "---\nname: code-review\ndescription: external\n---\nbody",
+        )
+        .unwrap();
+        git(&["init", "-q"], &plugin_repo);
+        git(&["add", "-A"], &plugin_repo);
+        git(&["commit", "-qm", "init"], &plugin_repo);
+
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".tfrobot-plugin")).unwrap();
+        fs::write(
+            repo.join(".tfrobot-plugin/marketplace.json"),
+            serde_json::json!({
+                "name": "acme",
+                "plugins": [
+                    {"name": "audit", "source": "./plugins/audit"},
+                    {"name": "gitplug", "source": {
+                        "source": "url",
+                        "url": format!("file://{}", plugin_repo.display())
+                    }}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let local_skill = repo.join("plugins/audit/skills/code-review");
+        fs::create_dir_all(&local_skill).unwrap();
+        fs::write(
+            local_skill.join("SKILL.md"),
+            "---\nname: code-review\ndescription: local\n---\nbody",
+        )
+        .unwrap();
+        git(&["init", "-q"], &repo);
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "init"], &repo);
+        let url = format!("file://{}", repo.display());
+        let source = json!({"type": "git", "url": url});
+        let clone = home.join("marketplace/acme");
+        fs::create_dir_all(clone.parent().unwrap()).unwrap();
+        git(
+            &["clone", "-q", url.as_str(), clone.to_str().unwrap()],
+            &home,
+        );
+        update_known_marketplaces(
+            move |file| {
+                file.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::reconciler::KnownMarketplaceEntry {
+                        manifest_name_baseline: Some("acme".to_string()),
+                        source,
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        seed_intent(&home, &["audit@acme", "gitplug@acme"]);
+        let declared = declared_enabled(&["audit@acme", "gitplug@acme"]);
+        let mut reg = SkillRegistry::new();
+        let report = recover_marketplace_skills(&mut reg, &home, None, &declared).await;
+        assert!(
+            report.restored_plugins.contains(&"audit@acme".to_string()),
+            "{report:?}"
+        );
+        assert!(
+            !report
+                .restored_plugins
+                .contains(&"gitplug@acme".to_string()),
+            "per-plugin failed must not be reported restored: {report:?}"
+        );
+        assert_eq!(
+            report.failed_rematerialize,
+            vec!["gitplug@acme".to_string()],
+            "missing external git plugin tree must be attributed failed: {report:?}"
+        );
+        assert!(report.failed_marketplaces.is_empty(), "{report:?}");
+        assert!(reg.resolve("audit:code-review").is_some());
+        assert!(reg.resolve("gitplug:code-review").is_none());
+        assert!(!home.join("marketplace/.plugins/acme/gitplug").exists());
+        assert!(!home.join("marketplace/.staging").exists());
+    }
+
+    /// #326 十二轮 🟡6：offline_no_clone recovery 对缺失 clone 由 guarded stage 返回结构化失败
+    /// （不经 outer exists 预检），不触网/不调用 git、不创建任何目录/写盘。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_offline_no_clone_missing_clone_structured_failure_no_git_326() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let source = build_source_repo(&repo);
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        update_known_marketplaces(
+            move |file| {
+                file.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::reconciler::KnownMarketplaceEntry {
+                        manifest_name_baseline: Some("acme".to_string()),
+                        source,
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(&home),
+            None,
+        )
+        .unwrap();
+        seed_intent(&home, &["audit@acme"]);
+        let fakebin = tmp.path().join("fakebin");
+        fs::create_dir_all(&fakebin).unwrap();
+        let shim = fakebin.join("git");
+        fs::write(
+            &shim,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GIT_CALL_LOG\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        let log = tmp.path().join("git.log");
+        let env: EnvMap = [
+            (
+                "PATH".to_string(),
+                format!(
+                    "{}:{}",
+                    fakebin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            ),
+            (
+                "GIT_CALL_LOG".to_string(),
+                log.to_string_lossy().into_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let mut reg = SkillRegistry::new();
+        let report = recover_marketplace_skills_with_mode(
+            &mut reg,
+            &home,
+            Some(&env),
+            &declared_enabled(&["audit@acme"]),
+            true,
+        )
+        .await;
+        assert_eq!(report.failed_marketplaces, vec!["acme".to_string()]);
+        assert!(report.restored_plugins.is_empty());
+        assert!(report.restored_skills.is_empty());
+        assert!(reg.is_empty());
+        assert!(!home.join("marketplace/acme").exists());
+        assert!(!home.join("marketplace/.staging").exists());
+        assert!(
+            !log.exists(),
+            "offline_no_clone missing clone must not invoke git: {:?}",
+            log.exists().then(|| fs::read_to_string(&log).unwrap())
         );
     }
 }

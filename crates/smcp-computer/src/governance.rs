@@ -43,7 +43,6 @@ use crate::settings::redaction::{
 };
 use crate::settings::schema::is_valid_marketplace_name;
 use crate::settings::scope::EnvMap;
-use crate::settings::store::load_installed_plugins_strict_gc;
 use crate::skills::frontmatter::parse_skill_frontmatter;
 use crate::skills::manifest::{
     check_strict_conflict, entry_is_strict, enumerate_bundled_server_files_checked,
@@ -427,8 +426,8 @@ pub(crate) fn resolve_governance_snapshot(
     let blocked: BTreeSet<&str> = cfg.marketplace.blocked.iter().map(String::as_str).collect();
     let strict = cfg.marketplace.strict.unwrap_or(false);
 
-    // --- 富字段直读 store（#326 十轮/十一轮 🟡6/🟡7：strict 只读，损坏不触发 loose `.corrupt-*`
-    //     改名/备份；known/intent 复用 snapshot 同一次读取的 account/错误，ledger 单次 strict 读取）---
+    // --- 富字段直读 store（#326 十/十一/十二轮 🟡6/🟡7：strict 只读，损坏不触发 loose `.corrupt-*`
+    //     改名/备份；known/intent/ledger 全部复用 snapshot 同一次读取的 account/错误，不再二次读文件）---
     let mut snapshot_diagnostics: Vec<GovernanceDiagnostic> = Vec::new();
     if let Some(err) = &snapshot_stores.known_error {
         snapshot_diagnostics.push(GovernanceDiagnostic::new(
@@ -439,19 +438,16 @@ pub(crate) fn resolve_governance_snapshot(
             ),
         ));
     }
-    let ledger_account = match load_installed_plugins_strict_gc(home, env) {
-        Ok(file) => file.account,
-        Err(e) => {
-            snapshot_diagnostics.push(GovernanceDiagnostic::new(
-                "governance_state_read_failed",
-                format!(
-                    "installed_plugins.json strict read failed (degraded): {}",
-                    sanitize_settings_reason(&e.to_string())
-                ),
-            ));
-            Default::default()
-        }
-    };
+    if let Some(err) = &snapshot_stores.ledger_error {
+        snapshot_diagnostics.push(GovernanceDiagnostic::new(
+            "governance_state_read_failed",
+            format!(
+                "installed_plugins.json strict read failed (degraded): {}",
+                sanitize_settings_reason(err)
+            ),
+        ));
+    }
+    let ledger_account = &snapshot_stores.ledger;
     if let Some(err) = &snapshot_stores.intent_error {
         snapshot_diagnostics.push(GovernanceDiagnostic::new(
             "governance_state_read_failed",

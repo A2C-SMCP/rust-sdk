@@ -222,7 +222,7 @@ pub(crate) async fn rebuild_registry_with_context(
             .map(|f| format!("{}: {}", f.file, f.error))
             .collect();
         diagnostics.push(format!(
-            "governance state strict read failed (non-blocking): {}",
+            "governance state strict read failed (non-blocking; marketplace staging skipped): {}",
             details.join("; ")
         ));
     } else if let Err(e) = crate::settings::installer::migrate_ledger_to_intent_once(home, env) {
@@ -271,50 +271,54 @@ pub(crate) async fn rebuild_registry_with_context(
             ordered.push((name, rec));
         }
     }
-    for (name, rec) in ordered {
-        let filter = crate::settings::schema::installed_enabled_plugin_names_for_marketplace(
-            name,
-            &installed,
-            Some(&enabled),
-        );
-        if filter.is_empty() {
-            // #326：未安装/未启用 plugin 的 marketplace 不 stage（无需校验/不触发缺失 clone 的网络拉取）。
-            continue;
-        }
-        let auto_update = rec
-            .extra
-            .get("autoUpdate")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        // #326 五/六轮：已存在 clone 统一离线校验（清单/baseline/git 根）合法则复用、不合法 fail-closed；
-        // 仅缺失 clone 走 guarded refresh_marketplace_clone（baseline/清单名校验 + staged swap），
-        // 绝不走 unguarded 直 clone。失败回滚/诊断可见。
-        let snapshot = registry.clone();
-        let outcome = stage_marketplace_offline_or_clone_guarded(
-            name,
-            &rec.source,
-            rec.manifest_name_baseline.as_deref(),
-            auto_update,
-            &mut registry,
-            home,
-            &filter,
-            DEFAULT_GIT_TIMEOUT,
-            env,
-            None,
-        )
-        .await;
-        if let Some(failure) = &outcome.failure {
-            registry = snapshot;
-            diagnostics.push(format!("marketplace {name:?}: {failure}"));
-            continue;
-        }
-        if let Some(line) = format_manifest_advisory(
-            "rebuild_registry",
-            name,
-            &outcome.advisory,
-            outcome.applied_baseline.as_deref(),
-        ) {
-            diagnostics.push(line);
+    // #326 十二轮 🟡2：preflight strict 失败时治理状态不可信——只读 rebuild 不得 stage marketplace
+    // （否则损坏账本场景下缺失 catalog clone 仍会触网 clone/写盘）；用户 skills drop-in 仍可加载。
+    if !preflight_failed {
+        for (name, rec) in ordered {
+            let filter = crate::settings::schema::installed_enabled_plugin_names_for_marketplace(
+                name,
+                &installed,
+                Some(&enabled),
+            );
+            if filter.is_empty() {
+                // #326：未安装/未启用 plugin 的 marketplace 不 stage（无需校验/不触发缺失 clone 的网络拉取）。
+                continue;
+            }
+            let auto_update = rec
+                .extra
+                .get("autoUpdate")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            // #326 五/六轮：已存在 clone 统一离线校验（清单/baseline/git 根）合法则复用、不合法 fail-closed；
+            // 仅缺失 clone 走 guarded refresh_marketplace_clone（baseline/清单名校验 + staged swap），
+            // 绝不走 unguarded 直 clone。失败回滚/诊断可见。
+            let snapshot = registry.clone();
+            let outcome = stage_marketplace_offline_or_clone_guarded(
+                name,
+                &rec.source,
+                rec.manifest_name_baseline.as_deref(),
+                auto_update,
+                &mut registry,
+                home,
+                &filter,
+                DEFAULT_GIT_TIMEOUT,
+                env,
+                None,
+            )
+            .await;
+            if let Some(failure) = &outcome.failure {
+                registry = snapshot;
+                diagnostics.push(format!("marketplace {name:?}: {failure}"));
+                continue;
+            }
+            if let Some(line) = format_manifest_advisory(
+                "rebuild_registry",
+                name,
+                &outcome.advisory,
+                outcome.applied_baseline.as_deref(),
+            ) {
+                diagnostics.push(line);
+            }
         }
     }
     stage_user_skills(&mut registry, home);
@@ -1272,6 +1276,141 @@ mod tests {
         assert!(
             !home.join("marketplace/.plugins/acme/gitplug").exists(),
             "offline rebuild must not create/clone external plugin tree"
+        );
+    }
+
+    /// #326 十二轮 🟡2：仅 ledger 损坏 + 合法 known/intent + enabled plugin + 缺失 catalog clone：
+    /// preflight 失败后只读 rebuild 必须跳过 marketplace staging——零 git/clone、零写盘，诊断仍单条。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rebuild_registry_preflight_failed_skips_staging_zero_write_no_network_326() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut env = isolated_env(home);
+        let repo = home.join("repo");
+        let url = build_marketplace_repo_with_plugins(&repo, "acme", &[("audit", "a")]);
+        update_known_marketplaces(
+            move |f| {
+                f.account.marketplaces.insert(
+                    "acme".to_string(),
+                    crate::settings::reconciler::KnownMarketplaceEntry {
+                        manifest_name_baseline: Some("acme".to_string()),
+                        source: json!({"type": "git", "url": url}),
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        update_installed_plugins_intent(
+            |f| {
+                f.account.installed_plugins.insert("audit@acme".to_string());
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+        write_enabled_plugins(&env, &[("audit@acme", true)]);
+        let ledger_path = crate::settings::store::installed_plugins_path(Some(home), Some(&env));
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&ledger_path, corrupt).unwrap();
+
+        // 所有可观察文件的前像（housekeeping 不得新增/改写）。
+        let fakebin = dir.path().join("fakebin");
+        std::fs::create_dir_all(&fakebin).unwrap();
+        let shim = fakebin.join("git");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GIT_CALL_LOG\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = dir.path().join("git.log");
+        env.insert(
+            "PATH".to_string(),
+            format!(
+                "{}:{}",
+                fakebin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+        env.insert(
+            "GIT_CALL_LOG".to_string(),
+            log.to_string_lossy().into_owned(),
+        );
+
+        let known_before = std::fs::read(crate::settings::store::known_marketplaces_path(
+            Some(home),
+            Some(&env),
+        ))
+        .unwrap();
+        let intent_before = std::fs::read(crate::settings::store::installed_plugins_intent_path(
+            Some(home),
+            Some(&env),
+        ))
+        .unwrap();
+        let settings_before =
+            std::fs::read(crate::settings::scope::user_settings_path(Some(&env))).unwrap();
+
+        let rebuilt = rebuild_registry_with_context(home, Some(&env), None, None).await;
+        assert!(
+            rebuilt.registry.is_empty(),
+            "no staging on preflight failure"
+        );
+        assert_eq!(
+            std::fs::read(&ledger_path).unwrap(),
+            corrupt,
+            "ledger untouched"
+        );
+        assert_eq!(
+            std::fs::read(crate::settings::store::known_marketplaces_path(
+                Some(home),
+                Some(&env)
+            ))
+            .unwrap(),
+            known_before
+        );
+        assert_eq!(
+            std::fs::read(crate::settings::store::installed_plugins_intent_path(
+                Some(home),
+                Some(&env)
+            ))
+            .unwrap(),
+            intent_before
+        );
+        assert_eq!(
+            std::fs::read(crate::settings::scope::user_settings_path(Some(&env))).unwrap(),
+            settings_before
+        );
+        assert!(
+            !home.join("marketplace").exists(),
+            "preflight failed rebuild must not clone/create marketplace tree"
+        );
+        assert!(
+            !log.exists(),
+            "preflight failed rebuild must not invoke git/no network clone: {:?}",
+            log.exists().then(|| std::fs::read_to_string(&log).unwrap())
+        );
+        assert_eq!(
+            rebuilt
+                .diagnostics
+                .iter()
+                .filter(|line| line.contains("governance state strict read failed"))
+                .count(),
+            1,
+            "{:?}",
+            rebuilt.diagnostics
+        );
+        assert!(
+            rebuilt
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("installed_plugins.json")),
+            "{:?}",
+            rebuilt.diagnostics
         );
     }
 }
