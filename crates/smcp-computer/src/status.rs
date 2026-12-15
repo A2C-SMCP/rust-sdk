@@ -264,6 +264,13 @@ pub struct RuntimeStatus {
     oauth_statuses: StdRwLock<HashMap<BundleId, OAuthStatus>>,
     /// Last published per-server runtime status per bundle, used to suppress duplicate events (#186).
     server_statuses: StdRwLock<HashMap<BundleId, MCPServerRuntimeStatus>>,
+    /// #327：最近一次已 WARN 的 marketplace 源冲突指纹签名（排序后的恢复指纹：marketplace /
+    /// 展示值 / 原始 source 哈希）。用于抑制 boot_up + remount 重复 WARN（#295 残余 4）；冲突集清空时复位。
+    marketplace_source_conflict_warn_sig: StdRwLock<Option<Vec<String>>>,
+    /// #327：已发射的 marketplace 源冲突 WARN 累计次数（去重后每个冲突集每变化只加一次；
+    /// 测试观测用，生产构建不编入）。
+    #[cfg(test)]
+    source_conflict_warn_total: AtomicU64,
     /// 事件广播发送端（订阅方经 `subscribe` 取 Receiver）/ event broadcast sender。
     events: broadcast::Sender<ComputerEvent>,
 }
@@ -282,6 +289,9 @@ impl RuntimeStatus {
             diagnostics: StdRwLock::new(BTreeMap::new()),
             oauth_statuses: StdRwLock::new(HashMap::new()),
             server_statuses: StdRwLock::new(HashMap::new()),
+            marketplace_source_conflict_warn_sig: StdRwLock::new(None),
+            #[cfg(test)]
+            source_conflict_warn_total: AtomicU64::new(0),
             events,
         }
     }
@@ -390,6 +400,41 @@ impl RuntimeStatus {
             .expect("OAuth status cache poisoned")
             .get(bundle_id)
             .cloned()
+    }
+
+    /// #327：记录最近已 WARN 的 marketplace 源冲突签名；与上次相同返回 `false`（调用方跳过重复
+    /// WARN），变化则更新并返回 `true`。
+    pub(crate) fn record_marketplace_source_conflict_warn(&self, signature: Vec<String>) -> bool {
+        let mut last = self
+            .marketplace_source_conflict_warn_sig
+            .write()
+            .expect("marketplace source conflict warn cache poisoned");
+        if last.as_deref() == Some(signature.as_slice()) {
+            return false;
+        }
+        *last = Some(signature);
+        true
+    }
+
+    /// #327：冲突集已清空 → 复位签名（恢复后再次出现冲突时重新 WARN）。
+    pub(crate) fn clear_marketplace_source_conflict_warn(&self) {
+        *self
+            .marketplace_source_conflict_warn_sig
+            .write()
+            .expect("marketplace source conflict warn cache poisoned") = None;
+    }
+
+    /// #327：累计已发射的源冲突 WARN 条数（每发射一组冲突 WARN 加一次；测试观测）。
+    #[cfg(test)]
+    pub(crate) fn add_source_conflict_warn(&self, n: u64) {
+        self.source_conflict_warn_total
+            .fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// #327：已发射的源冲突 WARN 累计条数（测试观测）。
+    #[cfg(test)]
+    pub(crate) fn source_conflict_warn_total(&self) -> u64 {
+        self.source_conflict_warn_total.load(Ordering::Relaxed)
     }
 
     /// Publish a changed per-server orthogonal runtime status through the shared Computer event

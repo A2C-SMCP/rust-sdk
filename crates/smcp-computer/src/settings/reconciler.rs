@@ -72,7 +72,7 @@ use smcp::utils::path::{is_within, normalize_lexical};
 
 use crate::mcp_clients::model::BundleId;
 use crate::settings::redaction::{
-    git_url_for_display, untrusted_name_for_display, REDACTED_GIT_SOURCE,
+    known_git_source_for_display, untrusted_name_for_display, REDACTED_GIT_SOURCE,
 };
 use crate::settings::schema::{is_valid_enabled_plugin_key, is_valid_marketplace_name};
 use crate::settings::scope::EnvMap;
@@ -756,18 +756,20 @@ const REASON_LEDGER_REBIND_PERSIST_FAILED: &str = "marketplace_ledger_rebind_per
 /// /落账前 clone 变化（#325 不冒成功，fail-closed）。
 const REASON_OFFLINE_BASELINE_PERSIST_FAILED: &str = "marketplace_offline_baseline_persist_failed";
 
-/// marketplace source Value → 安全展示值（日志/诊断边界）。
+/// marketplace source Value → 安全展示值（冲突报告 / 日志展示面）。
 ///
-/// 只取 `url` 子字段并经 [`git_url_for_display`] 脱敏（userinfo / query / fragment 一律移除）；
-/// 非对象或缺 `url` → [`REDACTED_GIT_SOURCE`] fail-closed。**不可**对整个 JSON 文本做
-/// `redact_git_urls_in_text`：token 以空白划分，尾随 `"}` 会并入 URL 破坏展示。
+/// 只取 `url` 子字段并经 [`known_git_source_for_display`]（展示面单一权威）脱敏：userinfo /
+/// query / fragment 一律移除，**scp-like → `host:path`**（#327 收敛 #295 占位符限制；与
+/// marketplace list/info/add 展示一致），畸形或凭据形态 → [`REDACTED_GIT_SOURCE`] fail-closed；
+/// 非对象或缺 `url` 同样占位。**不可**对整个 JSON 文本做 `redact_git_urls_in_text`：token 以空白
+/// 划分，尾随 `"}` 会并入 URL 破坏展示。
 ///
 /// `pub(crate)`：boot 恢复的声明面换源报告（#295）复用同一脱敏边界。
 pub(crate) fn source_for_log(source: &Value) -> String {
     source
         .get("url")
         .and_then(Value::as_str)
-        .map(git_url_for_display)
+        .map(known_git_source_for_display)
         .unwrap_or_else(|| REDACTED_GIT_SOURCE.to_string())
 }
 

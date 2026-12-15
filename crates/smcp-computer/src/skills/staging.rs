@@ -38,11 +38,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
-use regex::Regex;
 use serde_json::{Map, Value};
 use tokio::sync::RwLock;
 
@@ -100,12 +98,6 @@ pub const MAX_ARCHIVE_MEMBERS: usize = 10_000;
 
 /// 合法 MCP source 物化模式 / valid MCP source materialization modes。
 const MCP_SOURCE_MODES: &[&str] = &["mounted", "archive", "resources"];
-
-// ssh:// 与 scp-like → https 回退解析（design §2.2）/ ssh→https rewrite patterns。
-static SSH_SCHEME_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^ssh://(?:[^@/]+@)?([^/:]+)(?::\d+)?/(.+)$").unwrap());
-static SSH_SCP_LIKE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[\w.+-]+@([\w.-]+):(.+)$").unwrap());
 
 /// staging 物化失败（穿越 / 校验 / 格式 / git 等）/ Materialization failure。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -715,14 +707,13 @@ fn apply_git_env(cmd: &mut tokio::process::Command, env: Option<&EnvMap>) {
 fn sanitize_git_stderr(args: &[&str], stderr: &str) -> String {
     let known_args_redacted = args
         .iter()
-        .filter(|arg| arg.contains("://") || SSH_SCP_LIKE_RE.is_match(arg))
+        .filter(|arg| arg.contains("://") || smcp::utils::git_url::parse_scp_like(arg).is_some())
         .fold(stderr.to_string(), |sanitized, raw_url| {
             let display = git_url_for_display(raw_url);
             let mut sanitized = sanitized.replace(*raw_url, &display);
-            if SSH_SCP_LIKE_RE.is_match(raw_url) {
-                if let Some((endpoint, _)) = raw_url.split_once(':') {
-                    sanitized = sanitized.replace(endpoint, &display);
-                }
+            if let Some(scp) = smcp::utils::git_url::parse_scp_like(raw_url) {
+                let endpoint = format!("{}@{}", scp.user, scp.host);
+                sanitized = sanitized.replace(&endpoint, &display);
             }
             sanitized
         });
@@ -776,15 +767,11 @@ pub(crate) fn same_source_url(a: &str, b: &str) -> bool {
 }
 
 /// SSH/scp-like URL → `https://` 回退候选（非 ssh 形态 → `None`）/ Rewrite an ssh URL to https。
+///
+/// #327：解析委托单一权威 [`smcp::utils::git_url::ssh_url_to_https`]（`ssh://` 走 scheme 正则、
+/// scp-like 走共享词法正则 `parse_scp_like`，两种形态均在该权威内）。
 fn ssh_to_https(url: &str) -> Option<String> {
-    let u = url.trim();
-    if let Some(c) = SSH_SCHEME_RE.captures(u) {
-        return Some(format!("https://{}/{}", &c[1], &c[2]));
-    }
-    if let Some(c) = SSH_SCP_LIKE_RE.captures(u) {
-        return Some(format!("https://{}/{}", &c[1], &c[2]));
-    }
-    None
+    smcp::utils::git_url::ssh_url_to_https(url)
 }
 
 /// 转 `Vec<String>` → `Vec<&str>`（run_git 入参）/ borrow helper。

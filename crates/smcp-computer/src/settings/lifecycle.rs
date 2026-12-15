@@ -29,7 +29,6 @@
 use std::path::Path;
 
 use serde_json::{json, Map, Value};
-use url::Url;
 
 use crate::settings::installer::{
     uninstall_plugin_detailed, McpInstallHooks, PluginInstallError, UninstallOptions,
@@ -343,17 +342,14 @@ pub fn default_marketplace_name(url: &str) -> Option<String> {
         return None;
     }
     let segment = if raw.contains("://") {
-        let parsed = Url::parse(raw).ok()?;
-        if !matches!(parsed.scheme(), "ssh" | "git" | "http" | "https" | "file") {
-            return None;
-        }
-        parsed
-            .path_segments()?
-            .rfind(|part| !part.is_empty())?
-            .to_string()
+        // #327：URL 词法与 scheme 白名单走单一权威（`smcp::utils::git_url`）。
+        smcp::utils::git_url::git_url_last_path_segment(raw)?
     } else {
-        let (_, path) = raw.rsplit_once(':')?;
-        path.split(['?', '#'])
+        // #327：scp-like 词法走单一权威 parser（校验 / 命名派生 / SSH→HTTPS 重写共用同一正则；
+        // 展示另走严格白名单 `scp_like_source_for_display`）。
+        let scp = smcp::utils::git_url::parse_scp_like(raw)?;
+        scp.path
+            .split(['?', '#'])
             .next()
             .unwrap_or_default()
             .trim_end_matches('/')
@@ -1805,11 +1801,16 @@ mod tests {
             default_marketplace_name("git@host:alice:PW_LEAK@example.com"),
             None
         );
-        // scp 分支 rsplit(':') 只看最后一段：无 `@` 的 user:password 尾部与 percent-encoded 变体。
+        // 声明源经 known display 守卫早退为 None（path 含 `:`/`@`/`%` 的凭据形态与 percent-encoded 变体）。
         assert_eq!(default_marketplace_name("git@host:alice:PW_LEAK"), None);
         assert_eq!(
             default_marketplace_name("git@host:alice%3APW_LEAK%40example.com"),
             None
+        );
+        // #327：path 取 host 后首个冒号、`?`/`#` 截断——query 内冒号不误当 host 分隔符。
+        assert_eq!(
+            default_marketplace_name("git@host:acme/repo.git?token=a:b"),
+            Some("repo".to_string())
         );
         assert_eq!(default_marketplace_name("file:///alice:PW_LEAK"), None);
         assert_eq!(

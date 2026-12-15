@@ -33,7 +33,6 @@ use indexmap::IndexSet;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use url::Url;
 
 use smcp::utils::path_norm::{native_platform, normalize_path, PathPlatform};
 
@@ -285,12 +284,6 @@ static KEBAB_RE: LazyLock<Regex> =
 /// `enabledPlugins` key 形态 `<plugin>@<marketplace>`。
 static PLUGIN_AT_MP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9]+(?:-[a-z0-9]+)*@[a-z0-9]+(?:-[a-z0-9]+)*$").unwrap());
-/// git url：scp-like `user@host:path`。
-static GIT_SCP_LIKE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[\w.+-]+@[\w.-]+:.+$").unwrap());
-/// git url：URL scheme（ssh/git/http/https/file）。
-static GIT_URL_SCHEME_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:ssh|git|https?|file)://.+$").unwrap());
 
 /// marketplace / plugin / enabledPlugins 段名最大长度 / max name length.
 pub const MAX_NAME_LEN: usize = 64;
@@ -380,20 +373,9 @@ pub(crate) fn installed_enabled_plugin_names_for_marketplace(
 
 /// git url 形态是否合规（scp-like 或 ssh/git/http(s)/file scheme）/ Whether a git url is well-formed.
 ///
-/// #285：ssh/git/http(s) 必须带**非空 host**（拒绝 `ssh:///…`、`ssh:/…`）；`file:///abs` 例外
-/// 保持合法。该收紧是公开行为变更：hostless URL 不再被接受为 Git 源（防凭据被派生进名称）。
-pub fn is_valid_git_url(url: &str) -> bool {
-    if url.trim().is_empty() {
-        return false;
-    }
-    if GIT_URL_SCHEME_RE.is_match(url) {
-        let Ok(parsed) = Url::parse(url) else {
-            return false;
-        };
-        return parsed.scheme() == "file" || parsed.host_str().is_some();
-    }
-    GIT_SCP_LIKE_RE.is_match(url)
-}
+/// #327 起词法/校验唯一权威在 [`smcp::utils::git_url::is_valid_git_url`]（含 #285 的 hostless 收紧），
+/// 本路径按既有公开 API 重新导出。
+pub use smcp::utils::git_url::is_valid_git_url;
 
 /// 绝对路径判定：POSIX `/...` 或 Windows 盘符 `X:\` / `X:/` / Absolute path (POSIX or Windows drive).
 fn is_absolute_path(p: &str) -> bool {
