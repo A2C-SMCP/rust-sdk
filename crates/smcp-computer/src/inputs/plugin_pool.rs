@@ -51,13 +51,10 @@ pub(crate) struct PluginScope {
 }
 
 impl PluginScope {
-    /// `<plugin>@<marketplace>` → scope；非法（无 `@` 或空段）→ `None` / parse a plugin_id into scope.
+    /// `<plugin>@<marketplace>` → scope；非法 key（strict kebab，each ≤64）→ `None` / parse a plugin_id into scope.
     #[cfg(any(feature = "cli", test))]
     pub fn from_plugin_id(plugin_id: &str) -> Option<Self> {
-        let (plugin, marketplace) = plugin_id.split_once('@')?;
-        if plugin.is_empty() || marketplace.is_empty() {
-            return None;
-        }
+        let (plugin, marketplace) = crate::settings::schema::split_enabled_plugin_key(plugin_id)?;
         Some(Self {
             plugin: plugin.to_string(),
             marketplace: marketplace.to_string(),
@@ -180,6 +177,11 @@ mod tests {
         assert!(PluginScope::from_plugin_id("noseparator").is_none());
         assert!(PluginScope::from_plugin_id("@market").is_none()); // 空 plugin
         assert!(PluginScope::from_plugin_id("plugin@").is_none()); // 空 marketplace
+                                                                   // #326：严格治理 key 解析——非 kebab / 超长（>64）同样拒绝。
+        assert!(PluginScope::from_plugin_id("Bad_Name@market").is_none());
+        assert!(PluginScope::from_plugin_id("plugin@Bad_Market").is_none());
+        let long = format!("{}@market", "a".repeat(65));
+        assert!(PluginScope::from_plugin_id(&long).is_none());
     }
 
     #[test]

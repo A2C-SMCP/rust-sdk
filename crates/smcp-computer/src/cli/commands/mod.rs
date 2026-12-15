@@ -175,6 +175,31 @@ pub fn resolved_settings_with_errors(
     })
 }
 
+/// 从合并 settings 提取 `enabledPlugins` map（缺失/非对象 → 空 map；#326 共享 helper，skill/plugin 共用）。
+pub(crate) fn enabled_plugins_map_from_settings(
+    settings: &Map<String, Value>,
+) -> Map<String, Value> {
+    match settings.get("enabledPlugins") {
+        Some(Value::Object(map)) => map.clone(),
+        _ => Map::new(),
+    }
+}
+
+/// 解析 enabledPlugins 并把校验错误格式化为可展示诊断（#326：plugin/skill CLI 视图共用，避免静默吞错）。
+///
+/// #326 复审：只调用一次 [`resolved_settings_with_errors`]，enabled 视图与诊断来自同一份解析结果
+/// （禁止先 view 再 errors 二次解析）。
+pub(crate) fn enabled_plugins_with_diagnostics(
+    cwd: Option<&Path>,
+    env: Option<&EnvMap>,
+    flag_path: Option<&Path>,
+) -> (Map<String, Value>, Vec<String>) {
+    let resolved = resolved_settings_with_errors(cwd, env, flag_path);
+    let enabled = enabled_plugins_map_from_settings(&resolved.settings);
+    let diagnostics = format_settings_errors(&resolved.errors);
+    (enabled, diagnostics)
+}
+
 /// 把 settings 校验错误格式化为人读警示行（**纯函数**，供 boot 批准流程与 `settings show` 共用）/ format.
 ///
 /// #143：scope 越权过滤（policy-only / 审批门 enable 方向判据）**静默丢弃字段** —— 若连错误也不呈现，用户
@@ -432,6 +457,9 @@ pub async fn run_governance_remount<S: Session>(comp: &Computer<S>, flag_path: O
             "⚠ marketplace {marketplace:?} degraded during governance recovery (skills/servers not restored)"
         ));
     }
+    for line in governance_store_read_failure_lines(&report) {
+        msg_warn(&line);
+    }
     // #295：声明面换源被拒（§5.14）——注册源保持生效，故与上面的 degraded 文案分开。
     for conflict in &report.marketplace_source_conflicts {
         msg_warn(&marketplace_source_conflict_line(conflict));
@@ -440,6 +468,32 @@ pub async fn run_governance_remount<S: Session>(comp: &Computer<S>, flag_path: O
     for error in &report.marketplace_declaration_errors {
         msg_warn(&marketplace_declaration_error_line(error));
     }
+}
+
+/// #326 七/八轮：治理状态文件 strict 读失败提示行（file 展示脱敏；reason 已 token 级脱敏，二次
+/// `sanitize_settings_reason` 幂等保真）。
+fn governance_store_read_failure_line(
+    failure: &crate::settings::GovernanceStoreReadFailure,
+) -> String {
+    format!(
+        "⚠ governance state read failed ({}): {} — recovery degraded; file left untouched for manual repair/retry",
+        crate::settings::redaction::untrusted_name_for_display(&failure.file),
+        crate::settings::redaction::sanitize_settings_reason(&failure.reason)
+    )
+}
+
+/// CLI 用的失败行列表（按 file 去重，防止重复告警）。
+fn governance_store_read_failure_lines(
+    report: &crate::settings::GovernanceRecoveryReport,
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut lines = Vec::new();
+    for failure in &report.store_read_failures {
+        if seen.insert(failure.file.as_str()) {
+            lines.push(governance_store_read_failure_line(failure));
+        }
+    }
+    lines
 }
 
 /// #295 声明面换源被拒（§5.14）的 CLI 提示行（纯格式化，供单测——呈现半程的可断言守护同 #143）/
@@ -1006,5 +1060,46 @@ mod tests {
         hooks.inject_inputs(&beta_root).await.unwrap();
         assert!(comp.get_input("alpha@m1/tok").await.unwrap().is_some());
         assert!(comp.get_input("beta@m2/tok").await.unwrap().is_some());
+    }
+    /// #326 七/八轮：治理状态 strict 读失败提示行走显式字段文案（非 sentinel）；正常 malformed record
+    /// 诊断保真（`audit@acme` 不被整句打成占位符），凭据 token 仍脱敏；重复 file 去重单行。
+    #[test]
+    fn governance_store_read_failure_line_contract_326() {
+        let failure = crate::settings::GovernanceStoreReadFailure {
+            file: "known_marketplaces.json".to_string(),
+            reason: "parse error at https://u:secret@example.com/repo.git".to_string(),
+        };
+        let line = governance_store_read_failure_line(&failure);
+        assert!(line.contains("known_marketplaces.json"), "{line}");
+        assert!(line.contains("recovery degraded"), "{line}");
+        assert!(line.contains("left untouched"), "{line}");
+        assert!(
+            !line.contains("<governance-store-read-failed>"),
+            "不得泄露内部 sentinel: {line}"
+        );
+        assert!(
+            !line.contains("u:secret") && !line.contains("secret"),
+            "凭据 token 必须脱敏: {line}"
+        );
+        let malformed = crate::settings::GovernanceStoreReadFailure {
+            file: "installed_plugins.json".to_string(),
+            reason: "settings store I/O error on /tmp/x: plugins entry \"audit@acme\" is invalid"
+                .to_string(),
+        };
+        let line = governance_store_read_failure_line(&malformed);
+        assert!(
+            line.contains("plugins entry \"audit@acme\" is invalid"),
+            "malformed record 诊断必须保真: {line}"
+        );
+        assert!(
+            !line.contains("<redacted-git-source>"),
+            "正常 record 诊断不得整句脱敏: {line}"
+        );
+        let report = crate::settings::GovernanceRecoveryReport {
+            store_read_failures: vec![failure.clone(), failure],
+            ..Default::default()
+        };
+        let lines = governance_store_read_failure_lines(&report);
+        assert_eq!(lines.len(), 1, "重复 file 只输出一行: {lines:?}");
     }
 }

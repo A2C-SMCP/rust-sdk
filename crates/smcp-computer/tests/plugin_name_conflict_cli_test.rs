@@ -1,7 +1,8 @@
 //! #275：CLI 跨 marketplace 同名 plugin 的真实二进制回归。
 //!
 //! 覆盖错误面（install/enable → `plugin_name_conflict` + 退出码 1）与「已安装来源胜过仅 add 的
-//! marketplace」的关键交互（CLI 每次命令先 `rebuild_registry` 全量 stage 已知 marketplace）。
+//! marketplace」的关键交互（CLI 每次命令先 `rebuild_registry`，按 installed ∧ enabled 过滤 stage；
+//! mutation 入口经共享 installer guarded ensure 确保目标 marketplace catalog 已校验/物化）。
 #![cfg(feature = "cli")]
 
 use std::fs;
@@ -18,7 +19,7 @@ use smcp_computer::settings::{InstalledPluginRecord, KnownMarketplaceEntry};
 
 #[path = "common/cli_binary.rs"]
 mod cli_binary;
-use cli_binary::{build_relative_source_repo, json_stdout, run_binary};
+use cli_binary::{build_relative_source_repo, git, json_stdout, run_binary};
 
 fn seed_intent(skill_home: &Path, pids: &[&str]) {
     let pids: Vec<String> = pids.iter().map(|s| s.to_string()).collect();
@@ -101,6 +102,42 @@ fn write_server(root: &Path, command: &str) {
     .unwrap();
 }
 
+/// 为「只验证 enable 预检失败」的夹具提供已知 marketplace 与**离线合法**的 git catalog clone：
+/// 共享 ensure 需通过离线清单/baseline + git 根校验才复用（不触网、不要求这些外部 installPath 夹具
+/// 真的克隆源）。
+fn seed_existing_marketplace_catalog(skill_home: &Path, name: &str) {
+    let catalog = skill_home.join("marketplace").join(name);
+    fs::create_dir_all(catalog.join(".tfrobot-plugin")).unwrap();
+    fs::write(
+        catalog.join(".tfrobot-plugin/marketplace.json"),
+        json!({"name": name, "plugins": []}).to_string(),
+    )
+    .unwrap();
+    git(&["init", "-q"], &catalog);
+    git(&["add", "-A"], &catalog);
+    git(&["commit", "-qm", "init"], &catalog);
+    let source_url = "file:///unused-by-preflight-fixture";
+    // #326 十轮：离线复用校验要求 catalog origin 与 known source 同源。
+    git(&["remote", "add", "origin", source_url], &catalog);
+    let source = json!({"type": "git", "url": source_url});
+    let name = name.to_string();
+    update_known_marketplaces(
+        move |f| {
+            f.account.marketplaces.insert(
+                name.clone(),
+                KnownMarketplaceEntry {
+                    manifest_name_baseline: Some(name),
+                    source,
+                    extra: Map::new(),
+                },
+            );
+        },
+        Some(skill_home),
+        None,
+    )
+    .unwrap();
+}
+
 #[test]
 fn plugin_install_duplicate_bare_plugin_reports_plugin_name_conflict() {
     let dir = tempdir().unwrap();
@@ -136,7 +173,7 @@ fn plugin_enable_duplicate_installed_plugin_reports_plugin_name_conflict() {
     let skill_home = dir.path().join("skill-home");
     fs::create_dir_all(&skill_home).unwrap();
     seed_intent(&skill_home, &["alpha@mp-a", "alpha@mp-b"]);
-    let install = dir.path().join("installed-alpha-b");
+    let install = skill_home.join("plugins").join("alpha-b");
     fs::create_dir_all(&install).unwrap();
     seed_ledger(&skill_home, "alpha@mp-b", &install);
     // 有效 prior-true → 失败包装 `EnableFailedRetained`；CLI 剥壳后 error_code 不变。
@@ -169,7 +206,8 @@ fn plugin_enable_prior_true_content_unavailable_reports_retained() {
     let skill_home = dir.path().join("skill-home");
     fs::create_dir_all(&skill_home).unwrap();
     seed_intent(&skill_home, &["gamma@mp"]);
-    let install = dir.path().join("installed-gamma");
+    seed_existing_marketplace_catalog(&skill_home, "mp");
+    let install = skill_home.join("plugins").join("gamma");
     fs::create_dir_all(&install).unwrap();
     // 账本声明 figma-mcp，但安装根内没有该 server 文件 → 预检 ContentUnavailable。
     update_installed_plugins(
@@ -215,7 +253,8 @@ fn plugin_enable_prior_true_cwd_project_false_does_not_report_retained() {
     let skill_home = dir.path().join("skill-home");
     fs::create_dir_all(&skill_home).unwrap();
     seed_intent(&skill_home, &["gamma@mp"]);
-    let install = dir.path().join("installed-gamma");
+    seed_existing_marketplace_catalog(&skill_home, "mp");
+    let install = skill_home.join("plugins").join("gamma");
     fs::create_dir_all(&install).unwrap();
     update_installed_plugins(
         |f| {
@@ -271,7 +310,8 @@ fn plugin_enable_diagnostic_anchor_uses_record_project_path() {
     fs::create_dir_all(&pa).unwrap();
     fs::create_dir_all(&pb).unwrap();
     seed_intent(&skill_home, &["gamma@mp"]);
-    let install = dir.path().join("installed-gamma");
+    seed_existing_marketplace_catalog(&skill_home, "mp");
+    let install = skill_home.join("plugins").join("gamma");
     fs::create_dir_all(&install).unwrap();
     seed_project_ledger(&skill_home, "gamma@mp", &install, &pa);
     let a_settings = pa.join(".tfrobot/settings.json");
@@ -331,7 +371,8 @@ fn plugin_enable_prior_true_flag_only_reports_retained() {
     let skill_home = dir.path().join("skill-home");
     fs::create_dir_all(&skill_home).unwrap();
     seed_intent(&skill_home, &["gamma@mp"]);
-    let install = dir.path().join("installed-gamma");
+    seed_existing_marketplace_catalog(&skill_home, "mp");
+    let install = skill_home.join("plugins").join("gamma");
     fs::create_dir_all(&install).unwrap();
     update_installed_plugins(
         |f| {
@@ -386,8 +427,9 @@ fn plugin_enable_prior_true_mcp_conflict_reports_retained() {
     let skill_home = dir.path().join("skill-home");
     fs::create_dir_all(&skill_home).unwrap();
     seed_intent(&skill_home, &["gamma@mp"]);
-    let root_a = dir.path().join("gamma-a");
-    let root_b = dir.path().join("gamma-b");
+    seed_existing_marketplace_catalog(&skill_home, "mp");
+    let root_a = skill_home.join("plugins").join("gamma-a");
+    let root_b = skill_home.join("plugins").join("gamma-b");
     write_server(&root_a, "node");
     write_server(&root_b, "npx");
     update_installed_plugins(
@@ -432,8 +474,9 @@ fn plugin_enable_prior_true_mcp_conflict_reports_retained() {
     );
 }
 
-/// 🔴1 回归：CLI 每次命令先 `rebuild_registry` 全量 stage 已知 marketplace。仅 add、从未安装的
-/// mp-a 不得凭载入序成为 owner，挡住已安装 `alpha@mp-b` 的 enable。
+/// 🔴1 回归：CLI `rebuild_registry` 只 stage installed ∧ enabled 的 marketplace；仅 add、从未安装的
+/// mp-a 不进入 filter/不成为 owner，挡住已安装 `alpha@mp-b` 的 enable；mutation 入口缺失 catalog 由
+/// 共享 installer guarded ensure 物化。
 #[test]
 fn plugin_enable_installed_plugin_wins_over_add_only_marketplace() {
     let dir = tempdir().unwrap();

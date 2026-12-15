@@ -36,29 +36,7 @@ fn build_git_catalog(repo: &Path, name: &str) -> String {
         &repo.join(".tfrobot-plugin/marketplace.json"),
         &serde_json::to_string(&json!({"name": name, "plugins": []})).unwrap(),
     );
-    for args in [
-        &["init", "-q"][..],
-        &["add", "-A"][..],
-        &["commit", "-qm", "init"][..],
-    ] {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(repo)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("HOME", repo)
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@t")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t")
-            .output()
-            .expect("git available");
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    git_init_commit(repo);
     format!("file://{}", repo.display())
 }
 
@@ -88,7 +66,50 @@ fn config_of(td: &TempDir) -> std::path::PathBuf {
     td.path().join("config")
 }
 
+fn git_init_commit(repo: &Path) {
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"][..],
+        &["commit", "-qm", "init"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", repo)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .expect("git available");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+fn git_remote_add(repo: &Path, url: &str) {
+    let out = std::process::Command::new("git")
+        .args(["remote", "add", "origin", url])
+        .current_dir(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", repo)
+        .output()
+        .expect("git available");
+    assert!(
+        out.status.success(),
+        "git remote add origin {url}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// 写一个 marketplace catalog（`<dir>/.tfrobot-plugin/marketplace.json`，列出 plugin 名）。
+/// #326 五轮：同时初始化 git 仓库根（共享 ensure 离线校验要求合法 clone 根）。
 fn seed_catalog(dir: &Path, plugin_names: &[&str]) {
     let plugins: Vec<Value> = plugin_names.iter().map(|n| json!({ "name": n })).collect();
     // 清单顶层 name 取 catalog 目录名（`<home>/marketplace/<name>` 的同名口径）。
@@ -100,6 +121,7 @@ fn seed_catalog(dir: &Path, plugin_names: &[&str]) {
         &dir.join(".tfrobot-plugin").join("marketplace.json"),
         &serde_json::to_string(&json!({ "name": marketplace, "plugins": plugins })).unwrap(),
     );
+    git_init_commit(dir);
 }
 
 fn ledger_record(
@@ -125,10 +147,13 @@ fn ledger_record(
 fn seed_four_classes(td: &TempDir) {
     let home = home_of(td);
     let config = config_of(td);
-    let catalog = td.path().join("catalog");
+    let catalog = home.join("marketplace").join("mp");
     seed_catalog(&catalog, &["a", "b", "c", "d"]);
-    let install_a = td.path().join("plugins").join("a");
-    let install_b = td.path().join("plugins").join("b");
+    // #326 十轮：共享离线复用校验要求 catalog origin 与 known source 同源；给 enable roundtrip
+    // 夹具补同源 origin。
+    git_remote_add(&catalog, "https://example.com/mp.git");
+    let install_a = home.join("plugins").join("a");
+    let install_b = home.join("plugins").join("b");
     std::fs::create_dir_all(&install_a).unwrap();
     std::fs::create_dir_all(&install_b).unwrap();
     // b@mp 账本声明 `srv-b`：补有效 bundled server 文件，使 enable(b@mp) 代表**真实可用**插件。
@@ -189,7 +214,7 @@ fn seed_four_classes(td: &TempDir) {
             // c: install_path 指向不存在目录 → per-item degraded。
             f.account.plugins.insert(
                 "c@mp".to_string(),
-                vec![ledger_record(Some(&td.path().join("gone")), "3.0.0", &[])],
+                vec![ledger_record(Some(&home.join("gone")), "3.0.0", &[])],
             );
         },
         Some(&home),
@@ -357,7 +382,7 @@ async fn stale_ledger_record_not_reported_installed() {
         |f| {
             f.account.plugins.insert(
                 "z@mp".to_string(),
-                vec![ledger_record(Some(td.path()), "9.9.9", &[])],
+                vec![ledger_record(Some(&home.join("stale")), "9.9.9", &[])],
             );
         },
         Some(&home),
@@ -489,9 +514,9 @@ async fn corrupt_marketplace_degrades_not_empties() {
     let td = TempDir::new().unwrap();
     let home = home_of(&td);
     // mp1 catalog 正常；mp2 installLocation 指向无 catalog 的目录 → Degraded。
-    let good = td.path().join("good");
+    let good = home.join("good");
     seed_catalog(&good, &["p1"]);
-    let bad = td.path().join("bad"); // 存在但无 .tfrobot-plugin/marketplace.json
+    let bad = home.join("bad"); // 存在但无 .tfrobot-plugin/marketplace.json
     std::fs::create_dir_all(&bad).unwrap();
     update_known_marketplaces(
         |f| {
@@ -618,7 +643,7 @@ async fn uninstall_plugin_is_observable() {
 async fn corrupt_plugin_manifest_surfaces_diagnostic_without_over_degrading() {
     let td = TempDir::new().unwrap();
     let home = home_of(&td);
-    let install = td.path().join("plugins").join("x");
+    let install = home.join("plugins").join("x");
     // install_path 存在，但 plugin.json 写坏（非法 JSON）。
     let manifest = install.join(".tfrobot-plugin").join("plugin.json");
     write(&manifest, "{ this is not json ");
@@ -674,7 +699,7 @@ async fn corrupt_plugin_manifest_surfaces_diagnostic_without_over_degrading() {
 /// 返回 plugin root（供「安装后」阶段作 install_path）。
 fn seed_local_plugin_marketplace(td: &TempDir) -> std::path::PathBuf {
     let home = home_of(td);
-    let catalog = td.path().join("catalog");
+    let catalog = home.join("catalog");
     let plugin_root = catalog.join("plugins").join("foo");
 
     write(
@@ -817,7 +842,7 @@ async fn available_plugin_exposes_declared_catalog_capabilities() {
 async fn available_remote_source_declared_is_unknown_not_empty() {
     let td = TempDir::new().unwrap();
     let home = home_of(&td);
-    let catalog = td.path().join("catalog");
+    let catalog = home.join("catalog");
     // bar = github(remote) source：实体不在 marketplace clone 内 → 安装前无法内省 → 声明能力未知。
     write(
         &catalog.join(".tfrobot-plugin").join("marketplace.json"),
@@ -866,7 +891,7 @@ async fn available_remote_source_declared_is_unknown_not_empty() {
 async fn available_plugin_corruption_degrades_per_item_not_siblings() {
     let td = TempDir::new().unwrap();
     let home = home_of(&td);
-    let catalog = td.path().join("catalog");
+    let catalog = home.join("catalog");
     // catalog 声明两个 local-source plugin：good（实体齐全）、broken（source 指向 clone 内不存在的目录）。
     write(
         &catalog.join(".tfrobot-plugin").join("marketplace.json"),

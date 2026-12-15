@@ -36,22 +36,26 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::settings::config::snapshot::{resolve_snapshot, SnapshotArgs};
+use crate::settings::config::snapshot::{resolve_snapshot_with_stores, SnapshotArgs};
 use crate::settings::redaction::{
-    known_git_source_for_display, redact_git_urls_in_text, untrusted_name_for_display,
+    known_git_source_for_display, redact_git_urls_in_text, sanitize_settings_reason,
+    untrusted_name_for_display,
 };
 use crate::settings::schema::is_valid_marketplace_name;
 use crate::settings::scope::EnvMap;
-use crate::settings::store::{load_installed_plugins, load_known_marketplaces};
 use crate::skills::frontmatter::parse_skill_frontmatter;
 use crate::skills::manifest::{
-    check_strict_conflict, entry_is_strict, enumerate_bundled_server_files, iter_plugin_entries,
-    plugin_root_base, read_marketplace_manifest, read_plugin_metadata, resolve_plugin_version,
-    resolve_skill_override_dirs, MARKETPLACE_MANIFEST_DIR, PLUGIN_MANIFEST,
+    check_strict_conflict, entry_is_strict, enumerate_bundled_server_files_checked,
+    iter_plugin_entries, plugin_root_base, read_marketplace_manifest, read_plugin_metadata_checked,
+    resolve_plugin_version, resolve_skill_override_dirs_checked, PluginManifestError,
+    MARKETPLACE_MANIFEST_DIR, PLUGIN_MANIFEST,
 };
 use crate::skills::naming::{synthesize_name, SkillNameSpec};
+use crate::skills::path_guard::path_walk_within_root;
 use crate::skills::sources::{resolve_plugin_source, ResolvedPluginSource};
-use crate::skills::staging::{SKILLS_SUBDIR, SKILL_MD};
+use crate::skills::staging::{
+    dir_resolves_within, validate_manifest_plugins_array, SKILLS_SUBDIR, SKILL_MD,
+};
 
 /// 每实体来源 scope（provenance）——re-export，使 consumer 从高层拿到 scope 枚举、不 import `settings::*`。
 pub use crate::settings::config::ProvenanceScope;
@@ -377,6 +381,11 @@ pub(crate) struct GovernanceArgs<'a> {
 /// 复用 [`resolve_snapshot`] 取 marketplace known / strict·trusted·blocked / plugin **installed intent**
 /// （权威）/ enabled + winning scope；再直读 store 富化 extra 字段（installLocation/commitSha/version/…）与
 /// catalog（available plugin）。`overlay` 提供 live bundled skills / materialization，**不参与 revision**。
+///
+/// **ledger 路径契约（#325）**：`known_marketplaces.installLocation` 与 `installed_plugins.installPath`
+/// 必须落回 SKILL Home（允许 canonical/lexical 形态及 symlink 祖先，拒绝外部/逃逸/root 内 symlink 组件）；
+/// 违规 → 对应 marketplace/plugin 标 Degraded（挂 `catalog_unreadable` / `install_path_outside_home` 诊断）
+/// 且不读取盘外文件。
 pub(crate) fn resolve_governance_snapshot(
     args: GovernanceArgs<'_>,
     overlay: &GovernanceRuntimeOverlay,
@@ -392,7 +401,8 @@ pub(crate) fn resolve_governance_snapshot(
     } = args;
 
     // --- 复用统一 config 快照（marketplace/plugin/enablement + winning scope）---
-    let cfg = resolve_snapshot(SnapshotArgs {
+    // #326 十一轮 🟡7：单次 strict 读取 known/intent，account/错误同源复用于投影与诊断（不双读文件）。
+    let (cfg, snapshot_stores) = resolve_snapshot_with_stores(SnapshotArgs {
         cwd,
         env,
         home,
@@ -416,13 +426,45 @@ pub(crate) fn resolve_governance_snapshot(
     let blocked: BTreeSet<&str> = cfg.marketplace.blocked.iter().map(String::as_str).collect();
     let strict = cfg.marketplace.strict.unwrap_or(false);
 
-    // --- 富字段直读 store ---
-    let mk_file = load_known_marketplaces(home, env);
-    let ledger = load_installed_plugins(home, env);
+    // --- 富字段直读 store（#326 十/十一/十二轮 🟡6/🟡7：strict 只读，损坏不触发 loose `.corrupt-*`
+    //     改名/备份；known/intent/ledger 全部复用 snapshot 同一次读取的 account/错误，不再二次读文件）---
+    let mut snapshot_diagnostics: Vec<GovernanceDiagnostic> = Vec::new();
+    if let Some(err) = &snapshot_stores.known_error {
+        snapshot_diagnostics.push(GovernanceDiagnostic::new(
+            "governance_state_read_failed",
+            format!(
+                "known_marketplaces.json strict read failed (degraded): {}",
+                sanitize_settings_reason(err)
+            ),
+        ));
+    }
+    if let Some(err) = &snapshot_stores.ledger_error {
+        snapshot_diagnostics.push(GovernanceDiagnostic::new(
+            "governance_state_read_failed",
+            format!(
+                "installed_plugins.json strict read failed (degraded): {}",
+                sanitize_settings_reason(err)
+            ),
+        ));
+    }
+    let ledger_account = &snapshot_stores.ledger;
+    if let Some(err) = &snapshot_stores.intent_error {
+        snapshot_diagnostics.push(GovernanceDiagnostic::new(
+            "governance_state_read_failed",
+            format!(
+                "installed_plugins_intent.json strict read failed (degraded): {}",
+                sanitize_settings_reason(err)
+            ),
+        ));
+    }
+    // #325 五次复审 🔴4：catalog 路径守卫所需 SKILL Home（home override 缺省 → env 解析）。
+    let resolved_skill_home = home
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| crate::skills::home::resolve_skill_home(env));
 
     // --- marketplaces（按 name 排序，确定性）---
     let mut mk_entries: Vec<(&String, &crate::settings::KnownMarketplaceEntry)> =
-        mk_file.account.marketplaces.iter().collect();
+        snapshot_stores.known.marketplaces.iter().collect();
     mk_entries.sort_by(|a, b| a.0.cmp(b.0));
 
     let mut marketplaces: Vec<MarketplaceSnapshot> = Vec::with_capacity(mk_entries.len());
@@ -473,44 +515,66 @@ pub(crate) fn resolve_governance_snapshot(
         let mut diagnostics: Vec<GovernanceDiagnostic> = Vec::new();
         let (status, available_plugin_ids) = match install_location.as_deref() {
             None => (MarketplaceStatus::Known, Vec::new()),
-            Some(loc) => match read_marketplace_manifest(Path::new(loc)) {
-                Ok(manifest) => {
-                    // #125：读 catalog 时对每个条目内省目录声明能力（local source only，无网络），
-                    // 存入 `declared_by_id` 供 plugin 阶段挂载。仍产出排序后的 available id 集。
-                    let base = plugin_root_base(&manifest);
-                    let loc_path = Path::new(loc);
-                    let mut ids: Vec<String> = Vec::new();
-                    for e in iter_plugin_entries(&manifest) {
-                        let Some(pn) = e.get("name").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let pn = pn.trim();
-                        if !is_valid_marketplace_name(pn) {
-                            diagnostics.push(GovernanceDiagnostic::new(
-                                "plugin_entry_invalid",
-                                "plugin entry name must be lowercase kebab-case (1-64 characters)",
-                            ));
-                            continue;
-                        }
-                        let id = format!("{pn}@{name}");
-                        declared_by_id.insert(
-                            id.clone(),
-                            probe_declared_capabilities(loc_path, &base, pn, e),
-                        );
-                        ids.push(id);
-                    }
-                    // 排序：与 `plugin_ids` 一致、DTO 输出确定（不依赖 catalog 文件内条目排布）。
-                    ids.sort();
-                    (MarketplaceStatus::Available, ids)
-                }
-                Err(e) => {
+            Some(loc) => {
+                let loc_path = Path::new(loc);
+                // #325 五次复审 🔴4：catalog 读取前过共享路径边界守卫（symlink/逃逸 → degraded，
+                // 不读取盘外清单/plugin 元数据）。
+                if !dir_resolves_within(loc_path, &resolved_skill_home) {
                     diagnostics.push(GovernanceDiagnostic::new(
                         "catalog_unreadable",
-                        e.to_string(),
+                        "catalog path escapes SKILL Home or is symlink",
                     ));
                     (MarketplaceStatus::Degraded, Vec::new())
+                } else {
+                    match read_marketplace_manifest(loc_path) {
+                        Ok(manifest) => {
+                            // #325 七次复审 🟡10：manifest.plugins 必须为数组；缺失/非数组 → catalog 结构
+                            // 非法（Degraded + 诊断），不得报 Available 空目录。
+                            if validate_manifest_plugins_array(&manifest).is_err() {
+                                diagnostics.push(GovernanceDiagnostic::new(
+                                    "catalog_unreadable",
+                                    "marketplace manifest 'plugins' is missing or not an array",
+                                ));
+                                (MarketplaceStatus::Degraded, Vec::new())
+                            } else {
+                                // #125：读 catalog 时对每个条目内省目录声明能力（local source only，无网络），
+                                // 存入 `declared_by_id` 供 plugin 阶段挂载。仍产出排序后的 available id 集。
+                                let base = plugin_root_base(&manifest);
+                                let mut ids: Vec<String> = Vec::new();
+                                for e in iter_plugin_entries(&manifest) {
+                                    let Some(pn) = e.get("name").and_then(Value::as_str) else {
+                                        continue;
+                                    };
+                                    let pn = pn.trim();
+                                    if !is_valid_marketplace_name(pn) {
+                                        diagnostics.push(GovernanceDiagnostic::new(
+                                            "plugin_entry_invalid",
+                                            "plugin entry name must be lowercase kebab-case (1-64 characters)",
+                                        ));
+                                        continue;
+                                    }
+                                    let id = format!("{pn}@{name}");
+                                    declared_by_id.insert(
+                                        id.clone(),
+                                        probe_declared_capabilities(loc_path, &base, pn, e),
+                                    );
+                                    ids.push(id);
+                                }
+                                // 排序：与 `plugin_ids` 一致、DTO 输出确定（不依赖 catalog 文件内条目排布）。
+                                ids.sort();
+                                (MarketplaceStatus::Available, ids)
+                            }
+                        }
+                        Err(e) => {
+                            diagnostics.push(GovernanceDiagnostic::new(
+                                "catalog_unreadable",
+                                e.to_string(),
+                            ));
+                            (MarketplaceStatus::Degraded, Vec::new())
+                        }
+                    }
                 }
-            },
+            }
         };
         available_by_mp.insert(name.clone(), available_plugin_ids.clone());
 
@@ -538,11 +602,16 @@ pub(crate) fn resolve_governance_snapshot(
     // (a) 已安装（意图权威）。
     for id in &intent_ids {
         let (plugin, marketplace) = split_plugin_id(id);
-        let record = ledger.account.plugins.get(id).and_then(|v| v.first());
+        let record = ledger_account.plugins.get(id).and_then(|v| v.first());
         let mut diagnostics: Vec<GovernanceDiagnostic> = Vec::new();
         let mut degraded = false;
 
         let install_path = record.and_then(|r| r.install_path.clone());
+        // #325 六次复审 🔴1：ledger installPath 必须落回 SKILL Home（canonical/lexical 均可；内部 symlink
+        // 组件/逃逸拒绝）。违规 → Degraded + 诊断，且不读取盘外 plugin.json/version。
+        let install_path_safe = install_path.as_deref().is_none_or(|p| {
+            !p.is_empty() && dir_resolves_within(Path::new(p), &resolved_skill_home)
+        });
         // #139：ledger 现存 bundle_id（身份键）。governance 展示面沿用 `Vec<String>` 承载 bundle_id 字面量，
         // 与下方 `materialized_mcp_servers` overlay（亦 bundle_id 域）求交集。
         let bundled_mcp_servers = record
@@ -554,7 +623,14 @@ pub(crate) fn resolve_governance_snapshot(
             })
             .unwrap_or_default();
         let install_scope = record.and_then(|r| extra_str(&r.extra, "scope"));
-        let version = resolve_installed_version(record, install_path.as_deref());
+        let version = resolve_installed_version(
+            record,
+            if install_path_safe {
+                install_path.as_deref()
+            } else {
+                None
+            },
+        );
 
         match record {
             None => {
@@ -566,7 +642,13 @@ pub(crate) fn resolve_governance_snapshot(
             }
             Some(_) => {
                 if let Some(p) = install_path.as_deref() {
-                    if !Path::new(p).exists() {
+                    if !p.is_empty() && !install_path_safe {
+                        degraded = true;
+                        diagnostics.push(GovernanceDiagnostic::new(
+                            "install_path_outside_home",
+                            "recorded install path escapes SKILL Home or contains a symlink component (refused)",
+                        ));
+                    } else if !Path::new(p).exists() {
                         degraded = true;
                         diagnostics.push(GovernanceDiagnostic::new(
                             "install_path_missing",
@@ -574,7 +656,11 @@ pub(crate) fn resolve_governance_snapshot(
                         ));
                     } else if let Some(diag) = plugin_manifest_diagnostic(p) {
                         // plugin.json 损坏：**不吞错**，挂 diagnostic。不翻 Degraded——plugin.json 属可选
-                        // 元数据（skills/mcp 来自各自目录），损坏仅影响 version/元数据、不必然使 plugin 失效。
+                        // 元数据（skills/mcp 来自各自目录），损坏仅影响 version/元数据、不必然使 plugin 失效；
+                        // 但 symlink/逃逸（plugin_path_unsafe）属安全违规 → 翻 Degraded。
+                        if diag.code == "plugin_path_unsafe" {
+                            degraded = true;
+                        }
                         diagnostics.push(diag);
                     }
                 }
@@ -693,7 +779,7 @@ pub(crate) fn resolve_governance_snapshot(
         revision,
         marketplaces,
         plugins,
-        diagnostics: Vec::new(),
+        diagnostics: snapshot_diagnostics,
     }
 }
 
@@ -712,9 +798,10 @@ fn derive_decision(trusted: bool, blocked: bool, strict: bool) -> GovernanceDeci
     }
 }
 
-/// `<plugin>@<marketplace>` 拆分（无 `@` → marketplace 为空串）/ split plugin id。
+/// `<plugin>@<marketplace>` 拆分：严格治理 key 解析（`settings::schema` 单一权威）；畸形 key 防御性
+/// 回退 `(id, "")`（正常路径 intent / catalog 已保证合法 key）。
 fn split_plugin_id(id: &str) -> (&str, &str) {
-    id.split_once('@').unwrap_or((id, ""))
+    crate::settings::schema::split_enabled_plugin_key(id).unwrap_or((id, ""))
 }
 
 /// 已物化 plugin 的 `plugin.json` 健康：**存在但非合法 JSON 对象** → diagnostic（缺失属正常 → `None`）。
@@ -723,9 +810,14 @@ fn split_plugin_id(id: &str) -> (&str, &str) {
 /// 翻 `Degraded`，因 plugin.json 为可选元数据（skills 来自 `skills/`、MCP 来自 `mcp-servers/`），损坏仅影响
 /// version/元数据。缺失 `plugin.json` 是合法状态（返 `None`）。
 fn plugin_manifest_diagnostic(install_path: &str) -> Option<GovernanceDiagnostic> {
-    let manifest = Path::new(install_path)
-        .join(MARKETPLACE_MANIFEST_DIR)
-        .join(PLUGIN_MANIFEST);
+    let root = Path::new(install_path);
+    let manifest = root.join(MARKETPLACE_MANIFEST_DIR).join(PLUGIN_MANIFEST);
+    if path_walk_within_root(&manifest, root, false, true).is_err() {
+        return Some(GovernanceDiagnostic::new(
+            "plugin_path_unsafe",
+            "plugin.json path contains a symlink or escapes the plugin root (refused)",
+        ));
+    }
     if !manifest.is_file() {
         return None;
     }
@@ -791,6 +883,18 @@ fn probe_declared_capabilities(
         }
     };
     let plugin_root = catalog_dir.join(&local.rel_path);
+    // #325 六次复审 🔴4：local plugin_root 也要 same-root no-follow 守卫（catalog 根合法但
+    // `plugins/foo` 可被 symlink 指向盘外）；失败挂 diagnostic、返回无 declared 能力、不读盘外。
+    if path_walk_within_root(&plugin_root, catalog_dir, false, false).is_err() {
+        return (
+            None,
+            vec![GovernanceDiagnostic::new(
+                "plugin_path_unsafe",
+                "local plugin root escapes the marketplace clone or contains a symlink (refused)",
+            )],
+            true,
+        );
+    }
     if !plugin_root.is_dir() {
         return (
             None,
@@ -802,7 +906,19 @@ fn probe_declared_capabilities(
         );
     }
 
-    let metadata = read_plugin_metadata(&plugin_root);
+    let metadata = match read_plugin_metadata_checked(&plugin_root) {
+        Ok(m) => m,
+        Err(_) => {
+            return (
+                None,
+                vec![GovernanceDiagnostic::new(
+                    "plugin_path_unsafe",
+                    "plugin metadata path escapes the plugin root or contains a symlink (refused)",
+                )],
+                true,
+            );
+        }
+    };
     let version = resolve_plugin_version(entry, &metadata, None);
     let description =
         extra_str(entry, "description").or_else(|| extra_str(&metadata, "description"));
@@ -811,6 +927,9 @@ fn probe_declared_capabilities(
     // plugin.json 存在但损坏：不吞错，挂诊断（version/description 已尽力从 entry 取）；不 degrade（可选元数据）。
     let root_str = plugin_root.to_string_lossy();
     if let Some(diag) = plugin_manifest_diagnostic(&root_str) {
+        if diag.code == "plugin_path_unsafe" {
+            return (None, vec![diag], true);
+        }
         diagnostics.push(diag);
     }
     // strict=false 且 plugin.json 声明组件 → 该 plugin 安装期硬失败（marketplace-v1 §4.4），声明预览如实提示
@@ -822,8 +941,21 @@ fn probe_declared_capabilities(
         ));
     }
 
-    // 目录声明的 bundled MCP server（文件名 stem，排序去重）。
-    let mut mcp_servers: Vec<String> = enumerate_bundled_server_files(&plugin_root)
+    // 目录声明的 bundled MCP server（文件名 stem，排序去重）；symlink/逃逸 → 拒绝。
+    let bundled_files = match enumerate_bundled_server_files_checked(&plugin_root) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                None,
+                vec![GovernanceDiagnostic::new(
+                    "plugin_path_unsafe",
+                    "bundled server path escapes the plugin root or contains a symlink (refused)",
+                )],
+                true,
+            );
+        }
+    };
+    let mut mcp_servers: Vec<String> = bundled_files
         .iter()
         .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_string))
         .collect();
@@ -832,13 +964,37 @@ fn probe_declared_capabilities(
 
     // 目录声明的 bundled skill（`<plugin>:<skill>`）：skills 约定容器 + override 目录（与 staging 同源判定）。
     let mut skill_dirs = vec![plugin_root.join(SKILLS_SUBDIR)];
-    skill_dirs.extend(resolve_skill_override_dirs(
+    match resolve_skill_override_dirs_checked(
         entry,
         &metadata,
         &plugin_root,
         entry_is_strict(entry),
-    ));
-    let mut skills = probe_declared_skill_names(plugin_name, &skill_dirs);
+    ) {
+        Ok(v) => skill_dirs.extend(v),
+        Err(_) => {
+            return (
+                None,
+                vec![GovernanceDiagnostic::new(
+                    "plugin_path_unsafe",
+                    "skills override path escapes the plugin root or contains a symlink (refused)",
+                )],
+                true,
+            );
+        }
+    }
+    let mut skills = match probe_declared_skill_names(plugin_name, &skill_dirs, &plugin_root) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                None,
+                vec![GovernanceDiagnostic::new(
+                    "plugin_path_unsafe",
+                    "skills path escapes the plugin root or contains a symlink (refused)",
+                )],
+                true,
+            );
+        }
+    };
     skills.sort();
     skills.dedup();
 
@@ -860,19 +1016,40 @@ fn probe_declared_capabilities(
 /// 会物化**的 skill 集（避免安装前/后关联误差）：skill 包 = 含直接 `SKILL.md` **且 frontmatter 有非空
 /// `description`** 的一级子目录（缺 description → staging 跳过不注册，故此处亦不计入）；name 经协议合成
 /// [`synthesize_name`]（合成失败的目录跳过，与 staging 一致）。
-fn probe_declared_skill_names(plugin_name: &str, skill_dirs: &[std::path::PathBuf]) -> Vec<String> {
+fn probe_declared_skill_names(
+    plugin_name: &str,
+    skill_dirs: &[std::path::PathBuf],
+    plugin_root: &Path,
+) -> Result<Vec<String>, PluginManifestError> {
     let mut names = Vec::new();
     for dir in skill_dirs {
+        path_walk_within_root(dir, plugin_root, false, false)
+            .map_err(|e| PluginManifestError(format!("skills container unsafe: {e}")))?;
+        if !dir.is_dir() {
+            continue;
+        }
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
         };
         for entry in rd.filter_map(Result::ok) {
             let path = entry.path();
-            if !path.is_dir() {
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| PluginManifestError(format!("skill entry stat failed: {e}")))?;
+            if meta.file_type().is_symlink() {
+                return Err(PluginManifestError(
+                    "skill entry is a symlink (refused)".to_string(),
+                ));
+            }
+            if !meta.is_dir() {
                 continue;
             }
+            path_walk_within_root(&path, plugin_root, false, false)
+                .map_err(|e| PluginManifestError(format!("skill dir unsafe: {e}")))?;
+            let skill_md = path.join(SKILL_MD);
+            path_walk_within_root(&skill_md, plugin_root, false, true)
+                .map_err(|e| PluginManifestError(format!("SKILL.md unsafe: {e}")))?;
             // SKILL.md 存在 + frontmatter 非空 description（与 staging 准入一致，否则安装期不注册）。
-            let Ok(text) = std::fs::read_to_string(path.join(SKILL_MD)) else {
+            let Ok(text) = std::fs::read_to_string(&skill_md) else {
                 continue;
             };
             let has_description = parse_skill_frontmatter(&text)
@@ -893,7 +1070,7 @@ fn probe_declared_skill_names(plugin_name: &str, skill_dirs: &[std::path::PathBu
             }
         }
     }
-    names
+    Ok(names)
 }
 
 /// 已安装 plugin 版本：ledger `version` → plugin.json `version`（若 install_path 存在）/ resolve version。
@@ -968,6 +1145,16 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    /// #326：governance plugin id 拆分收敛到严格治理 key 解析（畸形不拆出伪 marketplace）。
+    #[test]
+    fn governance_split_plugin_id_is_strict_326() {
+        assert_eq!(split_plugin_id("alpha@mp-a"), ("alpha", "mp-a"));
+        assert_eq!(split_plugin_id("Bad_Name@mp"), ("Bad_Name@mp", ""));
+        assert_eq!(split_plugin_id("no-at"), ("no-at", ""));
+        let long = format!("{}@mp", "a".repeat(65));
+        assert_eq!(split_plugin_id(&long), (long.as_str(), ""));
+    }
 
     fn xdg_env(td: &TempDir) -> EnvMap {
         std::iter::once((
@@ -1085,7 +1272,7 @@ mod tests {
         let td = TempDir::new().unwrap();
         let env = xdg_env(&td);
         let home = td.path().join("home");
-        let catalog = td.path().join("catalog");
+        let catalog = home.join("catalog");
         seed_catalog(
             &catalog,
             &["x=https://manifest:PW_PLUGIN@example.com/repo.git"],
@@ -1212,7 +1399,7 @@ mod tests {
         let td = TempDir::new().unwrap();
         let env = xdg_env(&td);
         let home = td.path().join("home");
-        let catalog = td.path().join("catalog");
+        let catalog = home.join("catalog");
         seed_catalog(&catalog, &["a"]);
         update_known_marketplaces(
             |f| {
@@ -1460,6 +1647,461 @@ mod tests {
         assert!(
             diags.iter().any(|d| d.code == "strict_conflict"),
             "strict=false 声明组件冲突须挂 strict_conflict 诊断"
+        );
+    }
+
+    /// #325 六次复审 🔴4：local plugin_root / override 为 symlink → 挂 plugin_path_unsafe 诊断、
+    /// 不返回 declared 能力、不读取盘外 secret。
+    #[cfg(unix)]
+    #[test]
+    fn probe_rejects_symlinked_local_root_and_override_325() {
+        use std::os::unix::fs::symlink;
+        let td = TempDir::new().unwrap();
+        // 1) local plugin_root symlink → 盘外插件树。
+        let catalog = td.path().join("catalog");
+        std::fs::create_dir_all(catalog.join("plugins")).unwrap();
+        let outside_plugin = td.path().join("outside-plugin");
+        std::fs::create_dir_all(outside_plugin.join(".tfrobot-plugin")).unwrap();
+        std::fs::write(
+            outside_plugin.join(".tfrobot-plugin/plugin.json"),
+            r#"{"version":"SECRET_VERSION","description":"SECRET_DESC"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(outside_plugin.join("mcp-servers")).unwrap();
+        std::fs::write(
+            outside_plugin.join("mcp-servers/secret-mcp.json"),
+            r#"{"name":"secret-mcp","type":"stdio","command":"echo"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(outside_plugin.join("skills/secret-skill")).unwrap();
+        std::fs::write(
+            outside_plugin.join("skills/secret-skill/SKILL.md"),
+            "---\ndescription: SECRET_SKILL\n---\n",
+        )
+        .unwrap();
+        symlink(&outside_plugin, catalog.join("plugins/foo")).unwrap();
+        let entry = obj(json!({"name": "foo", "source": "./plugins/foo"}));
+        let (declared, diags, root_broken) =
+            probe_declared_capabilities(&catalog, "./plugins", "foo", &entry);
+        assert!(declared.is_none(), "symlink local root 不得返回 declared");
+        assert!(root_broken, "symlink local root 视为破损");
+        assert!(
+            diags.iter().any(|d| d.code == "plugin_path_unsafe"),
+            "{diags:?}"
+        );
+        let rendered = format!("{diags:?}");
+        assert!(!rendered.contains("SECRET_"), "{rendered}");
+
+        // 2) override dir symlink → 盘外 skills 树。
+        let catalog2 = td.path().join("catalog2");
+        let plugin_root = catalog2.join("plugins/ok");
+        std::fs::create_dir_all(plugin_root.join(".tfrobot-plugin")).unwrap();
+        std::fs::write(
+            plugin_root.join(".tfrobot-plugin/plugin.json"),
+            r#"{"version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let outside_skills = td.path().join("outside-skills");
+        std::fs::create_dir_all(outside_skills.join("secret-skill")).unwrap();
+        std::fs::write(
+            outside_skills.join("secret-skill/SKILL.md"),
+            "---\ndescription: SECRET_OVERRIDE\n---\nbody",
+        )
+        .unwrap();
+        symlink(&outside_skills, plugin_root.join("extra")).unwrap();
+        let entry2 = obj(json!({
+            "name": "ok",
+            "source": "./plugins/ok",
+            "skills": "./extra"
+        }));
+        let (declared2, diags2, root_broken2) =
+            probe_declared_capabilities(&catalog2, "./plugins", "ok", &entry2);
+        assert!(declared2.is_none(), "symlink override 不得返回 declared");
+        assert!(root_broken2);
+        assert!(
+            diags2.iter().any(|d| d.code == "plugin_path_unsafe"),
+            "{diags2:?}"
+        );
+        let rendered2 = format!("{diags2:?}");
+        assert!(!rendered2.contains("SECRET_"), "{rendered2}");
+    }
+
+    /// #325 六次复审 🔴1：symbolic ancestor home（/var→/private/var 同类）+ 真实 recorder
+    /// （resolve_install_location 写 canonical installLocation）+ canonical installPath → governance
+    /// 正常 Available / 非 Degraded；外部路径 → Degraded。
+    #[cfg(unix)]
+    #[test]
+    fn governance_accepts_canonical_paths_under_lexical_symlink_home_and_degrades_external_325() {
+        use std::os::unix::fs::symlink;
+        let td = TempDir::new().unwrap();
+        let real = td.path().join("real");
+        let real_home = real.join("home");
+        std::fs::create_dir_all(&real_home).unwrap();
+        let alias = td.path().join("alias");
+        symlink(&real, &alias).unwrap();
+        let home_lex = alias.join("home");
+        let catalog = real_home.join("catalog");
+        std::fs::create_dir_all(catalog.join(".tfrobot-plugin")).unwrap();
+        std::fs::write(
+            catalog.join(".tfrobot-plugin/marketplace.json"),
+            serde_json::to_string(&json!({
+                "name": "mp",
+                "plugins": [{"name": "foo", "source": "./plugins/foo"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let plugin_root = catalog.join("plugins/foo");
+        std::fs::create_dir_all(plugin_root.join(".tfrobot-plugin")).unwrap();
+        std::fs::write(
+            plugin_root.join(".tfrobot-plugin/plugin.json"),
+            r#"{"version":"1.2.3"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(plugin_root.join("mcp-servers")).unwrap();
+        std::fs::write(
+            plugin_root.join("mcp-servers/srv.json"),
+            r#"{"name":"srv","type":"stdio","command":"echo"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(plugin_root.join("skills/preview")).unwrap();
+        std::fs::write(
+            plugin_root.join("skills/preview/SKILL.md"),
+            "---\ndescription: preview\n---\n",
+        )
+        .unwrap();
+
+        let store = crate::settings::store::FileSkillGovernanceStore::new(&home_lex);
+        let source = json!({"type": "git", "url": "https://example.com/mp.git"});
+        crate::skills::staging::KnownMarketplaceRecorder::record(
+            &store,
+            crate::skills::staging::KnownMarketplaceRecord {
+                name: "mp",
+                source: &source,
+                install_location: &catalog,
+                commit_sha: Some("deadbeef"),
+                auto_update: false,
+                changed: false,
+            },
+        );
+        let written = crate::settings::store::load_known_marketplaces(Some(&home_lex), None)
+            .account
+            .marketplaces
+            .get("mp")
+            .cloned()
+            .unwrap();
+        let loc = written
+            .extra
+            .get("installLocation")
+            .and_then(Value::as_str)
+            .unwrap();
+        let canonical_catalog = std::fs::canonicalize(&catalog).unwrap();
+        assert_eq!(
+            Path::new(loc),
+            canonical_catalog.as_path(),
+            "recorder 写入 canonical installLocation"
+        );
+        crate::settings::store::update_installed_plugins_intent(
+            |f| {
+                f.account.installed_plugins.insert("foo@mp".to_string());
+            },
+            Some(&home_lex),
+            None,
+        )
+        .unwrap();
+        let canonical_plugin = std::fs::canonicalize(&plugin_root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        crate::settings::store::update_installed_plugins(
+            move |f| {
+                f.account.plugins.insert(
+                    "foo@mp".to_string(),
+                    vec![crate::settings::reconciler::InstalledPluginRecord {
+                        install_path: Some(canonical_plugin),
+                        mcp_servers: Vec::new(),
+                        extra: Map::new(),
+                    }],
+                );
+            },
+            Some(&home_lex),
+            None,
+        )
+        .unwrap();
+        let env = xdg_env(&td);
+        let snap = resolve_governance_snapshot(
+            GovernanceArgs {
+                cwd: Some(td.path()),
+                env: Some(&env),
+                home: Some(&home_lex),
+                managed_mcp_path: Some(&no_managed(&td)),
+                ..Default::default()
+            },
+            &GovernanceRuntimeOverlay::default(),
+        );
+        let mp = snap.marketplaces.iter().find(|m| m.name == "mp").unwrap();
+        assert_eq!(
+            mp.status,
+            MarketplaceStatus::Available,
+            "canonical installLocation + lexical symlink home 必须 Available: {mp:?}"
+        );
+        let p = snap.plugins.iter().find(|p| p.id == "foo@mp").unwrap();
+        assert_ne!(
+            p.status,
+            PluginStatus::Degraded,
+            "canonical installPath + lexical symlink home 不得 Degraded: {p:?}"
+        );
+        assert!(
+            p.diagnostics
+                .iter()
+                .all(|d| d.code != "install_path_outside_home"),
+            "{:?}",
+            p.diagnostics
+        );
+        let declared = p.declared.as_ref().expect("local catalog declared 完整");
+        assert_eq!(declared.mcp_servers, vec!["srv".to_string()]);
+        assert_eq!(declared.skills, vec!["foo:preview".to_string()]);
+
+        // 外部路径 → Degraded 诊断。
+        std::fs::create_dir_all(catalog.join(".tfrobot-plugin")).unwrap();
+        let outside = td.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_plugin = td.path().join("outside-plugin-tree");
+        std::fs::create_dir_all(&outside_plugin).unwrap();
+        crate::settings::store::update_known_marketplaces(
+            |f| {
+                if let Some(entry) = f.account.marketplaces.get_mut("mp") {
+                    entry.extra.insert(
+                        "installLocation".to_string(),
+                        Value::String(outside.to_string_lossy().into_owned()),
+                    );
+                }
+            },
+            Some(&home_lex),
+            None,
+        )
+        .unwrap();
+        let outside_plugin_s = outside_plugin.to_string_lossy().into_owned();
+        crate::settings::store::update_installed_plugins(
+            move |f| {
+                f.account.plugins.insert(
+                    "foo@mp".to_string(),
+                    vec![crate::settings::reconciler::InstalledPluginRecord {
+                        install_path: Some(outside_plugin_s),
+                        mcp_servers: Vec::new(),
+                        extra: Map::new(),
+                    }],
+                );
+            },
+            Some(&home_lex),
+            None,
+        )
+        .unwrap();
+        let snap2 = resolve_governance_snapshot(
+            GovernanceArgs {
+                cwd: Some(td.path()),
+                env: Some(&env),
+                home: Some(&home_lex),
+                managed_mcp_path: Some(&no_managed(&td)),
+                ..Default::default()
+            },
+            &GovernanceRuntimeOverlay::default(),
+        );
+        let mp2 = snap2.marketplaces.iter().find(|m| m.name == "mp").unwrap();
+        assert_eq!(mp2.status, MarketplaceStatus::Degraded);
+        assert!(mp2
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "catalog_unreadable"));
+        let p2 = snap2.plugins.iter().find(|p| p.id == "foo@mp").unwrap();
+        assert_eq!(p2.status, PluginStatus::Degraded);
+        assert!(p2
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "install_path_outside_home"));
+    }
+
+    /// #325 七次复审 🟡10：catalog manifest 的 `plugins` 缺失/非数组 → Degraded + catalog_unreadable，
+    /// 不得报 Available 空目录。
+    #[test]
+    fn governance_snapshot_rejects_manifest_without_plugins_array_325() {
+        for (case, content) in [
+            ("missing", r#"{"name":"mp"}"#),
+            ("nonarray", r#"{"name":"mp","plugins":{}}"#),
+        ] {
+            let td = TempDir::new().unwrap();
+            let env = xdg_env(&td);
+            let home = td.path().join("home");
+            let catalog = home.join("catalog");
+            std::fs::create_dir_all(catalog.join(".tfrobot-plugin")).unwrap();
+            std::fs::write(catalog.join(".tfrobot-plugin/marketplace.json"), content).unwrap();
+            update_known_marketplaces(
+                |f| {
+                    let mut e = Map::new();
+                    e.insert(
+                        "installLocation".to_string(),
+                        json!(catalog.to_string_lossy()),
+                    );
+                    f.account.marketplaces.insert(
+                        "mp".to_string(),
+                        KnownMarketplaceEntry {
+                            manifest_name_baseline: None,
+                            source: json!({"type":"git","url":"https://x/y.git"}),
+                            extra: e,
+                        },
+                    );
+                },
+                Some(&home),
+                None,
+            )
+            .unwrap();
+            let snap = resolve_governance_snapshot(
+                GovernanceArgs {
+                    cwd: Some(td.path()),
+                    env: Some(&env),
+                    home: Some(&home),
+                    managed_mcp_path: Some(&no_managed(&td)),
+                    ..Default::default()
+                },
+                &GovernanceRuntimeOverlay::default(),
+            );
+            let mp = snap.marketplaces.iter().find(|m| m.name == "mp").unwrap();
+            assert_eq!(mp.status, MarketplaceStatus::Degraded, "{case}: {mp:?}");
+            assert!(
+                mp.diagnostics
+                    .iter()
+                    .any(|d| d.code == "catalog_unreadable"),
+                "{case}: {mp:?}"
+            );
+            assert!(mp.available_plugin_ids.is_empty());
+        }
+    }
+
+    /// #326 十轮 🟡6：治理快照读取 corrupt known/intent/ledger 必须 strict 降级 + snapshot diagnostics
+    /// （ledger corrupt 且 intent 有已装项 → 该项 Degraded），绝不触发 loose `.corrupt-*` 改名/备份。
+    #[test]
+    fn governance_snapshot_corrupt_stores_strict_no_backup_326() {
+        for (case, filename) in [
+            ("known", "known_marketplaces.json"),
+            ("intent", "installed_plugins_intent.json"),
+            ("ledger", "installed_plugins.json"),
+        ] {
+            let td = TempDir::new().unwrap();
+            let env = xdg_env(&td);
+            let home = td.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            if case == "ledger" {
+                std::fs::write(
+                    home.join("installed_plugins_intent.json"),
+                    r#"{"version":1,"installedPlugins":["audit@acme"]}"#,
+                )
+                .unwrap();
+            }
+            let path = home.join(filename);
+            let corrupt = b"{ definitely not valid json";
+            std::fs::write(&path, corrupt).unwrap();
+
+            let snap = resolve_governance_snapshot(
+                GovernanceArgs {
+                    cwd: Some(td.path()),
+                    env: Some(&env),
+                    home: Some(&home),
+                    managed_mcp_path: Some(&no_managed(&td)),
+                    ..Default::default()
+                },
+                &GovernanceRuntimeOverlay::default(),
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                corrupt,
+                "{case}: corrupt store must remain byte-identical (strict read, no backup/rename)"
+            );
+            assert!(
+                snap.diagnostics.iter().any(|d| {
+                    d.code == "governance_state_read_failed" && d.message.contains(filename)
+                }),
+                "{case}: missing snapshot store diagnostic: {:?}",
+                snap.diagnostics
+            );
+            if case == "ledger" {
+                let p = snap
+                    .plugins
+                    .iter()
+                    .find(|p| p.id == "audit@acme")
+                    .expect("installed intent remains visible");
+                assert_eq!(p.status, PluginStatus::Degraded, "{p:?}");
+                assert!(p
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "missing_ledger_record"));
+            }
+            if case == "known" {
+                assert!(
+                    snap.marketplaces.is_empty(),
+                    "corrupt known projection must be empty in same snapshot as diagnostic"
+                );
+            }
+            if case == "intent" {
+                assert!(
+                    snap.plugins.iter().all(|p| !p.installed),
+                    "corrupt intent projection must contain no installed item in same snapshot as diagnostic"
+                );
+            }
+            let names: Vec<String> = std::fs::read_dir(&home)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                names.iter().all(|n| !n.contains(".corrupt-")
+                    && !n.ends_with(".bak")
+                    && !n.ends_with(".lock")),
+                "{case}: no backup/lock files: {names:?}"
+            );
+        }
+    }
+
+    /// #326 十一轮 🟡3/🟡7：治理快照不得输出 local-only（no-`@`）幽灵 plugin；投影与诊断来自同一次
+    /// strict 读取（合法 local-only intent 不产 store 诊断、不产 ghost plugin；合法 alpha@mp 仍投影）。
+    #[test]
+    fn governance_snapshot_filters_local_only_intent_ids_326() {
+        let td = TempDir::new().unwrap();
+        let env = xdg_env(&td);
+        let home = td.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("installed_plugins_intent.json"),
+            r#"{"version":1,"installedPlugins":["local-only","alpha@mp"]}"#,
+        )
+        .unwrap();
+        let snap = resolve_governance_snapshot(
+            GovernanceArgs {
+                cwd: Some(td.path()),
+                env: Some(&env),
+                home: Some(&home),
+                managed_mcp_path: Some(&no_managed(&td)),
+                ..Default::default()
+            },
+            &GovernanceRuntimeOverlay::default(),
+        );
+        assert!(
+            snap.plugins
+                .iter()
+                .all(|p| p.id != "local-only" && !p.marketplace.is_empty()),
+            "local-only ghost plugin leaked: {:?}",
+            snap.plugins
+        );
+        assert!(
+            snap.plugins
+                .iter()
+                .any(|p| p.id == "alpha@mp" && p.marketplace == "mp"),
+            "valid plugin projection missing: {:?}",
+            snap.plugins
+        );
+        assert!(
+            snap.diagnostics.is_empty(),
+            "valid strict intent with local-only entry must not create snapshot diagnostics: {:?}",
+            snap.diagnostics
         );
     }
 }

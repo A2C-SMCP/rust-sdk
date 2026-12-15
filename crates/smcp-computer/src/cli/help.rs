@@ -23,7 +23,10 @@ pub const NAMESPACES: &[(&str, &str)] = &[
         "plugin",
         "Plugins — skill+mcp bundles (install / enable / list ...)",
     ),
-    ("skill", "Skills cross-source query (list / info)"),
+    (
+        "skill",
+        "Skills cross-source query (list / info; first read runs one-time v0.3.0 migration)",
+    ),
     ("socket", "Socket.IO connection control"),
     ("identity", "Computer stable identity (reset)"),
     ("notify", "Send notifications to Agent"),
@@ -194,7 +197,7 @@ fn namespace_commands(ns: &str) -> &'static [(&'static str, &'static str)] {
         "plugin" => &[
             (
                 "plugin install <plugin>@<mp> [--version V] [--scope S]",
-                "安装 plugin（外来 MCP 同名硬抛）/ install (name conflict aborts)",
+                "安装 plugin（外来 MCP 同名硬抛；--version 仅写账本 version，不锁定/不改变内容）/ install (--version is ledger-only metadata, does not pin content)",
             ),
             (
                 "plugin uninstall <plugin>@<mp> [--keep-servers]",
@@ -214,9 +217,12 @@ fn namespace_commands(ns: &str) -> &'static [(&'static str, &'static str)] {
         "skill" => &[
             (
                 "skill list [--source mp|mcp|user] [--json]",
-                "跨源列出可见 SKILL / list skills",
+                "跨源列出可见 SKILL（仅 installed∧enabled；首次读取触发 v0.3.0 一次性迁移）/ list skills",
             ),
-            ("skill info <name> [--json]", "SKILL 详情 / skill detail"),
+            (
+                "skill info <name> [--json]",
+                "SKILL 详情（首次读取触发 v0.3.0 一次性迁移）/ skill detail",
+            ),
         ],
         "socket" => &[
             ("socket connect [<url>]", "连接 Socket.IO / connect"),
@@ -302,5 +308,25 @@ pub fn render_help(namespace: Option<&str>) {
     for (cmd, desc) in rows {
         println!("  {}", style(cmd).cyan());
         println!("      {desc}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #326：REPL `help plugin` 同样显式声明 `--version` 账本-only 契约（不锁定内容）。
+    #[test]
+    fn plugin_install_help_description_states_version_ledger_only_326() {
+        let row = namespace_commands("plugin")
+            .iter()
+            .find(|(cmd, _)| cmd.starts_with("plugin install"))
+            .expect("plugin install help row");
+        assert!(row.1.contains("--version"), "{}", row.1);
+        assert!(
+            row.1.contains("账本") && row.1.contains("不锁定"),
+            "help 描述须说明 --version 仅写账本、不锁定内容: {}",
+            row.1
+        );
     }
 }

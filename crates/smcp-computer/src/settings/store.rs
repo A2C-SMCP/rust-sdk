@@ -65,7 +65,7 @@ use crate::settings::reconciler::{
     InstalledPlugins, InstalledPluginsIntent, KnownMarketplaceEntry, KnownMarketplaces,
     SkillGovernanceStore,
 };
-use crate::settings::schema::is_valid_enabled_plugin_key;
+use crate::settings::schema::{is_valid_enabled_plugin_key, split_enabled_plugin_key};
 use crate::settings::scope::EnvMap;
 use crate::skills::home::resolve_skill_home;
 use crate::skills::staging::{KnownMarketplaceRecord, KnownMarketplaceRecorder};
@@ -605,15 +605,16 @@ fn coerce_known_marketplaces_strict(
     })
 }
 
-fn coerce_installed_plugins_strict(
+fn coerce_installed_plugins_strict_with_key_policy(
     data: &Map<String, Value>,
     path: &Path,
+    validate_keys: bool,
 ) -> Result<InstalledPluginsFile, SettingsStoreError> {
     let account = match data.get("plugins") {
         Some(Value::Object(map)) => {
             let mut plugins = indexmap::IndexMap::new();
             for (pid, value) in map {
-                if !is_acceptable_stored_plugin_id(pid) {
+                if validate_keys && !is_acceptable_stored_plugin_id(pid) {
                     let display = crate::settings::redaction::untrusted_name_for_display(pid);
                     return Err(strict_coerce_err(
                         path,
@@ -636,6 +637,23 @@ fn coerce_installed_plugins_strict(
         version: MATERIALIZED_VERSION,
         account,
     })
+}
+
+fn coerce_installed_plugins_strict(
+    data: &Map<String, Value>,
+    path: &Path,
+) -> Result<InstalledPluginsFile, SettingsStoreError> {
+    coerce_installed_plugins_strict_with_key_policy(data, path, true)
+}
+
+/// gc 运行期严格读取的规整：JSON/结构/记录类型严格（损坏 → Err、不改名备份，**整文件 fail-closed**，
+/// 不逐 key 跳过畸形记录值），但**不**校验 pid key 合法性——手编 ledger 的凭据形态/编码 orphan pid
+/// 必须可被列出并脱敏清理（#314）；迁移预检仍使用严格 key 校验的 [`coerce_installed_plugins_strict`]。
+fn coerce_installed_plugins_strict_gc(
+    data: &Map<String, Value>,
+    path: &Path,
+) -> Result<InstalledPluginsFile, SettingsStoreError> {
+    coerce_installed_plugins_strict_with_key_policy(data, path, false)
 }
 
 fn coerce_installed_plugins_intent_strict(
@@ -717,7 +735,10 @@ pub fn load_installed_plugins_intent(
 
 /// 严格只读加载 `known_marketplaces.json`：缺失 → 空；损坏 → Err（**不**改名备份）。
 ///
-/// 迁移预检专用（零写入保证）；日常读取仍用 [`load_known_marketplaces`]（容错 + 损坏降级）。
+/// #326 十/十一轮：生产只读路径统一 strict——strict preflight、迁移/迁移 resume 预检、recovery/reconcile、
+/// `resolve_snapshot`/`resolve_governance_snapshot` 以及 CLI/REPL 展示读取；损坏时零写入并降级+诊断。
+/// 公共 [`load_known_marketplaces`] 仅保留为旧外部消费者兼容 API（容错 + 损坏备份降级），生产路径
+/// 不应再调用它（`marketplace_migration` resume 的 manual/synthesized helper 也已 strict 化）。
 pub(crate) fn load_known_marketplaces_strict(
     home: Option<&Path>,
     env: Option<&EnvMap>,
@@ -741,6 +762,20 @@ pub(crate) fn load_installed_plugins_strict(
     }
 }
 
+/// gc 运行期严格加载 `installed_plugins.json`（#325 六次复审 🟡9）：损坏 JSON/结构/记录值 → Err 且不改名
+/// 备份（整文件 fail-closed，不逐 key 跳过畸形记录）；但允许手编 ledger 的非标准 / 凭据形态 orphan pid
+/// key（#314 展示脱敏与清理语义）。
+pub(crate) fn load_installed_plugins_strict_gc(
+    home: Option<&Path>,
+    env: Option<&EnvMap>,
+) -> Result<InstalledPluginsFile, SettingsStoreError> {
+    let path = installed_plugins_path(home, env);
+    match read_jsonc_strict(&path)? {
+        Some(data) => coerce_installed_plugins_strict_gc(&data, &path),
+        None => Ok(empty_installed_plugins()),
+    }
+}
+
 /// 严格只读加载 `installed_plugins_intent.json`：缺失 → 空；损坏 → Err（**不**改名备份）。
 pub(crate) fn load_installed_plugins_intent_strict(
     home: Option<&Path>,
@@ -751,6 +786,75 @@ pub(crate) fn load_installed_plugins_intent_strict(
         Some(data) => coerce_installed_plugins_intent_strict(&data, &path),
         None => Ok(empty_installed_plugins_intent()),
     }
+}
+
+/// 三治理文件单个 strict 读失败（#326 十一轮 🟡4：preflight 聚合诊断用；file 为稳定文件名）。
+pub(crate) struct GovernanceStoreStrictReadError {
+    /// 数据文件名（如 `known_marketplaces.json`）。
+    pub(crate) file: &'static str,
+    /// strict 读错误。
+    pub(crate) error: SettingsStoreError,
+}
+
+/// 收集 known / intent / ledger 三文件**全部** strict 读错误（不首错短路；零写入、不触发 loose
+/// `.corrupt-*.bak` 改名）。
+pub(crate) fn governance_store_strict_read_errors(
+    home: Option<&Path>,
+    env: Option<&EnvMap>,
+) -> Vec<GovernanceStoreStrictReadError> {
+    let mut errors = Vec::new();
+    if let Err(error) = load_known_marketplaces_strict(home, env) {
+        errors.push(GovernanceStoreStrictReadError {
+            file: "known_marketplaces.json",
+            error,
+        });
+    }
+    if let Err(error) = load_installed_plugins_intent_strict(home, env) {
+        errors.push(GovernanceStoreStrictReadError {
+            file: "installed_plugins_intent.json",
+            error,
+        });
+    }
+    if let Err(error) = load_installed_plugins_strict_gc(home, env) {
+        errors.push(GovernanceStoreStrictReadError {
+            file: "installed_plugins.json",
+            error,
+        });
+    }
+    errors
+}
+
+/// 严格 preflight 三个治理状态文件（known / intent / ledger）：任一损坏 → Err（首个错误），零写入、
+/// 不触发 loose `.corrupt-*.bak` 改名。用于公开 add/refresh/remove/install/uninstall/enable/disable 入口；
+/// 需要聚合全部文件错误时用 [`governance_store_strict_read_errors`]。
+pub(crate) fn preflight_governance_stores_strict(
+    home: Option<&Path>,
+    env: Option<&EnvMap>,
+) -> Result<(), SettingsStoreError> {
+    match governance_store_strict_read_errors(home, env)
+        .into_iter()
+        .next()
+    {
+        Some(first) => Err(first.error),
+        None => Ok(()),
+    }
+}
+
+/// 严格版 intent RMW（必提交）：损坏状态 fail-closed、不改名备份。
+pub(crate) fn update_installed_plugins_intent_strict(
+    mutator: impl FnOnce(&mut InstalledPluginsIntentFile),
+    home: Option<&Path>,
+    env: Option<&EnvMap>,
+) -> Result<InstalledPluginsIntentFile, SettingsStoreError> {
+    Ok(try_update_installed_plugins_intent_strict(
+        |current| {
+            mutator(current);
+            true
+        },
+        home,
+        env,
+    )?
+    .expect("strict intent update always commits"))
 }
 
 /// 加锁 + 原子写 `known_marketplaces.json`（带写保护头 + `version`）/ Locked atomic write。
@@ -885,6 +989,25 @@ pub(crate) fn update_installed_plugins_checked_strict<T>(
     env: Option<&EnvMap>,
     work: impl FnOnce(&mut InstalledPluginsFile) -> (T, bool),
 ) -> Result<T, SettingsStoreError> {
+    update_installed_plugins_checked_strict_with_key_policy(home, env, true, work)
+}
+
+/// gc 运行期严格事务 RMW（#325 六次复审 🟡9）：JSON/结构严格（损坏 → Err 不备份/不重写），
+/// 但保留手编 ledger 的非标准 orphan pid key，使 gc 能移除目标条目（#314）。
+pub(crate) fn update_installed_plugins_checked_strict_gc<T>(
+    home: Option<&Path>,
+    env: Option<&EnvMap>,
+    work: impl FnOnce(&mut InstalledPluginsFile) -> (T, bool),
+) -> Result<T, SettingsStoreError> {
+    update_installed_plugins_checked_strict_with_key_policy(home, env, false, work)
+}
+
+fn update_installed_plugins_checked_strict_with_key_policy<T>(
+    home: Option<&Path>,
+    env: Option<&EnvMap>,
+    validate_keys: bool,
+    work: impl FnOnce(&mut InstalledPluginsFile) -> (T, bool),
+) -> Result<T, SettingsStoreError> {
     let path = installed_plugins_path(home, env);
     with_file_lock(
         &path,
@@ -894,7 +1017,8 @@ pub(crate) fn update_installed_plugins_checked_strict<T>(
         || -> io::Result<T> {
             let mut current = match read_jsonc_strict(&path).map_err(store_error_to_io)? {
                 Some(data) => {
-                    coerce_installed_plugins_strict(&data, &path).map_err(store_error_to_io)?
+                    coerce_installed_plugins_strict_with_key_policy(&data, &path, validate_keys)
+                        .map_err(store_error_to_io)?
                 }
                 None => empty_installed_plugins(),
             };
@@ -992,6 +1116,7 @@ pub fn update_installed_plugins_intent(
 ///
 /// #275 TOCTOU 复核用：锁内发现同裸名抢跑时放弃插入，避免「拒绝仍重写 intent」造成抢跑路径的
 /// 非字节级变更。返回 `None` 表示放弃；`Some(file)` 表示已提交落盘。
+#[cfg(test)]
 pub(crate) fn try_update_installed_plugins_intent(
     mutator: impl FnOnce(&mut InstalledPluginsIntentFile) -> bool,
     home: Option<&Path>,
@@ -1033,12 +1158,31 @@ fn update_installed_plugins_intent_locked(
 /// 用于 CLI 离线重建 / refresh-all 的 **staging 排序**：已装 plugin 的源必须先于「仅添加」的源注册，
 /// 否则跨 marketplace 同名 SKILL 的「先到者胜」会被字母序的 catalog 载入顺序错误仲裁。
 pub fn installed_marketplace_order(home: Option<&Path>, env: Option<&EnvMap>) -> Vec<String> {
+    // #326 八轮 🔴1：strict 只读（损坏返回空序并告警，不触发 loose `.corrupt-*` 改名）。
+    let installed = match load_installed_plugins_intent_strict(home, env) {
+        Ok(file) => file.account.installed_plugins,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "installed_marketplace_order: installed_plugins_intent.json strict read failed; using empty order"
+            );
+            return Vec::new();
+        }
+    };
+    installed_marketplace_order_from_installed(&installed)
+}
+
+/// 从已加载的 `installedPlugins` 保序集合推导 marketplace 优先级（单次快照，不再二次读文件）/
+/// derive marketplace priority from an already-loaded ordered install-intent set.
+///
+/// #326：与 `rebuild_registry` 的 plugin_filter 使用**同一份** installed 快照，避免并发下 priority 与
+/// filter 来自不同快照；key 解析复用 `split_enabled_plugin_key` 合法性校验。
+pub(crate) fn installed_marketplace_order_from_installed(
+    installed: &indexmap::IndexSet<String>,
+) -> Vec<String> {
     let mut order: Vec<String> = Vec::new();
-    for pid in &load_installed_plugins_intent(home, env)
-        .account
-        .installed_plugins
-    {
-        if let Some((_, marketplace)) = pid.split_once('@') {
+    for pid in installed {
+        if let Some((_, marketplace)) = split_enabled_plugin_key(pid) {
             if !order.iter().any(|m| m == marketplace) {
                 order.push(marketplace.to_string());
             }
@@ -1104,6 +1248,65 @@ pub(crate) fn resolve_install_location(path: &Path) -> String {
         .to_string()
 }
 
+/// #325：合成 `known_marketplaces` 条目的字段集（与 [`KnownMarketplaceRecord`] 同形 + 显式 baseline）。
+#[derive(Clone, Copy)]
+pub(crate) struct MarketplaceEntryFields<'a> {
+    /// marketplace git 源。
+    pub source: &'a Value,
+    /// 显式 `manifestNameBaseline`（`None` → 保留 prior 基线）。
+    pub manifest_name_baseline: Option<&'a str>,
+    /// clone 落点。
+    pub install_location: &'a Path,
+    /// HEAD commit SHA。
+    pub commit_sha: Option<&'a str>,
+    /// autoUpdate 旗。
+    pub auto_update: bool,
+    /// 本次是否实际 clone/pull（决定 lastUpdated 是否刷新）。
+    pub changed: bool,
+}
+
+/// 合成 `known_marketplaces` 条目（recorder 与 reconciler rebind 共用的单点字段组装）/ Compose an entry。
+///
+/// 以 `prior.extra` 为基底保留未知扩展键（#272），清除 recorder 管理的键后重写
+/// `installLocation` / `lastUpdated` / `commitSha` / `autoUpdate`；`manifestNameBaseline`
+/// 新值优先、`None` 时保留 prior。
+pub(crate) fn compose_known_marketplace_entry(
+    prior: Option<&KnownMarketplaceEntry>,
+    fields: MarketplaceEntryFields<'_>,
+) -> KnownMarketplaceEntry {
+    let now = now_iso8601();
+    let prior_last_updated = prior
+        .and_then(|e| e.extra.get("lastUpdated"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let last_updated = resolve_last_updated(prior_last_updated, fields.changed, &now);
+
+    let mut extra = prior.map(|e| e.extra.clone()).unwrap_or_default();
+    for key in ["installLocation", "lastUpdated", "commitSha", "autoUpdate"] {
+        extra.remove(key);
+    }
+    extra.insert(
+        "installLocation".to_string(),
+        Value::String(resolve_install_location(fields.install_location)),
+    );
+    extra.insert("lastUpdated".to_string(), Value::String(last_updated));
+    if let Some(sha) = fields.commit_sha {
+        extra.insert("commitSha".to_string(), Value::String(sha.to_string()));
+    }
+    if fields.auto_update {
+        extra.insert("autoUpdate".to_string(), Value::Bool(true));
+    }
+    let manifest_name_baseline = fields
+        .manifest_name_baseline
+        .map(str::to_string)
+        .or_else(|| prior.and_then(|e| e.manifest_name_baseline.clone()));
+    KnownMarketplaceEntry {
+        source: fields.source.clone(),
+        manifest_name_baseline,
+        extra,
+    }
+}
+
 // ===========================================================================
 // 治理存储接缝实现 / Governance store seam impl
 // ===========================================================================
@@ -1165,44 +1368,22 @@ impl KnownMarketplaceRecorder for FileSkillGovernanceStore {
     }
 
     fn record_with_baseline(&self, rec: KnownMarketplaceRecord<'_>, baseline: Option<&str>) {
-        let now = now_iso8601();
-        let res = update_known_marketplaces_checked(Some(&self.home), self.env(), |file| {
+        let res = update_known_marketplaces_checked_strict(Some(&self.home), self.env(), |file| {
             let prior = file.account.marketplaces.get(rec.name).cloned();
-            let prior_last_updated = prior
-                .as_ref()
-                .and_then(|e| e.extra.get("lastUpdated"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let last_updated = resolve_last_updated(prior_last_updated, rec.changed, &now);
-
-            // 以 prior extra 为基底：保留未知扩展键（#272），并清除 recorder 管理的键后重写。
-            let mut extra = prior.as_ref().map(|e| e.extra.clone()).unwrap_or_default();
-            for key in ["installLocation", "lastUpdated", "commitSha", "autoUpdate"] {
-                extra.remove(key);
-            }
-            extra.insert(
-                "installLocation".to_string(),
-                Value::String(resolve_install_location(rec.install_location)),
-            );
-            extra.insert("lastUpdated".to_string(), Value::String(last_updated));
-            if let Some(sha) = rec.commit_sha {
-                extra.insert("commitSha".to_string(), Value::String(sha.to_string()));
-            }
-            if rec.auto_update {
-                extra.insert("autoUpdate".to_string(), Value::Bool(true));
-            }
-            // #272：新值优先；未提供时保留既有基线（legacy 首次 refresh 由调用方提供）。
-            let manifest_name_baseline = baseline
-                .map(str::to_string)
-                .or_else(|| prior.and_then(|e| e.manifest_name_baseline));
-            file.account.marketplaces.insert(
-                rec.name.to_string(),
-                KnownMarketplaceEntry {
-                    source: rec.source.clone(),
-                    manifest_name_baseline,
-                    extra,
+            let entry = compose_known_marketplace_entry(
+                prior.as_ref(),
+                MarketplaceEntryFields {
+                    source: rec.source,
+                    manifest_name_baseline: baseline,
+                    install_location: rec.install_location,
+                    commit_sha: rec.commit_sha,
+                    auto_update: rec.auto_update,
+                    changed: rec.changed,
                 },
             );
+            file.account
+                .marketplaces
+                .insert(rec.name.to_string(), entry);
             ((), true)
         });
         if let Err(e) = res {
@@ -1214,47 +1395,120 @@ impl KnownMarketplaceRecorder for FileSkillGovernanceStore {
 
 impl SkillGovernanceStore for FileSkillGovernanceStore {
     fn load_known_marketplaces(&self) -> KnownMarketplaces {
-        load_known_marketplaces(Some(&self.home), self.env()).account
+        // #326 八轮 🔴1：strict 只读失败降级空并告警（不触发 loose `.corrupt-*` 改名）。
+        match load_known_marketplaces_strict(Some(&self.home), self.env()) {
+            Ok(file) => file.account,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "load_known_marketplaces: strict read failed; using empty snapshot"
+                );
+                KnownMarketplaces::default()
+            }
+        }
     }
 
     fn update_known_marketplaces(&self, mutate: &mut dyn FnMut(&mut KnownMarketplaces)) {
-        let res = update_known_marketplaces(
-            |file| mutate(&mut file.account),
-            Some(&self.home),
-            self.env(),
-        );
+        // #326 八轮 🔴1：strict RMW（不触发 loose `.corrupt-*` 改名/空写）。
+        let res = update_known_marketplaces_checked_strict(Some(&self.home), self.env(), |file| {
+            mutate(&mut file.account);
+            ((), true)
+        });
         if let Err(e) = res {
-            tracing::error!(error = %e, "update known_marketplaces.json failed (degraded)");
+            tracing::error!(error = %e, "strict update known_marketplaces.json failed (fail-closed)");
         }
+    }
+
+    fn try_load_known_marketplaces(
+        &self,
+    ) -> Result<KnownMarketplaces, crate::settings::store::SettingsStoreError> {
+        load_known_marketplaces_strict(Some(&self.home), self.env()).map(|f| f.account)
+    }
+
+    fn try_update_known_marketplaces(
+        &self,
+        work: &mut dyn FnMut(&mut KnownMarketplaces) -> bool,
+    ) -> Result<(), crate::settings::store::SettingsStoreError> {
+        update_known_marketplaces_checked_strict(Some(&self.home), self.env(), |file| {
+            let persist = work(&mut file.account);
+            ((), persist)
+        })
     }
 
     fn load_installed_plugins(&self) -> InstalledPlugins {
-        load_installed_plugins(Some(&self.home), self.env()).account
-    }
-
-    fn update_installed_plugins(&self, mutate: &mut dyn FnMut(&mut InstalledPlugins)) {
-        let res = update_installed_plugins(
-            |file| mutate(&mut file.account),
-            Some(&self.home),
-            self.env(),
-        );
-        if let Err(e) = res {
-            tracing::error!(error = %e, "update installed_plugins.json failed (degraded)");
+        match load_installed_plugins_strict_gc(Some(&self.home), self.env()) {
+            Ok(file) => file.account,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "load_installed_plugins: strict read failed; using empty snapshot"
+                );
+                InstalledPlugins::default()
+            }
         }
     }
 
+    fn try_load_installed_plugins(
+        &self,
+    ) -> Result<InstalledPlugins, crate::settings::store::SettingsStoreError> {
+        load_installed_plugins_strict_gc(Some(&self.home), self.env()).map(|f| f.account)
+    }
+
+    fn update_installed_plugins(&self, mutate: &mut dyn FnMut(&mut InstalledPlugins)) {
+        // #326 八轮 🔴1：strict RMW（损坏/畸形记录 fail-closed，不改名不空写）。
+        let res =
+            update_installed_plugins_checked_strict_gc(Some(&self.home), self.env(), |file| {
+                mutate(&mut file.account);
+                ((), true)
+            });
+        if let Err(e) = res {
+            tracing::error!(error = %e, "strict update installed_plugins.json failed (fail-closed)");
+        }
+    }
+
+    fn try_remove_installed_plugin(
+        &self,
+        pid: &str,
+    ) -> Result<(), crate::settings::store::SettingsStoreError> {
+        let drop_pid = pid.to_string();
+        update_installed_plugins_checked_strict_gc(Some(&self.home), self.env(), |file| {
+            let removed = file.account.plugins.shift_remove(&drop_pid).is_some();
+            // 仅当确有条目被移除时写盘；pid 本就不存在时严格读已确认账本可解析且不含该 pid。
+            (removed, removed)
+        })?;
+        Ok(())
+    }
+
     fn load_installed_plugins_intent(&self) -> InstalledPluginsIntent {
-        load_installed_plugins_intent(Some(&self.home), self.env()).account
+        match load_installed_plugins_intent_strict(Some(&self.home), self.env()) {
+            Ok(file) => file.account,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "load_installed_plugins_intent: strict read failed; using empty snapshot"
+                );
+                InstalledPluginsIntent::default()
+            }
+        }
+    }
+
+    fn try_load_installed_plugins_intent(
+        &self,
+    ) -> Result<InstalledPluginsIntent, crate::settings::store::SettingsStoreError> {
+        load_installed_plugins_intent_strict(Some(&self.home), self.env()).map(|f| f.account)
     }
 
     fn update_installed_plugins_intent(&self, mutate: &mut dyn FnMut(&mut InstalledPluginsIntent)) {
-        let res = update_installed_plugins_intent(
+        let res = update_installed_plugins_intent_strict(
             |file| mutate(&mut file.account),
             Some(&self.home),
             self.env(),
         );
         if let Err(e) = res {
-            tracing::error!(error = %e, "update installed_plugins_intent.json failed (degraded)");
+            tracing::error!(
+                error = %e,
+                "strict update installed_plugins_intent.json failed (fail-closed)"
+            );
         }
     }
 
@@ -1371,6 +1625,25 @@ mod tests {
         assert_eq!(
             installed_marketplace_order(Some(home), None),
             vec!["mp-b".to_string(), "mp-a".to_string()]
+        );
+    }
+
+    #[test]
+    fn installed_marketplace_order_from_installed_preserves_sequence_326() {
+        let installed: indexmap::IndexSet<String> = [
+            "beta@mp-b",
+            "invalid-no-at",
+            "alpha@mp-b",
+            "gamma@mp-a",
+            "delta@mp-c",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            installed_marketplace_order_from_installed(&installed),
+            vec!["mp-b".to_string(), "mp-a".to_string(), "mp-c".to_string()],
+            "同一 installed 快照保序去重；非法 key 跳过"
         );
     }
 
@@ -1816,5 +2089,34 @@ mod tests {
             .account
             .marketplaces
             .contains_key("acme"));
+    }
+
+    /// #326 七轮 🟡10：strict_gc 只放宽 pid key 合法性，畸形记录值整文件 fail-closed（不改名/无备份）。
+    #[test]
+    fn strict_gc_fails_closed_on_malformed_record_value_without_backup_326() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        let path = installed_plugins_path(Some(home), None);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let raw = br#"{"version":1,"plugins":{"nonstandard key@mp":[{"installPath":"/tmp/x"}],"audit@acme":"not-an-array"}}"#;
+        std::fs::write(&path, raw).unwrap();
+        let err = load_installed_plugins_strict_gc(Some(home), None)
+            .expect_err("malformed record value must fail closed");
+        assert!(
+            err.to_string().contains("plugins entry"),
+            "error should identify malformed record: {err}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        let names: Vec<String> = std::fs::read_dir(home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+            "no backup/corrupt rename: {names:?}"
+        );
     }
 }

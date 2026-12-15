@@ -35,11 +35,11 @@ use commands::marketplace::{
     marketplace_remove, marketplace_set, MarketplaceAddOptions, MarketplaceRemoveOptions,
 };
 use commands::plugin::{
-    plugin_disable, plugin_enable_with_paths, plugin_gc, plugin_info, plugin_install, plugin_list,
-    plugin_uninstall, PluginInstallOptions,
+    plugin_disable, plugin_enable_with_paths, plugin_gc, plugin_info_with_enabled, plugin_install,
+    plugin_list_with_enabled, plugin_uninstall, PluginInstallOptions,
 };
 use commands::settings::{settings_edit, settings_get, settings_set, settings_show};
-use commands::skill::{rebuild_registry, skill_info, skill_list};
+use commands::skill::{rebuild_registry_with_context, skill_info, skill_list};
 use commands::CommandHandler;
 use progress::clone_spinner;
 
@@ -224,6 +224,7 @@ pub enum PluginCmd {
         id: String,
         #[arg(long, default_value = "user")]
         scope: String,
+        /// 仅写入账本 `version` 字段（不锁定/不改变 source 内容）；需锁定内容请在 marketplace 源仓库侧固定 commit/ref
         #[arg(long)]
         version: Option<String>,
         #[arg(long)]
@@ -343,7 +344,7 @@ async fn dispatch(mut args: Args) -> i32 {
         Some(Commands::Marketplace { action }) => dispatch_marketplace(action, &root).await,
         Some(Commands::Plugin { action }) => dispatch_plugin(action, &root).await,
         Some(Commands::Settings { action }) => dispatch_settings(action, &root),
-        Some(Commands::Skill { action }) => dispatch_skill(action).await,
+        Some(Commands::Skill { action }) => dispatch_skill(action, &root).await,
         Some(Commands::Identity { action }) => dispatch_identity(action).await,
         Some(Commands::Run { mcp_config }) => run_repl(&args, &root, mcp_config).await,
         None => run_repl(&args, &root, None).await,
@@ -403,12 +404,10 @@ async fn identity_reset_once_shot(yes: bool) -> i32 {
     }
 }
 
-/// v0.3.0 一次性迁移收口：非交互一次性子命令**不 boot Computer**（故 `boot_up` 的迁移不跑），若 v0.2.x 账本
-/// 尚未迁移，intent 缺失会让已装 plugin 被判「未安装」——`plugin list`/`info` 空、`plugin gc` 更会**静默删光**
-/// 全部已装 plugin。故所有非交互治理入口读 intent 前必须先跑此迁移（idempotent：intent 文件存在即跳过）。
-fn migrate_governance_once(home: &Path) {
-    if let Err(e) = crate::settings::installer::migrate_ledger_to_intent_once(home, None) {
-        eprintln!("v0.3.0 迁移失败（非阻塞，将在下次重试）: {e}");
+/// 将 registry 重建产生的 settings/迁移诊断输出到 CLI stderr（库 API 不写宿主 stderr；#326）。
+fn report_registry_diagnostics(diagnostics: &[String]) {
+    for line in diagnostics {
+        eprintln!("{line}");
     }
 }
 
@@ -436,8 +435,13 @@ async fn dispatch_marketplace(action: MarketplaceCmd, root: &RootState) -> i32 {
         }
         other => other,
     };
-    migrate_governance_once(&home);
-    let mut registry = rebuild_registry(&home, None).await;
+    let flag_settings_path = normalize_root_flag_path(root);
+    let cwd = std::env::current_dir().ok();
+    let rebuilt =
+        rebuild_registry_with_context(&home, None, flag_settings_path.as_deref(), cwd.as_deref())
+            .await;
+    report_registry_diagnostics(&rebuilt.diagnostics);
+    let mut registry = rebuilt.registry;
     match action {
         MarketplaceCmd::Add {
             git_url,
@@ -448,7 +452,6 @@ async fn dispatch_marketplace(action: MarketplaceCmd, root: &RootState) -> i32 {
             json,
         } => {
             // #267：一次性 marketplace add 的引用守卫同样消费 `--settings` flag 层（归一失败 → 无 flag 层）。
-            let flag_settings_path = normalize_root_flag_path(root);
             let _spinner = clone_spinner("Cloning marketplace...", !json && !no_clone);
             marketplace_add(
                 &mut registry,
@@ -518,10 +521,32 @@ async fn dispatch_marketplace(action: MarketplaceCmd, root: &RootState) -> i32 {
 
 async fn dispatch_plugin(action: PluginCmd, root: &RootState) -> i32 {
     let home = skill_home();
-    migrate_governance_once(&home);
-    let mut registry = rebuild_registry(&home, None).await;
+    // #325 六次复审 🟡9 / #326 五轮：所有 plugin 子命令（list/info/install/enable/disable/uninstall/gc）
+    // 在迁移 / registry 重建 / handler 任何 loose 账本读取之前先做 strict 预读——损坏 legacy 账本
+    // 绝不改名 `.corrupt-*.bak`、不写空 intent 标记；统一用户错退出码/错误文案。
+    let json_output = match &action {
+        PluginCmd::Install { json, .. }
+        | PluginCmd::Uninstall { json, .. }
+        | PluginCmd::Enable { json, .. }
+        | PluginCmd::Disable { json, .. }
+        | PluginCmd::List { json, .. }
+        | PluginCmd::Info { json, .. }
+        | PluginCmd::Gc { json } => *json,
+    };
+    if let Err(code) = commands::plugin::plugin_gc_strict_preflight(&home, None, json_output) {
+        return code;
+    }
     // #98：project/local scope 锚定进程 cwd（`Computer` 不再持有 workspace）。
     let cwd = std::env::current_dir().ok();
+    let flag_settings_path = normalize_root_flag_path(root);
+    // #326 复审：mutation 入口（install/enable/recovery）的缺失 catalog 自愈已收敛到共享 installer
+    // 入口（guarded refresh + baseline 校验）；此处不再有 CLI 私有 ensure。迁移由 rebuild 单一入口执行。
+    let rebuilt =
+        rebuild_registry_with_context(&home, None, flag_settings_path.as_deref(), cwd.as_deref())
+            .await;
+    report_registry_diagnostics(&rebuilt.diagnostics);
+    let mut registry = rebuilt.registry;
+    let enabled_plugins = rebuilt.enabled_plugins;
     match action {
         PluginCmd::Install {
             id,
@@ -575,7 +600,6 @@ async fn dispatch_plugin(action: PluginCmd, root: &RootState) -> i32 {
             // 缺省回退进程 cwd（installer 内同源）。诊断 provider 复用 CLI 的 flag-aware 五层解析，
             // 覆盖 `--settings` flag 层（一次性子命令没有 Computer 实例，policy 走 ambient 解析）。
             let cwd = cwd.as_deref().and_then(std::path::Path::to_str);
-            let flag_settings_path = normalize_root_flag_path(root);
             let provider = |anchor: Option<&str>| {
                 commands::resolved_settings(
                     anchor.map(std::path::Path::new),
@@ -602,10 +626,14 @@ async fn dispatch_plugin(action: PluginCmd, root: &RootState) -> i32 {
         PluginCmd::Disable { id, json } => {
             plugin_disable(&mut registry, &home, None, &id, &HashSet::new(), None, json).await
         }
+        // #326 复审：list/info 复用 rebuild 的同一次 enabled 解析与诊断（dispatch 已单一输出，不二次解析/
+        // 不重复 stderr）。
         PluginCmd::List { available, json } => {
-            plugin_list(&home, None, cwd.as_deref(), available, json)
+            plugin_list_with_enabled(&home, None, &enabled_plugins, available, json)
         }
-        PluginCmd::Info { id, json } => plugin_info(&home, None, &id, cwd.as_deref(), json),
+        PluginCmd::Info { id, json } => {
+            plugin_info_with_enabled(&home, None, &id, &enabled_plugins, json)
+        }
         PluginCmd::Gc { json } => {
             plugin_gc(
                 &mut registry,
@@ -685,9 +713,17 @@ fn dispatch_settings(action: SettingsCmd, root: &RootState) -> i32 {
     }
 }
 
-async fn dispatch_skill(action: SkillCmd) -> i32 {
+async fn dispatch_skill(action: SkillCmd, root: &RootState) -> i32 {
     let home = skill_home();
-    let registry = rebuild_registry(&home, None).await;
+    // #326：一次性 skill list/info 的 v0.3.0 迁移由 rebuild_registry_with_context 单一入口执行
+    // （不再 dispatch 额外调用；避免重复迁移尝试/告警）。
+    let cwd = std::env::current_dir().ok();
+    let flag_settings_path = normalize_root_flag_path(root);
+    let rebuilt =
+        rebuild_registry_with_context(&home, None, flag_settings_path.as_deref(), cwd.as_deref())
+            .await;
+    report_registry_diagnostics(&rebuilt.diagnostics);
+    let registry = rebuilt.registry;
     match action {
         SkillCmd::List { source, json } => skill_list(&registry, source.as_deref(), json),
         SkillCmd::Info { name, json } => skill_info(&registry, &name, json),
@@ -1303,5 +1339,18 @@ mod tests {
         );
 
         assert!(normalize_root_flag_path(&RootState::default()).is_none());
+    }
+
+    /// #326：CLI `--help` 显式声明 `plugin install --version` 账本-only 契约（不锁定内容）。
+    #[test]
+    fn plugin_install_help_states_version_is_ledger_only_326() {
+        let err = Args::try_parse_from(["smcp-computer", "plugin", "install", "--help"])
+            .expect_err("--help should return DisplayHelp");
+        let help = err.to_string();
+        assert!(help.contains("--version"), "{help}");
+        assert!(
+            help.contains("账本") && help.contains("不锁定"),
+            "help 须显式说明 --version 仅写账本、不锁定内容: {help}"
+        );
     }
 }

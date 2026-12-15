@@ -82,12 +82,18 @@ pub fn json_stdout(output: &std::process::Output) -> serde_json::Value {
         .unwrap_or_else(|e| panic!("stdout 应为 JSON: {e}; stdout={stdout}"))
 }
 
-/// 用隔离 HOME / XDG_CONFIG_HOME / A2C_SKILL_HOME 运行 smcp-computer 二进制。
+/// 用隔离 HOME / XDG_CONFIG_HOME / A2C_SKILL_HOME + 显式 cwd 运行 smcp-computer 二进制
+/// （#326：project/local settings 锚定 `cwd`）。
 #[cfg(feature = "cli")]
-pub fn run_binary(home: &Path, skill_home: &Path, args: &[&str]) -> std::process::Output {
+pub fn run_binary_in_dir(
+    home: &Path,
+    skill_home: &Path,
+    cwd: &Path,
+    args: &[&str],
+) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_smcp-computer"))
         .args(args)
-        .current_dir(home)
+        .current_dir(cwd)
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", home)
@@ -95,4 +101,10 @@ pub fn run_binary(home: &Path, skill_home: &Path, args: &[&str]) -> std::process
         .env("A2C_SKILL_HOME", skill_home)
         .output()
         .expect("smcp-computer binary runs")
+}
+
+/// 用隔离 HOME / XDG_CONFIG_HOME / A2C_SKILL_HOME 运行 smcp-computer 二进制（cwd = home）。
+#[cfg(feature = "cli")]
+pub fn run_binary(home: &Path, skill_home: &Path, args: &[&str]) -> std::process::Output {
+    run_binary_in_dir(home, skill_home, home, args)
 }
