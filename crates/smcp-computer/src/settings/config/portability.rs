@@ -19,6 +19,9 @@
 *
 * 边界（**best-effort，非穷尽**；覆盖上述已知面）/ boundary (best-effort; covers the known faces above):
 *   - settings project 层无 secret 字面面 → 原样透传（治理标量/marketplace/enabledPlugins 皆非明文）。
+*   - **#323 A+ 例外**：project settings 的 `readRoots` **保留原值随导出返回**（整文档保真）——含用户本地绝对
+*     路径，**导出物须按敏感物处理**；读面仍拒绝 project `readRoots`。import 不会把外来 `readRoots` 写入本机
+*     （目标旧树权威，仅保留/回填目标旧键）。
 *   - **不覆盖**（调用方/上层责任）：`command`/`args` 内联的密码 flag（无法泛化判定、误伤合法配置）、`url` 的敏感
 *     query 串（`?token=` 之类，需领域知识才能判定）。这些不在已确认脱敏面内——文档如实声明，不作虚假绝对保证。
 *
@@ -31,13 +34,12 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use crate::settings::redaction::url_with_redacted_userinfo;
-
-use super::crud::{
-    drop_project_read_roots, load_project_config_doc, save_config, ConfigCrudError,
-    ProjectConfigDoc,
-};
+use super::super::raw_write::emit_project_read_roots_warning;
+use super::super::schema::FIELD_READ_ROOTS;
+use super::super::scope::workdir_project_settings_path;
+use super::crud::{load_project_config_doc, save_config, ConfigCrudError, ProjectConfigDoc};
 use super::validate::{validate_config, ValidationReport};
+use crate::settings::redaction::url_with_redacted_userinfo;
 
 /// 脱敏哨兵：抹去 secret 字面值后的占位记号（显式、非明文、提示导入方补值）/ redaction sentinel。
 ///
@@ -54,29 +56,52 @@ static PLACEHOLDER_RE: LazyLock<Regex> =
 // export / import
 // ===========================================================================
 
-/// 导出**可分享**的 project 配置（脱敏 + 丢 local 层）/ export a shareable, sanitized project config。
+/// 导出 project 配置（secret 脱敏 + 丢 local 层；**导出物可能含本地绝对路径，须按敏感物处理**）。
 ///
-/// 返回 [`ProjectConfigDoc`]（`settings_local`/`mcp_local` 恒 `None`；project 层已脱敏；project scope 的
-/// `readRoots` 被剔除——协议禁止项且含用户本地绝对路径，#245）。调用方负责序列化落盘/传输。
-/// **#292**：这是分享物隐私边界的显式例外（实体级 executor 写入保留 + WARN，不适用导出）。
+/// 返回 [`ProjectConfigDoc`]（`settings_local`/`mcp_local` 恒 `None`；project 层 mcp secret 已脱敏）。
+/// **#323 A+**：project scope 的 `readRoots` **保留**原值并随导出返回（整文档保真；旧 #245 删除语义已废止），
+/// 同时发导出专属 WARN（明确该键已包含在导出物中、可能含本地绝对路径）。读面仍拒绝 project readRoots。
 pub fn export_config(config_dir: &Path) -> Result<ProjectConfigDoc, ConfigCrudError> {
-    let mut doc = sanitize_for_boundary(&load_project_config_doc(config_dir)?);
-    // #245：project scope 的 readRoots 是协议禁止项（且含用户本地绝对路径），不随分享物旅行。
-    drop_project_read_roots(&mut doc);
+    export_config_with_emitter(config_dir, emit_project_read_roots_warning)
+}
+
+/// 导出场景的 `readRoots` 告警（与盘上 preserved 文案区分：明确键已在导出物中）。
+fn export_read_roots_warning(path: &Path, settings: &Map<String, Value>) -> Option<String> {
+    settings.contains_key(FIELD_READ_ROOTS).then(|| {
+        format!(
+            "project scope readRoots is ignored at read time (trusted-scope-only); \
+                 key included in exported config (may contain local absolute paths) at {}",
+            path.display()
+        )
+    })
+}
+
+fn export_config_with_emitter(
+    config_dir: &Path,
+    emit_warning: impl Fn(&Path, &str),
+) -> Result<ProjectConfigDoc, ConfigCrudError> {
+    let doc = sanitize_for_boundary(&load_project_config_doc(config_dir)?);
+    let settings_path = workdir_project_settings_path(config_dir);
+    if let Some(settings) = &doc.settings {
+        if let Some(message) = export_read_roots_warning(&settings_path, settings) {
+            emit_warning(&settings_path, &message);
+        }
+    }
     Ok(doc)
 }
 
 /// 导入外来 project 配置到 `config_dir`（先脱敏、后 schema 校验、再落盘）/ import an external project config。
 ///
 /// **防御性脱敏**：即便来源可信，也绝不把 secret 明文/`*.local.json` 落入本机（对齐 export 语义）。
-/// 返回脱敏后文档的 [`ValidationReport`]（非阻断：schema 错误随报告呈现，落盘仍发生，遵循容错姿态）。
+/// **#323 A+**：project `readRoots` 以**目标旧树**为准——incoming 值永不写入（仍记 `ValidationReport`
+/// 诊断）；目标旧键保留/回填（由 `save_config` 负责）。返回脱敏后文档的 [`ValidationReport`]
+/// （非阻断：schema 错误随报告呈现，落盘仍发生，遵循容错姿态）。
 pub fn import_config(
     config_dir: &Path,
     incoming: &ProjectConfigDoc,
 ) -> Result<ValidationReport, ConfigCrudError> {
     let sanitized = sanitize_for_boundary(incoming);
-    // 先校验（保留 project scope 非法字段的诊断）；`save_config` 负责落盘前剔除（#245）。
-    // #292：整文档 import 属 A+ 的显式例外（不保留 project readRoots）；实体级 executor 写入才保留 + WARN。
+    // 先校验（保留 project scope 非法字段的诊断）；`save_config` 负责目标旧树权威的 readRoots 回填。
     let report = validate_config(&sanitized);
     save_config(config_dir, &sanitized)?;
     Ok(report)
@@ -549,7 +574,8 @@ mod tests {
     }
 
     #[test]
-    fn import_drops_project_read_roots_but_reports_diagnostic() {
+    fn import_ignores_incoming_read_roots_but_reports_diagnostic() {
+        // #323 A+：外来 project readRoots 永不写入（目标旧树权威），但诊断仍如实报告。
         let fx = Fx::new();
         let incoming = ProjectConfigDoc {
             settings: Some(obj(json!({
@@ -568,14 +594,57 @@ mod tests {
         let saved = read_json(&workdir_project_settings_path(&fx.wd));
         assert!(
             saved.get("readRoots").is_none(),
-            "project readRoots 不得落盘：{saved}"
+            "外来 project readRoots 不得落盘：{saved}"
         );
         assert_eq!(saved["strictKnownMarketplaces"], json!(true));
     }
 
+    /// #323 A+：incoming 带 readRoots、目标已有旧键 → 旧值权威，incoming 被忽略。
     #[test]
-    fn export_drops_project_read_roots() {
-        // #245：分享物不得携带 project scope 的 readRoots（含用户本地绝对路径）。
+    fn import_ignores_incoming_and_keeps_destination_read_roots() {
+        let fx = Fx::new();
+        write(
+            &workdir_project_settings_path(&fx.wd),
+            r#"{"readRoots":["/dst"],"dstStale":1}"#,
+        );
+        let incoming = ProjectConfigDoc {
+            settings: Some(obj(json!({
+                "readRoots": ["/incoming"],
+                "strictKnownMarketplaces": true
+            }))),
+            ..Default::default()
+        };
+        let report = import_config(&fx.wd, &incoming).unwrap();
+        assert!(!report.is_valid(), "incoming readRoots 仍须记诊断");
+        let saved = read_json(&workdir_project_settings_path(&fx.wd));
+        assert_eq!(saved["readRoots"], json!(["/dst"]), "{saved}");
+        assert_eq!(saved["strictKnownMarketplaces"], json!(true));
+        assert!(saved.get("dstStale").is_none());
+    }
+
+    /// #323 A+：incoming 无 readRoots、目标旧树有 → 旧值回填保留。
+    #[test]
+    fn import_backfills_destination_read_roots_when_incoming_lacks() {
+        let fx = Fx::new();
+        write(
+            &workdir_project_settings_path(&fx.wd),
+            r#"{"readRoots":["/dst"],"dstStale":1}"#,
+        );
+        let incoming = ProjectConfigDoc {
+            settings: Some(obj(json!({"strictKnownMarketplaces": true}))),
+            ..Default::default()
+        };
+        let report = import_config(&fx.wd, &incoming).unwrap();
+        assert!(report.is_valid(), "errors={:?}", report.errors);
+        let saved = read_json(&workdir_project_settings_path(&fx.wd));
+        assert_eq!(saved["readRoots"], json!(["/dst"]), "{saved}");
+        assert_eq!(saved["strictKnownMarketplaces"], json!(true));
+        assert!(saved.get("dstStale").is_none());
+    }
+
+    #[test]
+    fn export_preserves_read_roots_and_other_settings() {
+        // #323 A+：整文档导出保留 project readRoots（导出物可能含本地绝对路径，按敏感物处理）。
         let fx = Fx::new();
         write(
             &workdir_project_settings_path(&fx.wd),
@@ -583,11 +652,87 @@ mod tests {
         );
         let exported = export_config(&fx.wd).unwrap();
         let settings = exported.settings.expect("project settings");
-        assert!(
-            settings.get("readRoots").is_none(),
-            "export 不得携带 readRoots：{settings:?}"
+        assert_eq!(
+            settings.get("readRoots"),
+            Some(&json!(["/data/share"])),
+            "export 须保留 readRoots：{settings:?}"
         );
         assert_eq!(settings["strictKnownMarketplaces"], json!(true));
+    }
+
+    /// #323：export 携带、import 到全新目标不落地（非对称边界）。
+    #[test]
+    fn export_then_import_fresh_target_does_not_materialize_read_roots() {
+        let fx = Fx::new();
+        write(
+            &workdir_project_settings_path(&fx.wd),
+            r#"{"readRoots":["/data/share"],"strictKnownMarketplaces":true}"#,
+        );
+        let exported = export_config(&fx.wd).unwrap();
+        let dst = fx._tmp.path().join("fresh-dst");
+        let report = import_config(&dst, &exported).unwrap();
+        assert!(!report.is_valid(), "readRoots 仍须记诊断");
+        let saved = read_json(&workdir_project_settings_path(&dst));
+        assert!(saved.get("readRoots").is_none(), "{saved}");
+        assert_eq!(saved["strictKnownMarketplaces"], json!(true));
+    }
+
+    /// #323：export 发射 preserved WARN 接线（注入捕获器）。
+    #[test]
+    fn export_emits_preserved_warning_via_injected_emitter() {
+        use std::cell::RefCell;
+        let fx = Fx::new();
+        write(
+            &workdir_project_settings_path(&fx.wd),
+            r#"{"readRoots":["/data/share"]}"#,
+        );
+        let captured: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let emit = |_p: &Path, msg: &str| captured.borrow_mut().push(msg.to_string());
+        let doc = export_config_with_emitter(&fx.wd, emit).unwrap();
+        assert_eq!(
+            doc.settings.as_ref().unwrap()["readRoots"],
+            json!(["/data/share"])
+        );
+        let msgs = captured.borrow();
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(
+            msgs[0].contains("included in exported config")
+                && msgs[0].contains("local absolute paths"),
+            "{msgs:?}"
+        );
+    }
+
+    /// #323：公共 `export_config` 必须绑定生产 WARN 发射器（源锚）。
+    #[test]
+    fn export_config_binds_production_emitter() {
+        let src = include_str!("portability.rs");
+        let production = src
+            .split_once("#[cfg(test)]")
+            .map_or(src, |(production, _)| production);
+        let start = production
+            .find("pub fn export_config(")
+            .expect("export_config present");
+        let body = &production[start..];
+        let end = body.find("\n}\n").map_or(body.len(), |i| i + 3);
+        assert!(
+            body[..end].contains("emit_project_read_roots_warning"),
+            "export_config 必须绑定生产 WARN 发射器"
+        );
+    }
+
+    /// #323：export 无 readRoots 时静默（0 条）。
+    #[test]
+    fn export_is_silent_without_read_roots() {
+        use std::cell::RefCell;
+        let fx = Fx::new();
+        write(
+            &workdir_project_settings_path(&fx.wd),
+            r#"{"strictKnownMarketplaces":true}"#,
+        );
+        let captured: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let emit = |_p: &Path, msg: &str| captured.borrow_mut().push(msg.to_string());
+        let _ = export_config_with_emitter(&fx.wd, emit).unwrap();
+        assert!(captured.borrow().is_empty());
     }
 
     #[test]

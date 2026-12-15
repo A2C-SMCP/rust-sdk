@@ -29,6 +29,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use super::super::mcp_config::{workdir_mcp_config_path, workdir_mcp_local_config_path};
+use super::super::raw_write::{
+    emit_project_read_roots_warning, project_read_roots_warning,
+    project_read_roots_write_ignored_warning, read_strict_map,
+};
 use super::super::schema::FIELD_READ_ROOTS;
 use super::super::scope::{workdir_local_settings_path, workdir_project_settings_path, EnvMap};
 use super::super::store::{atomic_write_settings_json, with_settings_lock};
@@ -245,6 +249,7 @@ pub fn delete_config(config_dir: &Path) -> Result<(), ConfigCrudError> {
 ///
 /// 只搬 project 锚点的 4 个 SDK 文件（存在者）；**ambient home 账本不在 `.tfrobot` 内 → 天然不搬** →
 /// installPath 由 boot 按协议 §5.8 重建（design §12 R4）。`src` 缺失的文件在 `dst` 保持缺失。
+/// **#323**：project `readRoots` 以 `dst` 旧树权威——不复制源值；`dst` 已有旧键则保留，全新目标不物化。
 pub fn duplicate_config(src: &Path, dst: &Path) -> Result<(), ConfigCrudError> {
     let doc = load_project_config_doc(src)?;
     save_config(dst, &doc)
@@ -297,33 +302,128 @@ pub fn load_project_config_doc(config_dir: &Path) -> Result<ProjectConfigDoc, Co
 ///
 /// **整体替换**语义（与 `update_config` 的实体级 fan-out 不同）：`Some(map)` 覆盖该文件、`None` 跳过（不建不删）。
 ///
-/// #245 / protocol#65：project settings 层的 `readRoots`（仅受信 scope 可设）在落盘前剔除——本函数是
-/// import / duplicate / SDK 调用等**整体写**路径的单一收口。**#292 起明确为 A+ 的显式例外**：实体级
-/// `config::executor` 路径保留 + WARN，整文档覆盖写无法保留未携带的键，故仍剔除。诊断：import 经
-/// `validate_config` 产出 `ValidationReport`；duplicate 等无报告的路径只记 tracing warn。
+/// **#323 A+（project `readRoots` 目标旧树权威）**：`doc.settings` 为 `Some` 时，`readRoots` 以**目标盘旧树**
+/// 为准——旧树有则保留旧值（incoming 值被忽略、未带则回填）；旧树无则不写该键（不制造伪配置）。读旧树与
+/// 写新树在同一旁车锁内完成；旧树损坏/非对象 → `ConfigCrudError::Io` fail-closed（首次写前失败，零写）。
+/// 保留/忽略均经 A+ 发射器 WARN（tracing + cli stderr）。其余 3 个 slot 原样整文档写。
+///
+/// **例外**：`migrate_config` 走有损规范化（`save_config_lossy` 内部使用，仍剔除 project `readRoots`）。
 pub fn save_config(config_dir: &Path, doc: &ProjectConfigDoc) -> Result<(), ConfigCrudError> {
-    let mut sanitized = doc.clone();
-    drop_project_read_roots(&mut sanitized);
+    save_config_with_policy(
+        config_dir,
+        doc,
+        ProjectReadRootsPolicy::Preserve,
+        emit_project_read_roots_warning,
+    )
+}
+
+/// migrate 专用的有损整文档写：仍按 #245/#292 剔除 project `readRoots`（不得用于 import/duplicate/SDK 调用）。
+pub(crate) fn save_config_lossy(
+    config_dir: &Path,
+    doc: &ProjectConfigDoc,
+) -> Result<(), ConfigCrudError> {
+    save_config_with_policy(
+        config_dir,
+        doc,
+        ProjectReadRootsPolicy::DropLossy,
+        |_, _| {},
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ProjectReadRootsPolicy {
+    /// #323 A+：目标旧树权威，保留 project `readRoots` + WARN。
+    Preserve,
+    /// migrate 有损规范化：剔除 project `readRoots`（保留第二次 migrate 返回 false 的幂等契约）。
+    DropLossy,
+}
+
+fn save_config_with_policy(
+    config_dir: &Path,
+    doc: &ProjectConfigDoc,
+    policy: ProjectReadRootsPolicy,
+    emit_warning: impl Fn(&Path, &str),
+) -> Result<(), ConfigCrudError> {
     let paths = project_anchor_files(config_dir);
-    for (path, slot) in paths.iter().zip(sanitized.slots()) {
-        if let Some(map) = slot {
-            write_raw_object(path, map)?;
+    match policy {
+        ProjectReadRootsPolicy::Preserve => {
+            let (settings_path, rest_paths) = paths
+                .split_first()
+                .expect("project anchor files are non-empty");
+            if let Some(settings) = &doc.settings {
+                let warning =
+                    write_project_settings_preserving_read_roots(settings_path, settings)?;
+                if let Some(message) = warning {
+                    emit_warning(settings_path, &message);
+                }
+            }
+            let slots = doc.slots();
+            for (path, slot) in rest_paths.iter().zip(slots[1..].iter().copied()) {
+                if let Some(map) = slot {
+                    write_raw_object(path, map)?;
+                }
+            }
+        }
+        ProjectReadRootsPolicy::DropLossy => {
+            let mut sanitized = doc.clone();
+            drop_project_read_roots(&mut sanitized);
+            for (path, slot) in paths.iter().zip(sanitized.slots()) {
+                if let Some(map) = slot {
+                    write_raw_object(path, map)?;
+                }
+            }
         }
     }
     Ok(())
 }
 
-/// #245 / protocol#65：project scope 不得持久化 `readRoots`（仅受信 scope 可设）。
+/// 持锁「读目标旧 settings → 回填旧 `readRoots` → 写新树」；返回写成功后应发射的 WARN。
 ///
-/// 供**整体写**（[`save_config`]）与面向分享的导出（[`export_config`](super::portability::export_config)）
-/// 复用。**#292**：这是 A+（保留 + WARN）的显式例外——实体级 executor 写入不再剔除；整文档覆盖写与
-/// 分享物边界仍按本函数剔除。
-pub(crate) fn drop_project_read_roots(doc: &mut ProjectConfigDoc) {
+/// 锁内只调 `read_strict_map` + `atomic_write_settings_json`（避免嵌套 `write_raw_object` 二次 flock）；
+/// 损坏旧树经 `raw_write` 严格读 fail-closed（带可操作修复提示）。
+fn write_project_settings_preserving_read_roots(
+    path: &Path,
+    incoming: &Map<String, Value>,
+) -> Result<Option<String>, ConfigCrudError> {
+    let to_io = |reason: String| ConfigCrudError::Io {
+        path: path.to_path_buf(),
+        reason,
+    };
+    let work = || -> Result<Option<String>, ConfigCrudError> {
+        let old = read_strict_map(path).map_err(|e| to_io(e.to_string()))?;
+        let incoming_has = incoming.contains_key(FIELD_READ_ROOTS);
+        let mut next = incoming.clone();
+        next.remove(FIELD_READ_ROOTS);
+        if let Some(value) = old.get(FIELD_READ_ROOTS) {
+            next.insert(FIELD_READ_ROOTS.to_string(), value.clone());
+        }
+        let warning = select_project_read_roots_backfill_warning(path, incoming_has, Some(&old));
+        atomic_write_settings_json(path, &next).map_err(|e| to_io(e.to_string()))?;
+        Ok(warning)
+    };
+    with_settings_lock(path, work).map_err(|e| to_io(e.to_string()))?
+}
+
+/// 回填四象限 WARN 选择（纯函数）：incoming 带 `readRoots` → 写入被忽略；否则旧键存在 → 保留。
+fn select_project_read_roots_backfill_warning(
+    path: &Path,
+    incoming_has: bool,
+    old: Option<&Map<String, Value>>,
+) -> Option<String> {
+    if incoming_has {
+        let old_has = old.is_some_and(|m| m.contains_key(FIELD_READ_ROOTS));
+        return Some(project_read_roots_write_ignored_warning(path, old_has));
+    }
+    old.and_then(|m| project_read_roots_warning(path, m))
+}
+
+/// #245 / #292 有损删除：仅由 `save_config_lossy`（migrate 规范化）使用；`save_config`/export 已改为保留。
+fn drop_project_read_roots(doc: &mut ProjectConfigDoc) {
     if let Some(settings) = doc.settings.as_mut() {
         if settings.remove(FIELD_READ_ROOTS).is_some() {
             tracing::warn!(
                 field = FIELD_READ_ROOTS,
-                "project scope readRoots dropped before persist/export (trusted-scope-only)"
+                "project scope readRoots dropped before lossy whole-doc persist (migrate)"
             );
         }
     }
@@ -415,6 +515,13 @@ mod tests {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
+    fn doc_settings(value: Value) -> ProjectConfigDoc {
+        ProjectConfigDoc {
+            settings: Some(value.as_object().expect("settings object").clone()),
+            ..Default::default()
+        }
+    }
+
     struct Fixture {
         _tmp: TempDir,
         env: EnvMap,
@@ -471,27 +578,341 @@ mod tests {
         );
     }
 
+    /// #323 A+：incoming 无 readRoots、目标旧树有 → 从旧树回填保留（整文档其余键仍整体替换）。
     #[test]
-    fn save_config_still_drops_project_read_roots_exception() {
-        // #292 文档化例外：整文档 `save_config`（import/duplicate/整体写）仍剔除 project `readRoots`；
-        // 实体级 executor 写入才保留 + WARN。本测试锁定该例外不被误改。
+    fn save_config_backfills_old_read_roots_when_incoming_lacks() {
         let fx = Fixture::new();
-        let mut settings = JsonMap::new();
-        settings.insert("readRoots".to_string(), json!(["/data"]));
-        settings.insert("keep".to_string(), json!(1));
+        write(
+            &workdir_project_settings_path(&fx.wd),
+            r#"{"readRoots":["/old"],"stale":1}"#,
+        );
+        save_config(&fx.wd, &doc_settings(json!({"keep": 2}))).unwrap();
+        let saved = read_json(&workdir_project_settings_path(&fx.wd));
+        assert_eq!(saved["readRoots"], json!(["/old"]), "{saved}");
+        assert_eq!(saved["keep"], json!(2));
+        assert!(saved.get("stale").is_none(), "其余键仍整体替换：{saved}");
+    }
+
+    /// #323 A+：incoming 带 readRoots 且目标旧树有 → 旧值权威，incoming 值被忽略。
+    #[test]
+    fn save_config_ignores_incoming_read_roots_when_old_present() {
+        let fx = Fixture::new();
+        write(
+            &workdir_project_settings_path(&fx.wd),
+            r#"{"readRoots":["/old"],"stale":1}"#,
+        );
+        save_config(
+            &fx.wd,
+            &doc_settings(json!({"readRoots": ["/new"], "keep": 2})),
+        )
+        .unwrap();
+        let saved = read_json(&workdir_project_settings_path(&fx.wd));
+        assert_eq!(saved["readRoots"], json!(["/old"]), "{saved}");
+        assert_eq!(saved["keep"], json!(2));
+        assert!(saved.get("stale").is_none());
+    }
+
+    /// #323 A+：incoming 带 readRoots 且目标旧树无 → 不写该键（不制造伪配置）。
+    #[test]
+    fn save_config_ignores_incoming_read_roots_when_old_absent() {
+        let fx = Fixture::new();
+        save_config(
+            &fx.wd,
+            &doc_settings(json!({"readRoots": ["/new"], "keep": 2})),
+        )
+        .unwrap();
+        let saved = read_json(&workdir_project_settings_path(&fx.wd));
+        assert!(saved.get("readRoots").is_none(), "{saved}");
+        assert_eq!(saved["keep"], json!(2));
+    }
+
+    /// #323：incoming 只有被忽略的 readRoots、旧树无键 → 仍写 `{}`（保持 Some = 落盘）。
+    #[test]
+    fn save_config_read_roots_only_incoming_writes_empty_object_when_old_absent() {
+        let fx = Fixture::new();
+        save_config(&fx.wd, &doc_settings(json!({"readRoots": ["/new"]}))).unwrap();
+        let saved = read_json(&workdir_project_settings_path(&fx.wd));
+        assert_eq!(saved, json!({}));
+    }
+
+    /// #323：目标旧 settings 损坏/非对象 → fail-closed，零写（settings 与 mcp 哨兵均不变）。
+    #[test]
+    fn save_config_corrupt_target_settings_fails_closed_before_any_write() {
+        for content in ["{corrupt", "[1]", "\"scalar\""] {
+            let fx = Fixture::new();
+            let settings_path = workdir_project_settings_path(&fx.wd);
+            let mcp_path = workdir_mcp_config_path(&fx.wd);
+            write(&settings_path, content);
+            write(&mcp_path, r#"{"servers":{"sentinel":{"type":"stdio"}}}"#);
+            let doc = ProjectConfigDoc {
+                settings: Some(json!({"keep": 1}).as_object().unwrap().clone()),
+                mcp: Some(json!({"servers": {}}).as_object().unwrap().clone()),
+                ..Default::default()
+            };
+            let err = save_config(&fx.wd, &doc).unwrap_err();
+            match &err {
+                ConfigCrudError::Io { path, reason } => {
+                    assert_eq!(path, &settings_path, "{err:?}");
+                    assert!(
+                        reason.contains("fix the JSON or remove the file"),
+                        "损坏错误须带可操作修复提示：{reason}"
+                    );
+                }
+                other => panic!("{content:?} → {other:?}"),
+            }
+            assert_eq!(
+                std::fs::read_to_string(&settings_path).unwrap(),
+                content,
+                "损坏目标不得被覆盖"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&mcp_path).unwrap(),
+                r#"{"servers":{"sentinel":{"type":"stdio"}}}"#,
+                "零写：后续 mcp 文件也不得触碰"
+            );
+        }
+    }
+
+    /// #323：doc.settings 为 None → 不读旧树、不触碰旧 settings（损坏也 Ok），其余 slot 照常写。
+    #[test]
+    fn save_config_settings_none_does_not_read_or_touch_old_settings() {
+        let fx = Fixture::new();
+        let settings_path = workdir_project_settings_path(&fx.wd);
+        write(&settings_path, "{corrupt");
         let doc = ProjectConfigDoc {
-            settings: Some(settings),
-            settings_local: None,
-            mcp: None,
-            mcp_local: None,
+            settings: None,
+            mcp: Some(json!({"servers": {}}).as_object().unwrap().clone()),
+            ..Default::default()
         };
         save_config(&fx.wd, &doc).unwrap();
-        let saved = read_json(&workdir_project_settings_path(&fx.wd));
-        assert!(
-            saved.get("readRoots").is_none(),
-            "save_config 的整体写例外仍须剔除 project readRoots：{saved}"
+        assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), "{corrupt");
+        assert_eq!(
+            read_json(&workdir_mcp_config_path(&fx.wd)),
+            json!({"servers": {}})
         );
-        assert_eq!(saved["keep"], json!(1));
+    }
+
+    /// #323：回填幂等（连续两次 save 均保留旧 readRoots）。
+    #[test]
+    fn save_config_backfill_is_idempotent() {
+        let fx = Fixture::new();
+        write(
+            &workdir_project_settings_path(&fx.wd),
+            r#"{"readRoots":["/old"]}"#,
+        );
+        let doc = doc_settings(json!({"keep": 1}));
+        save_config(&fx.wd, &doc).unwrap();
+        save_config(&fx.wd, &doc).unwrap();
+        let saved = read_json(&workdir_project_settings_path(&fx.wd));
+        assert_eq!(saved, json!({"readRoots": ["/old"], "keep": 1}));
+    }
+
+    /// #323：duplicate 不复制源 readRoots；保留目标旧值；全新目标不物化。
+    #[test]
+    fn duplicate_config_does_not_copy_source_read_roots_and_keeps_destination_old() {
+        let fx = Fixture::new();
+        let src = fx._tmp.path().join("src");
+        let dst = fx._tmp.path().join("dst");
+        let fresh = fx._tmp.path().join("fresh");
+        write(
+            &workdir_project_settings_path(&src),
+            r#"{"readRoots":["/src"],"srcKeep":1}"#,
+        );
+        write(
+            &workdir_project_settings_path(&dst),
+            r#"{"readRoots":["/dst"],"dstStale":1}"#,
+        );
+        duplicate_config(&src, &dst).unwrap();
+        let saved = read_json(&workdir_project_settings_path(&dst));
+        assert_eq!(saved["readRoots"], json!(["/dst"]), "{saved}");
+        assert_eq!(saved["srcKeep"], json!(1));
+        assert!(saved.get("dstStale").is_none());
+
+        duplicate_config(&src, &fresh).unwrap();
+        let saved_fresh = read_json(&workdir_project_settings_path(&fresh));
+        assert!(saved_fresh.get("readRoots").is_none(), "{saved_fresh}");
+        assert_eq!(saved_fresh["srcKeep"], json!(1));
+    }
+
+    /// #323：策略只作用于 project settings；local settings 的 readRoots 合法保留。
+    #[test]
+    fn save_config_keeps_local_settings_read_roots() {
+        let fx = Fixture::new();
+        let doc = ProjectConfigDoc {
+            settings_local: Some(
+                json!({"readRoots": ["/local"]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+            ..Default::default()
+        };
+        save_config(&fx.wd, &doc).unwrap();
+        let saved = read_json(&workdir_local_settings_path(&fx.wd));
+        assert_eq!(saved["readRoots"], json!(["/local"]));
+    }
+
+    /// #323：策略不误伤 mcp.json 顶层同名 stray 键。
+    #[test]
+    fn save_config_keeps_stray_read_roots_in_mcp() {
+        let fx = Fixture::new();
+        let doc = ProjectConfigDoc {
+            mcp: Some(json!({"readRoots": ["/mcp"]}).as_object().unwrap().clone()),
+            ..Default::default()
+        };
+        save_config(&fx.wd, &doc).unwrap();
+        assert_eq!(
+            read_json(&workdir_mcp_config_path(&fx.wd))["readRoots"],
+            json!(["/mcp"])
+        );
+    }
+
+    /// #323：四象限 WARN 选择纯函数（不依赖 tracing 捕获）。
+    #[test]
+    fn select_project_read_roots_backfill_warning_covers_four_quadrants() {
+        let fx = Fixture::new();
+        let path = workdir_project_settings_path(&fx.wd);
+        let old_with = json!({"readRoots": ["/old"]}).as_object().unwrap().clone();
+        let old_without = json!({"keep": 1}).as_object().unwrap().clone();
+
+        let w = select_project_read_roots_backfill_warning(&path, true, Some(&old_with)).unwrap();
+        assert!(
+            w.contains("write ignored") && w.contains("existing key preserved"),
+            "{w}"
+        );
+        let w =
+            select_project_read_roots_backfill_warning(&path, true, Some(&old_without)).unwrap();
+        assert!(
+            w.contains("write ignored") && w.contains("no readRoots key written"),
+            "{w}"
+        );
+        let w = select_project_read_roots_backfill_warning(&path, false, Some(&old_with)).unwrap();
+        assert!(w.contains("preserved on disk"), "{w}");
+        assert!(
+            select_project_read_roots_backfill_warning(&path, false, Some(&old_without)).is_none()
+        );
+        let w = select_project_read_roots_backfill_warning(&path, true, None).unwrap();
+        assert!(w.contains("no readRoots key written"), "{w}");
+        assert!(select_project_read_roots_backfill_warning(&path, false, None).is_none());
+    }
+
+    /// #323：生产 seam 发射接线（注入捕获器）：preserved / write-ignored / 静默。
+    #[test]
+    fn save_config_emits_read_roots_warnings_via_injected_emitter() {
+        use std::cell::RefCell;
+        let fx = Fixture::new();
+        let captured: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let emit = |_p: &Path, msg: &str| captured.borrow_mut().push(msg.to_string());
+
+        write(
+            &workdir_project_settings_path(&fx.wd),
+            r#"{"readRoots":["/old"]}"#,
+        );
+        save_config_with_policy(
+            &fx.wd,
+            &doc_settings(json!({"keep": 1})),
+            ProjectReadRootsPolicy::Preserve,
+            emit,
+        )
+        .unwrap();
+        {
+            let msgs = captured.borrow();
+            assert_eq!(msgs.len(), 1, "{msgs:?}");
+            assert!(msgs[0].contains("preserved on disk"), "{msgs:?}");
+        }
+
+        captured.borrow_mut().clear();
+        save_config_with_policy(
+            &fx.wd,
+            &doc_settings(json!({"readRoots": ["/new"]})),
+            ProjectReadRootsPolicy::Preserve,
+            emit,
+        )
+        .unwrap();
+        {
+            let msgs = captured.borrow();
+            assert_eq!(msgs.len(), 1, "{msgs:?}");
+            assert!(msgs[0].contains("existing key preserved"), "{msgs:?}");
+        }
+
+        let fx2 = Fixture::new();
+        captured.borrow_mut().clear();
+        save_config_with_policy(
+            &fx2.wd,
+            &doc_settings(json!({"keep": 1})),
+            ProjectReadRootsPolicy::Preserve,
+            emit,
+        )
+        .unwrap();
+        assert!(captured.borrow().is_empty());
+
+        // incoming 有 + 旧无 → write-ignored(false)，且不写键。
+        captured.borrow_mut().clear();
+        save_config_with_policy(
+            &fx2.wd,
+            &doc_settings(json!({"readRoots": ["/new"]})),
+            ProjectReadRootsPolicy::Preserve,
+            emit,
+        )
+        .unwrap();
+        {
+            let msgs = captured.borrow();
+            assert_eq!(msgs.len(), 1, "{msgs:?}");
+            assert!(msgs[0].contains("no readRoots key written"), "{msgs:?}");
+        }
+        assert!(read_json(&workdir_project_settings_path(&fx2.wd))
+            .get("readRoots")
+            .is_none());
+
+        // 失败路径（损坏旧树）不得发射 WARN。
+        let fx3 = Fixture::new();
+        write(&workdir_project_settings_path(&fx3.wd), "{corrupt");
+        captured.borrow_mut().clear();
+        let err = save_config_with_policy(
+            &fx3.wd,
+            &doc_settings(json!({"keep": 1})),
+            ProjectReadRootsPolicy::Preserve,
+            emit,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigCrudError::Io { .. }));
+        assert!(captured.borrow().is_empty(), "写失败不得发 preserved WARN");
+    }
+
+    /// #323：公共入口 `save_config` 必须绑定生产 WARN 发射器（源锚，同 executor 先例）。
+    #[test]
+    fn save_config_binds_production_emitter() {
+        let src = include_str!("crud.rs");
+        let production = src
+            .split_once("#[cfg(test)]")
+            .map_or(src, |(production, _)| production);
+        let start = production
+            .find("pub fn save_config(")
+            .expect("save_config present");
+        let body = &production[start..];
+        let end = body.find("\n}\n").map_or(body.len(), |i| i + 3);
+        assert!(
+            body[..end].contains("emit_project_read_roots_warning"),
+            "save_config 必须绑定生产 WARN 发射器"
+        );
+    }
+
+    /// #323：lossy 旁路（migrate 用）仍剔除 project readRoots。
+    #[test]
+    fn save_config_lossy_still_drops_read_roots() {
+        let fx = Fixture::new();
+        write(
+            &workdir_project_settings_path(&fx.wd),
+            r#"{"readRoots":["/old"],"keep":1}"#,
+        );
+        save_config_lossy(
+            &fx.wd,
+            &doc_settings(json!({"readRoots": ["/new"], "keep": 2})),
+        )
+        .unwrap();
+        let saved = read_json(&workdir_project_settings_path(&fx.wd));
+        assert!(saved.get("readRoots").is_none(), "{saved}");
+        assert_eq!(saved["keep"], json!(2));
     }
 
     #[test]
