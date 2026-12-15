@@ -42,6 +42,8 @@ const SSE_LIFECYCLE_DISPATCH_WINDOW: Duration = Duration::from_millis(500);
 struct SseStreamOwner {
     cancel: CancellationToken,
     task: JoinHandle<()>,
+    /// 该任务所属的流代际（#322）：与 `stream_generation` 比对区分「自然结束」与「主动 teardown」。
+    generation: u64,
 }
 
 /// SSE MCP客户端 / SSE MCP client
@@ -188,6 +190,9 @@ impl SseMCPClient {
         method: &str,
         params: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, MCPClientError> {
+        // #322 S5：入口先做一次惰性自然死亡检测（不持任何通道锁）。
+        self.note_stream_end_if_natural().await;
+
         let mut request_body = serde_json::json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -212,41 +217,60 @@ impl SseMCPClient {
         debug!("Sending SSE request: {}", request_body);
 
         // 通过SSE发送请求 / Send request via SSE
-        let tx = self.request_tx.lock().await;
-        if let Some(ref tx) = *tx {
-            tx.send(request_body.clone()).map_err(|e| {
-                MCPClientError::ConnectionError(format!("Failed to send request: {}", e))
-            })?;
-        } else {
-            return Err(MCPClientError::ConnectionError(
-                "SSE connection not established".to_string(),
-            ));
+        let send_error = {
+            let tx = self.request_tx.lock().await;
+            match tx.as_ref() {
+                Some(tx) => tx.send(request_body.clone()).err(),
+                None => {
+                    return Err(MCPClientError::ConnectionError(
+                        "SSE connection not established".to_string(),
+                    ))
+                }
+            }
+        };
+        if let Some(error) = send_error {
+            // 释放 request_tx guard 后再检查 stream_owner（锁序：channel 先于 owner）。
+            self.note_stream_end_if_natural().await;
+            return Err(MCPClientError::ConnectionError(format!(
+                "Failed to send request: {}",
+                error
+            )));
         }
-        drop(tx);
 
         if is_notification {
             return Ok(serde_json::json!({}));
         }
 
         // 等待响应（带超时）/ Wait for response (with timeout)
-        let mut rx = self.response_rx.lock().await;
-        if let Some(ref mut receiver) = *rx {
-            match tokio::time::timeout(Duration::from_secs(30), receiver.recv()).await {
-                Ok(Some(response)) => {
-                    debug!("Received SSE response: {}", response);
-                    Ok(response)
+        let recv_result = {
+            let mut rx = self.response_rx.lock().await;
+            match rx.as_mut() {
+                Some(receiver) => {
+                    tokio::time::timeout(Duration::from_secs(30), receiver.recv()).await
                 }
-                Ok(None) => Err(MCPClientError::ConnectionError(
-                    "Response channel closed".to_string(),
-                )),
-                Err(_) => Err(MCPClientError::TimeoutError(
-                    "SSE response timed out after 30s".to_string(),
-                )),
+                None => {
+                    return Err(MCPClientError::ConnectionError(
+                        "Response channel not established".to_string(),
+                    ))
+                }
             }
-        } else {
-            Err(MCPClientError::ConnectionError(
-                "Response channel not established".to_string(),
-            ))
+        };
+        match recv_result {
+            Ok(Some(response)) => {
+                debug!("Received SSE response: {}", response);
+                Ok(response)
+            }
+            Ok(None) => {
+                // 释放 response_rx guard 后再检查 stream_owner（避免与 shutdown_stream 的
+                // owner → channels 锁序构成 ABBA）。
+                self.note_stream_end_if_natural().await;
+                Err(MCPClientError::ConnectionError(
+                    "Response channel closed".to_string(),
+                ))
+            }
+            Err(_) => Err(MCPClientError::TimeoutError(
+                "SSE response timed out after 30s".to_string(),
+            )),
         }
     }
 
@@ -295,6 +319,34 @@ impl SseMCPClient {
         });
         *guard = Some(task);
         done_rx
+    }
+
+    /// 当前 SSE 流任务是否「自然结束」（#322 S5）。
+    ///
+    /// 需同时满足：仍是当前代际、未被主动取消（`cancel` 未置位，teardown 会先递增代际并取消）、
+    /// join handle 已结束。三者缺一都可能把主动 teardown 误判为自然死亡。
+    fn stream_task_ended_naturally(&self) -> bool {
+        let current = self.stream_generation.load(Ordering::SeqCst);
+        let owner = self.stream_owner.lock().unwrap_or_else(|e| e.into_inner());
+        owner.as_ref().is_some_and(|owner| {
+            owner.generation == current && !owner.cancel.is_cancelled() && owner.task.is_finished()
+        })
+    }
+
+    /// 惰性自然死亡检测（#322 S5）：仅当 live 为 Connected 且流任务自然结束时置 Error。
+    ///
+    /// 调用方不得持有 `request_tx` / `response_rx` 锁（`shutdown_stream_locked` 的锁序是
+    /// `stream_owner → channels`，反向持锁会构成 ABBA）。
+    async fn note_stream_end_if_natural(&self) {
+        if self.base.get_state().await != ClientState::Connected {
+            return;
+        }
+        // 与 start_sse_connection / shutdown_stream 串行：持 stream_lifecycle 后复查代际再 CAS，
+        // 避免旧流任务的自然结束误把重连后的新代 stream 标为 Error。
+        let _lifecycle = self.stream_lifecycle.lock().await;
+        if self.stream_task_ended_naturally() {
+            self.base.mark_error_if_connected().await;
+        }
     }
 
     /// 结束当前 SSE 流任务并清空全部连接态（#254 S2）。
@@ -406,10 +458,16 @@ impl SseMCPClient {
                 tokio::select! {
                     _ = task_cancel.cancelled() => break,
                     // 处理SSE事件 / Handle SSE events
-                    Some(event_result) = stream.next() => {
+                    event_result = stream.next() => {
                         if stream_generation.load(Ordering::SeqCst) != generation {
                             break;
                         }
+                        // #322：服务端正常关闭 GET 流时 `next()` 返回 None；旧写法
+                        // `Some(event_result) = ...` 会让分支被禁用、任务永久挂起，自然死亡无法被检测。
+                        let Some(event_result) = event_result else {
+                            debug!("SSE stream ended (server closed GET stream)");
+                            break;
+                        };
                         match event_result {
                             Ok(event) => {
                                 debug!("Received SSE event: {:?}", event);
@@ -593,8 +651,11 @@ impl SseMCPClient {
             }
         });
 
-        *self.stream_owner.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(SseStreamOwner { cancel, task });
+        *self.stream_owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(SseStreamOwner {
+            cancel,
+            task,
+            generation,
+        });
 
         Ok(())
     }
@@ -2003,6 +2064,70 @@ mod tests {
         );
         assert_stream_state_cleared(&client).await;
         assert_eq!(client.base.get_state().await, ClientState::Disconnected);
+    }
+
+    /// #322 S5：服务端关闭 GET 流 → 流任务自然结束；下一次请求惰性置 Error；disconnect 可清理。
+    #[tokio::test]
+    async fn stream_eof_marks_error_on_next_request() {
+        let mock = TestSseMock::spawn(StatusCode::OK).await;
+        let client = SseMCPClient::new(sse_test_params(&mock));
+        tokio::time::timeout(Duration::from_secs(5), client.connect())
+            .await
+            .expect("connect timed out")
+            .expect("connect failed");
+
+        // 服务端关闭 GET 流（丢弃全部 sender → unfold stream 结束 → 客户端 next() 返回 None）。
+        mock.connections.lock().unwrap().clear();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let finished = client
+                    .stream_owner
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|owner| owner.task.is_finished());
+                if finished {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("SSE stream task should end after the server closes the GET stream");
+        assert_eq!(
+            client.state(),
+            ClientState::Connected,
+            "natural death is detected lazily; no resident watcher updates state"
+        );
+
+        let error = client.list_tools().await.unwrap_err();
+        assert!(
+            matches!(error, MCPClientError::ConnectionError(_)),
+            "{error:?}"
+        );
+        assert_eq!(client.state(), ClientState::Error);
+
+        client
+            .disconnect()
+            .await
+            .expect("disconnect from Error must succeed");
+        assert_eq!(client.state(), ClientState::Disconnected);
+        assert_stream_state_cleared(&client).await;
+    }
+
+    #[tokio::test]
+    async fn disconnect_from_error_without_stream_is_allowed() {
+        let mock = TestSseMock::spawn(StatusCode::OK).await;
+        let client = SseMCPClient::new(sse_test_params(&mock));
+        client.base.update_state(ClientState::Error).await;
+        assert!(client.base.can_disconnect().await);
+
+        client
+            .disconnect()
+            .await
+            .expect("disconnect from Error without a stream must succeed");
+        assert_eq!(client.state(), ClientState::Disconnected);
+        assert_stream_state_cleared(&client).await;
     }
 
     #[tokio::test]

@@ -66,6 +66,8 @@ pub struct StreamableMockHandle {
     pub port: u16,
     cleanup_active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     cleanup_release: std::sync::Arc<tokio::sync::Semaphore>,
+    /// #322：关闭监听并停止接受新连接（模拟服务器下线 / 传输自然死亡后不可达）。
+    shutdown: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl StreamableMockHandle {
@@ -79,6 +81,11 @@ impl StreamableMockHandle {
     /// 用 Semaphore 而非 Notify：许可会留存，消除「先放行后挂起」的丢失唤醒窗口。
     pub fn release_cleanup(&self) {
         self.cleanup_release.add_permits(1024);
+    }
+
+    /// #322：停止接受新连接（再次请求将得到连接拒绝），模拟服务器进程消亡。
+    pub fn shutdown(&self) {
+        self.shutdown.notify_one();
     }
 }
 
@@ -200,15 +207,21 @@ pub async fn spawn_streamable_mock_with_handle(opts: MockOpts) -> StreamableMock
     let port = listener.local_addr().unwrap().port();
     let cleanup_active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let cleanup_release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
     let handle = StreamableMockHandle {
         port,
         cleanup_active: cleanup_active.clone(),
         cleanup_release: cleanup_release.clone(),
+        shutdown: shutdown.clone(),
     };
     tokio::spawn(async move {
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
+            let (stream, _) = tokio::select! {
+                _ = shutdown.notified() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok(v) => v,
+                    Err(_) => break,
+                },
             };
             let io = TokioIo::new(stream);
             // MockOpts 非 Copy（#200 加 tool_meta 后 Clone 化）：循环内每连接 clone 一份，供服务闭包按值持有。

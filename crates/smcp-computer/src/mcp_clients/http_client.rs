@@ -7,7 +7,7 @@
 * 依赖: tokio, reqwest, serde_json
 * 描述: HTTP类型的MCP客户端实现
 */
-use super::base_client::{close_service_bounded, BaseMCPClient};
+use super::base_client::{close_service_bounded, service_unavailable, BaseMCPClient};
 use super::bundle_id::BundleId;
 use super::model::*;
 use super::stdio_client::A2cClientHandler;
@@ -38,6 +38,56 @@ use tracing::{info, warn};
 
 /// HTTP 客户端连接超时时间（秒）/ Connect timeout for HTTP client (seconds)
 const CONNECT_TIMEOUT_SECS: u64 = 30;
+
+/// #322：判断一个 rmcp `ServiceError` 是否表示 HTTP 传输底层连接已死（而非 HTTP 状态/鉴权/协议错误）。
+///
+/// rmcp 2.2 的 `StreamableHttpClientWorker` 在 post-connect 请求失败时把错误经 responder 以
+/// `ServiceError::TransportSend` 返回，而 worker/service loop/Peer 通道保持存活——因此
+/// `service.is_closed()/is_transport_closed()` 不会翻转，必须在 RPC 错误路径识别。
+///
+/// 只有连接级错误（`reqwest::Error` 无 HTTP status 的 connect/request/body 错误、IO、流中止、
+/// worker 退出）才说明传输不可用；HTTP 401/403 等带状态码的错误属于活服务器上的鉴权失败，
+/// 不得误判为自然死亡（保留既有 4006/4007 分类）。
+fn is_http_transport_dead_error(error: &rmcp::ServiceError) -> bool {
+    fn unavailable_gateway_status(status: u16) -> bool {
+        // 502/503/504：网关/上游不可用（含系统 HTTP 代理在本地服务下线后返回的 502）。
+        matches!(status, 502..=504)
+    }
+    match error {
+        rmcp::ServiceError::TransportClosed => true,
+        rmcp::ServiceError::TransportSend(dynamic) => {
+            // 直接 downcast 内层错误：`IntoTransport` 的 `impl Trait` 包装使
+            // `DynamicTransportError::is::<Transport, _>()` 的 TypeId 与具体传输类型不一致。
+            let Some(http_error) = dynamic
+                .error
+                .downcast_ref::<StreamableHttpError<reqwest::Error>>()
+            else {
+                return false;
+            };
+            match http_error {
+                StreamableHttpError::Client(e) => {
+                    e.status()
+                        .is_some_and(|status| unavailable_gateway_status(status.as_u16()))
+                        || (e.status().is_none()
+                            && (e.is_connect() || e.is_request() || e.is_body()))
+                }
+                // rmcp 把非 2xx 响应映射为 UnexpectedServerResponse("HTTP {status}: {body}")；
+                // 只有 5xx 网关不可用算死亡，4xx（401/403/404 等）是活服务器上的鉴权/协议错误。
+                StreamableHttpError::UnexpectedServerResponse(message) => message
+                    .strip_prefix("HTTP ")
+                    .and_then(|rest| rest.get(..3))
+                    .and_then(|code| code.parse::<u16>().ok())
+                    .is_some_and(unavailable_gateway_status),
+                StreamableHttpError::Io(_)
+                | StreamableHttpError::UnexpectedEndOfStream
+                | StreamableHttpError::TransportChannelClosed
+                | StreamableHttpError::TokioJoinError(_) => true,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ChallengeAdmission {
@@ -728,6 +778,10 @@ impl HttpMCPClient {
         error: &rmcp::ServiceError,
         expected_generation: Option<u64>,
     ) {
+        // #322：先做真实 HTTP 传输死亡检测（worker 不退出，只能从错误路径识别），再走 OAuth 观察。
+        if is_http_transport_dead_error(error) {
+            self.base.mark_error_if_connected().await;
+        }
         let Some(expected_generation) = expected_generation else {
             return;
         };
@@ -756,9 +810,21 @@ impl HttpMCPClient {
         MCPClientError,
     > {
         let guard = self.running_service.lock().await;
-        if guard.is_none() {
+        let closed = match guard.as_ref() {
+            None => {
+                return Err(MCPClientError::ConnectionError(
+                    "Service not available".to_string(),
+                ))
+            }
+            Some(service) => service_unavailable(service),
+        };
+        if closed {
+            // #322 S5：传输自然死亡惰性检测（同 stdio）。保持 guard 跨状态迁移，与 connect/disconnect
+            // 对 service 换代串行（回调不触碰 running_service，无死锁）；避免旧 service 的检测把
+            // 刚重连的新 service 误标 Error。
+            self.base.mark_error_if_connected().await;
             return Err(MCPClientError::ConnectionError(
-                "Service not available".to_string(),
+                "MCP service is closed".to_string(),
             ));
         }
         Ok(guard)
@@ -1066,7 +1132,11 @@ impl MCPClientProtocol for HttpMCPClient {
                         self.observe_oauth_service_error(&e, oauth_generation).await;
                         Err(MCPClientError::ToolCallError(e))
                     },
-                    Err(_) => Err(MCPClientError::ConnectionError("MCP transport closed".to_string())),
+                    Err(_) => {
+                        let e = rmcp::ServiceError::TransportClosed;
+                        self.observe_oauth_service_error(&e, oauth_generation).await;
+                        Err(MCPClientError::ConnectionError("MCP transport closed".to_string()))
+                    }
                 }
             },
             _ = cancel.cancelled() => {
@@ -1784,5 +1854,50 @@ mod tests {
         // 验证 Debug trait 实现
         let debug_str = format!("{:?}", client);
         assert!(debug_str.contains("HttpMCPClient"));
+    }
+
+    /// #322 S5：连接后传输自然关闭 → 下一次 RPC 惰性置 Error；随后 disconnect 清理并回 Disconnected。
+    #[tokio::test]
+    async fn closed_running_service_marks_error_on_next_rpc() {
+        let params = HttpServerParameters {
+            url: "http://localhost:8080".to_string(),
+            headers: HashMap::new(),
+        };
+        let client = HttpMCPClient::new(params);
+        let transport = rmcp::transport::async_rw::AsyncRwTransport::new_client(
+            tokio::io::empty(),
+            tokio::io::sink(),
+        );
+        let service: RunningService<RoleClient, A2cClientHandler> =
+            rmcp::service::serve_directly(A2cClientHandler::new(None), transport, None);
+        *client.running_service.lock().await = Some(service);
+        client.base.update_state(ClientState::Connected).await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let guard = client.running_service.lock().await;
+                if guard.as_ref().is_some_and(service_unavailable) {
+                    break;
+                }
+                drop(guard);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("running service should observe transport EOF");
+
+        let error = client.list_tools().await.unwrap_err();
+        assert!(
+            matches!(error, MCPClientError::ConnectionError(_)),
+            "{error:?}"
+        );
+        assert_eq!(client.state(), ClientState::Error);
+        assert!(client.base.can_disconnect().await);
+        client
+            .disconnect()
+            .await
+            .expect("disconnect from Error must succeed");
+        assert_eq!(client.state(), ClientState::Disconnected);
+        assert!(client.running_service.lock().await.is_none());
     }
 }

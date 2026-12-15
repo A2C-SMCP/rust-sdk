@@ -3043,6 +3043,9 @@ impl<S: Session> Computer<S> {
         // #308：连接状态确认变化走独立内部通道（不扩展公共 McpChangeKind）。
         let (connection_tx, connection_rx) = mpsc::unbounded_channel::<(BundleId, bool)>();
         manager.set_connection_sender(connection_tx).await;
+        // #322：capability 变化信号（health give-up 撤路由后 bump revision + 广播工具列表）。
+        let (capability_tx, capability_rx) = mpsc::unbounded_channel::<BundleId>();
+        manager.set_capability_sender(capability_tx).await;
 
         // Raw configs remain Computer-owned. Manager receives only declaration metadata until an
         // actual start/restart supplies a freshly rendered process config.
@@ -3111,10 +3114,12 @@ impl<S: Session> Computer<S> {
             let reactor = self.mcp_change_reactor();
             let mut change_rx = change_rx;
             let mut connection_rx = connection_rx;
+            let mut capability_rx = capability_rx;
             let handle = tokio::spawn(async move {
                 let mut change_open = true;
                 let mut connection_open = true;
-                while change_open || connection_open {
+                let mut capability_open = true;
+                while change_open || connection_open || capability_open {
                     tokio::select! {
                         maybe = change_rx.recv(), if change_open => match maybe {
                             Some(notif) => reactor.handle(notif).await,
@@ -3127,6 +3132,12 @@ impl<S: Session> Computer<S> {
                                     .await;
                             }
                             None => connection_open = false,
+                        },
+                        maybe = capability_rx.recv(), if capability_open => match maybe {
+                            Some(bundle_id) => {
+                                reactor.on_capability_changed(bundle_id.as_str()).await;
+                            }
+                            None => capability_open = false,
                         },
                     }
                 }
@@ -3673,7 +3684,16 @@ impl<S: Session> Computer<S> {
         {
             let manager = self.current_manager().await;
             if let Some(manager) = manager {
-                removed |= manager.remove_server_by_id(id).await?;
+                let (result, capability_changed) =
+                    manager.remove_server_by_id_with_outcome(id).await;
+                if let Err(error) = result {
+                    // #322：stop 失败但已撤路由/移除活跃 client → 先刷新 capability 再上抛。
+                    if capability_changed {
+                        self.on_capability_changed().await;
+                    }
+                    return Err(error);
+                }
+                removed |= result.unwrap_or(false);
             }
         }
 
@@ -4893,11 +4913,11 @@ impl<S: Session> Computer<S> {
             })?;
         let raw = entry.config;
         let scope = entry.input_scope;
-        let result = {
+        let (result, capability_changed) = {
             let mgr = self.current_manager().await;
             match mgr {
                 Some(m) => {
-                    m.start_client_by_id_materialized(id, raw.disabled(), || async {
+                    m.start_client_by_id_materialized_with_outcome(id, raw.disabled(), || async {
                         // #214：Input 重解析全局串行——并发启动期间只允许一个交互请求在飞
                         //（协议 §5.13 每实际启动重解析；交互式 resolver 不并行打多个提示）。
                         let _input_serial = self.mcp_input_resolve_lock.lock().await;
@@ -4911,13 +4931,14 @@ impl<S: Session> Computer<S> {
                     })
                     .await
                 }
-                None => Err(Self::manager_uninit()),
+                None => (Err(Self::manager_uninit()), false),
             }
         };
         // Only an actual start changes the tool projection. An idempotent start does not resolve
-        // inputs and does not publish a spurious capability revision.
+        // inputs and does not publish a spurious capability revision. #322：失败但已撤路由
+        // （stale 清退 / connect 失败 / 激活后 refresh 失败）也必须刷新 capability。
         let started = matches!(&result, Ok(true));
-        if started {
+        if started || capability_changed {
             self.on_capability_changed().await;
         }
         // #162：任一 start 成功（真启动或幂等已运行）= 该 bundle 恢复 → 清其全部诊断（保留 SKILL
@@ -4981,16 +5002,20 @@ impl<S: Session> Computer<S> {
         self.ensure_mcp_operations_open()?;
         let lifecycle = self.mcp_lifecycle_lock(id);
         let _lifecycle_guard = lifecycle.lock().await;
-        let result = {
+        let (result, capability_changed) = {
             let mgr = self.current_manager().await;
             match mgr {
-                Some(m) => m.stop_client_by_id(id).await,
-                None => Err(Self::manager_uninit()),
+                Some(m) => m.stop_client_by_id_with_outcome(id).await,
+                None => (Err(Self::manager_uninit()), false),
             }
         };
-        // 只有**真停了**才改变工具投影 → 仅此时同步能力（未停到不是能力变化，不广播）。
-        if matches!(result, Ok(true)) {
+        // 真停到，或失败但已撤路由/移除活跃 client（#322），都改变工具投影 → 同步能力；
+        // 未停到且无变化不是能力变化，不广播。
+        let stopped = matches!(&result, Ok(true));
+        if stopped || capability_changed {
             self.on_capability_changed().await;
+        }
+        if stopped {
             // #308：确认断开 → 文档化窗口内标孤儿（文件保留；再次 start 恢复）。
             self.mark_mcp_skills_orphaned_after_disconnect(id);
         }
@@ -5194,11 +5219,14 @@ impl<S: Session> Computer<S> {
     pub async fn stop_all_mcp_clients(&self) -> ComputerResult<()> {
         let _global_lifecycle = self.mcp_lifecycle_gate.read().await;
         self.ensure_mcp_operations_open()?;
-        let result = {
+        let (result, outcome) = {
             let mgr = self.current_manager().await;
             match mgr {
-                Some(m) => m.stop_all().await,
-                None => Err(Self::manager_uninit()),
+                Some(m) => m.stop_all_with_outcome().await,
+                None => (
+                    Err(Self::manager_uninit()),
+                    crate::mcp_clients::manager::StopAllOutcome::default(),
+                ),
             }
         };
         if result.is_ok() {
@@ -5209,6 +5237,13 @@ impl<S: Session> Computer<S> {
                 self.mark_mcp_skills_orphaned_after_disconnect(&bundle_id);
             }
             // JoinHandle 不 await：显式 drop = detach（shutdown 令牌可取消后台刷新）。
+            std::mem::drop(self.skill_refresher.spawn_refresh(None));
+        } else if !outcome.changed_bundles.is_empty() {
+            // #322：分批停止中途失败，已停/已撤路由/已 retire 的部分仍需刷新 capability 并标孤儿。
+            self.on_capability_changed().await;
+            for bundle_id in &outcome.changed_bundles {
+                self.mark_mcp_skills_orphaned_after_disconnect(bundle_id);
+            }
             std::mem::drop(self.skill_refresher.spawn_refresh(None));
         }
         result
@@ -6245,6 +6280,13 @@ impl McpChangeReactor {
         }
     }
 
+    /// #322：manager 的 capability 变化信号（health give-up 已撤路由）→ bump revision + 广播工具列表。
+    async fn on_capability_changed(&self, bundle_id: &str) {
+        debug!(%bundle_id, "MCP capability changed signal received");
+        self.status.bump_capability();
+        self.emit_tool_list().await;
+    }
+
     /// #308：Computer↔MCP 传输层确认变化 → 断开标孤儿（文档化窗口内）/ 重连 scoped 首装恢复孤儿。
     async fn on_connection_state_changed(&self, bundle_id: &str, connected: bool) {
         let Ok(bundle_id) = BundleId::try_from(bundle_id.to_string()) else {
@@ -6380,7 +6422,10 @@ impl McpChangeReactor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp_clients::manager::test_support::{bid, inject_err_tools, inject_tools};
+    use crate::mcp_clients::manager::test_support::{
+        assert_bundle_routes_withdrawn, bid, inject_active_client, inject_err_tools, inject_tools,
+        seed_bundle_routes, ConnectFailClient, DisconnectFailClient, MockSkillClient,
+    };
     use crate::mcp_clients::model::{
         CommandInput, MCPServerConfig, MCPServerInput, PickStringInput, PickStringOption,
         PromptStringInput, StdioServerConfig, StdioServerParameters,
@@ -11276,6 +11321,197 @@ mod tests {
             .await
             .into_iter()
             .any(|status| status.bundle_id == bid("s") && status.is_connected()));
+        computer.shutdown().await.unwrap();
+    }
+
+    // ── #322 S5：失败路径 capability revision + manager capability 信号 ──────────
+
+    /// #322：manager capability 信号 → Computer bump revision + 广播事件；
+    /// 连接状态信号（#308）不得顺带 bump capability。
+    #[tokio::test]
+    async fn manager_capability_signal_bumps_revision_and_emits_event() {
+        let computer = Computer::new("c", SilentSession::new("t"), None, None, false, false);
+        computer.boot_up().await.unwrap();
+        let before = computer.capability_revision();
+        let mut rx = computer.subscribe_events();
+        let manager = {
+            let guard = computer.mcp_manager.read().await;
+            guard.as_ref().unwrap().clone()
+        };
+
+        manager.notify_capability_changed(&bid("s")).await;
+        let revision = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match rx.recv().await {
+                    Ok(ComputerEvent::CapabilityRevisionBumped { revision }) => break revision,
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(error) => panic!("event channel closed: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("capability event not emitted");
+        assert!(revision > before);
+        assert_eq!(revision, computer.capability_revision());
+
+        // 确定性验证连接状态信号不 bump：先发连接信号，再发哨兵 capability 信号；
+        // 消费者顺序处理，若连接信号也 bump 则 revision 会多 +1。
+        manager.notify_connection_state(&bid("s"), false).await;
+        manager.notify_capability_changed(&bid("s")).await;
+        let sentinel = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match rx.recv().await {
+                    Ok(ComputerEvent::CapabilityRevisionBumped { revision }) => break revision,
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(error) => panic!("event channel closed: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("sentinel capability event not emitted");
+        assert_eq!(
+            sentinel,
+            revision + 1,
+            "connection-state signal must not bump capability (sentinel must be exactly +1)"
+        );
+        assert_eq!(computer.capability_revision(), revision + 1);
+        computer.shutdown().await.unwrap();
+    }
+
+    /// #322：start 失败但已撤 stale 路由 → capability revision 必须刷新。
+    #[tokio::test]
+    async fn start_failure_after_stale_retire_publishes_capability_revocation() {
+        let factory: crate::mcp_clients::manager::ClientFactory =
+            Arc::new(|_, _| Arc::new(ConnectFailClient));
+        let computer = Computer::new(
+            "c",
+            SilentSession::new("t"),
+            None,
+            Some(HashMap::from([("s".to_string(), stdio_with_arg("static"))])),
+            false,
+            false,
+        )
+        .with_client_factory(factory);
+        computer.boot_up().await.unwrap();
+        {
+            let guard = computer.mcp_manager.read().await;
+            let manager = guard.as_ref().unwrap();
+            inject_active_client(manager, &bid("s"), Arc::new(ConnectFailClient)).await;
+            seed_bundle_routes(manager, &bid("s"), "s__echo").await;
+        }
+        let before = computer.capability_revision();
+        assert!(computer.start_mcp_client(&bid("s")).await.is_err());
+        assert!(computer.capability_revision() > before);
+        {
+            let guard = computer.mcp_manager.read().await;
+            let manager = guard.as_ref().unwrap();
+            assert!(!manager.is_client_active(&bid("s")).await);
+            assert_bundle_routes_withdrawn(manager, &bid("s"), "s__echo").await;
+        }
+        computer.shutdown().await.unwrap();
+    }
+
+    /// #322：stop 的 disconnect 失败但已撤路由 → capability revision 必须刷新。
+    #[tokio::test]
+    async fn stop_failure_after_route_withdrawal_publishes_capability_revocation() {
+        let factory: crate::mcp_clients::manager::ClientFactory =
+            Arc::new(|_, _| Arc::new(DisconnectFailClient));
+        let computer = Computer::new(
+            "c",
+            SilentSession::new("t"),
+            None,
+            Some(HashMap::from([("s".to_string(), stdio_with_arg("static"))])),
+            false,
+            false,
+        )
+        .with_client_factory(factory);
+        computer.boot_up().await.unwrap();
+        computer.start_mcp_client(&bid("s")).await.unwrap();
+        {
+            let guard = computer.mcp_manager.read().await;
+            let manager = guard.as_ref().unwrap();
+            seed_bundle_routes(manager, &bid("s"), "s__echo").await;
+        }
+        let before = computer.capability_revision();
+        let error = computer.stop_mcp_client(&bid("s")).await.unwrap_err();
+        assert!(
+            format!("{error}").contains("Failed to disconnect"),
+            "unexpected error: {error}"
+        );
+        assert!(computer.capability_revision() > before);
+        {
+            let guard = computer.mcp_manager.read().await;
+            let manager = guard.as_ref().unwrap();
+            assert!(!manager.is_client_active(&bid("s")).await);
+            assert_bundle_routes_withdrawn(manager, &bid("s"), "s__echo").await;
+        }
+        computer.shutdown().await.unwrap();
+    }
+
+    /// #322：unmount/remove 内部 stop 失败但已撤路由 → 先 bump capability 再上抛。
+    #[tokio::test]
+    async fn remove_server_stop_failure_publishes_capability_revocation() {
+        let factory: crate::mcp_clients::manager::ClientFactory =
+            Arc::new(|_, _| Arc::new(DisconnectFailClient));
+        let computer = Computer::new(
+            "c",
+            SilentSession::new("t"),
+            None,
+            Some(HashMap::from([("s".to_string(), stdio_with_arg("static"))])),
+            false,
+            false,
+        )
+        .with_client_factory(factory);
+        computer.boot_up().await.unwrap();
+        computer.start_mcp_client(&bid("s")).await.unwrap();
+        {
+            let guard = computer.mcp_manager.read().await;
+            let manager = guard.as_ref().unwrap();
+            seed_bundle_routes(manager, &bid("s"), "s__echo").await;
+        }
+        let before = computer.capability_revision();
+        assert!(computer.unmount_server(&bid("s")).await.is_err());
+        assert!(computer.capability_revision() > before);
+        {
+            let guard = computer.mcp_manager.read().await;
+            let manager = guard.as_ref().unwrap();
+            assert!(!manager.is_client_active(&bid("s")).await);
+            assert_bundle_routes_withdrawn(manager, &bid("s"), "s__echo").await;
+        }
+        computer.shutdown().await.unwrap();
+    }
+
+    /// #322：幂等 start（live Connected）不得发布 spurious capability revision。
+    #[tokio::test]
+    async fn idempotent_start_does_not_publish_capability_revision() {
+        let factory: crate::mcp_clients::manager::ClientFactory = Arc::new(|_, _| {
+            Arc::new(MockSkillClient {
+                pages: vec![],
+                fail: false,
+                cap_fail: false,
+                read_text: String::new(),
+            })
+        });
+        let computer = Computer::new(
+            "c",
+            SilentSession::new("t"),
+            None,
+            Some(HashMap::from([("s".to_string(), stdio_with_arg("static"))])),
+            false,
+            false,
+        )
+        .with_client_factory(factory);
+        computer.boot_up().await.unwrap();
+        computer.start_mcp_client(&bid("s")).await.unwrap();
+        let after_first = computer.capability_revision();
+        computer.start_mcp_client(&bid("s")).await.unwrap();
+        assert_eq!(
+            computer.capability_revision(),
+            after_first,
+            "idempotent start must not bump capability"
+        );
         computer.shutdown().await.unwrap();
     }
 

@@ -22,6 +22,19 @@ use tracing::{debug, error, info, warn};
 /// `terminate_child`（SIGKILL+wait）保证子进程回收。两者都不阻塞 `disconnect`。
 pub(crate) const MCP_SERVICE_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// rmcp 运行服务是否已不可用（#322 S5 惰性死亡检测）。
+///
+/// rmcp 2.2 的 serve task 在传输输入流正常结束（EOF）时以 `QuitReason::Closed` 退出但不取消
+/// cancellation token：`is_closed()` 仍为 false，只有 `Peer` 的发送端关闭。因此必须同时检查
+/// `is_transport_closed()`，否则服务端静默关闭后下一次 RPC 仍会被送到已关闭的通道。
+pub(crate) fn service_unavailable<R, S>(service: &rmcp::service::RunningService<R, S>) -> bool
+where
+    R: rmcp::service::ServiceRole,
+    S: rmcp::service::Service<R>,
+{
+    service.is_closed() || service.is_transport_closed()
+}
+
 /// 有界关闭一个 rmcp 运行服务（stdio/HTTP 共用，#267 S4）。
 ///
 /// 超时后 rmcp 已取消 cancellation token 并分离服务任务（`JoinHandle` drop = detach，非 abort），
@@ -105,8 +118,23 @@ where
 
     /// 更新状态 / Update state
     pub async fn update_state(&self, new_state: ClientState) {
+        let _ = self.update_state_if(new_state, None).await;
+    }
+
+    /// 条件状态迁移（#322）：仅当当前状态匹配 `only_from`（None=无约束）时写入并通知回调。
+    /// 返回是否实际发生迁移。回调仍在状态写锁外调用。
+    async fn update_state_if(
+        &self,
+        new_state: ClientState,
+        only_from: Option<ClientState>,
+    ) -> bool {
         let old_state = {
             let mut state = self.state.write().await;
+            if let Some(expected) = only_from {
+                if *state != expected {
+                    return false;
+                }
+            }
             let old = *state;
             *state = new_state;
             // 通知与状态变更同锁串行（watch send 非阻塞、不触发下游同步代码）：出锁后并发
@@ -127,6 +155,16 @@ where
         }
 
         debug!("State transition: {} -> {}", old_state, new_state);
+        true
+    }
+
+    /// 传输惰性死亡（#322 S5）：仅做 `Connected -> Error` 的 CAS 迁移。
+    ///
+    /// 避免与显式 disconnect 的最终 `Disconnected` 写入竞态：若传输在停止过程中已被置为
+    /// `Disconnected`，迟到的惰性检测不得把它改回 `Error`。
+    pub(crate) async fn mark_error_if_connected(&self) -> bool {
+        self.update_state_if(ClientState::Error, Some(ClientState::Connected))
+            .await
     }
 
     /// 启动会话保持任务 / Start session keep-alive task
@@ -212,7 +250,12 @@ where
 
     /// 检查是否可以断开 / Check if can disconnect
     pub async fn can_disconnect(&self) -> bool {
-        matches!(self.get_state().await, ClientState::Connected)
+        // #322 S5：Error 态同样需要能够拆除（清理残余句柄并回到 Disconnected），
+        // 与 python-sdk 状态机 `connected/error -> disconnected` 的语义对齐。
+        matches!(
+            self.get_state().await,
+            ClientState::Connected | ClientState::Error
+        )
     }
 
     /// 执行带超时的操作 / Execute operation with timeout
@@ -251,6 +294,15 @@ where
                 tokio::runtime::Handle::current().block_on(async { self.get_state().await })
             })
         }
+    }
+
+    /// 经 trait 对象注册的回调同样生效（#322：manager 经 `dyn MCPClientProtocol` 注册，
+    /// 此前 Base 实现走 trait 默认空实现，仅测试用的 Base client 收不到状态回调）。
+    fn set_state_change_callback(
+        &self,
+        callback: Box<dyn Fn(ClientState, ClientState) + Send + Sync>,
+    ) {
+        BaseMCPClient::set_state_change_callback(self, callback);
     }
 
     async fn connect(&self) -> Result<(), MCPClientError> {
@@ -372,6 +424,7 @@ impl StateTransition {
             (ClientState::Initialized, ClientState::Connected)
                 | (ClientState::Connected, ClientState::Disconnected)
                 | (_, ClientState::Error)
+                | (ClientState::Error, ClientState::Disconnected)
                 | (ClientState::Error, ClientState::Initialized)
                 | (ClientState::Disconnected, ClientState::Connected)
                 | (ClientState::Disconnected, ClientState::Initialized)
@@ -402,6 +455,11 @@ mod tests {
         assert!(StateTransition::is_valid(
             ClientState::Error,
             ClientState::Initialized
+        ));
+        // #322：Error 态可断开收敛（与 can_disconnect / python-sdk 对齐）。
+        assert!(StateTransition::is_valid(
+            ClientState::Error,
+            ClientState::Disconnected
         ));
         assert!(!StateTransition::is_valid(
             ClientState::Connected,
@@ -494,6 +552,38 @@ mod tests {
         // 断开后不能再次断开 / Cannot disconnect after disconnected
         client.update_state(ClientState::Disconnected).await;
         assert!(!client.can_disconnect().await);
+
+        // #322 S5：Error 态允许断开并收敛到 Disconnected / Error state can disconnect.
+        client.update_state(ClientState::Error).await;
+        assert!(client.can_disconnect().await);
+        assert!(!client.can_connect().await);
+        client.disconnect().await.unwrap();
+        assert_eq!(client.get_state().await, ClientState::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn mark_error_if_connected_is_a_cas_transition() {
+        let client = BaseMCPClient::new("test");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        client.set_state_change_callback(move |_, _| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+        });
+
+        // 非 Connected 状态不迁移、不触发回调。
+        assert!(!client.mark_error_if_connected().await);
+        assert_eq!(client.get_state().await, ClientState::Initialized);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        client.update_state(ClientState::Connected).await;
+        let before = calls.load(Ordering::SeqCst);
+        assert!(client.mark_error_if_connected().await);
+        assert_eq!(client.get_state().await, ClientState::Error);
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+
+        // 已是 Error 时幂等 no-op，不重复触发回调。
+        assert!(!client.mark_error_if_connected().await);
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1);
     }
 
     #[tokio::test]

@@ -904,6 +904,9 @@ pub trait MCPClientProtocol: Send + Sync {
     /// [`BaseMCPClient`](crate::mcp_clients::base_client::BaseMCPClient) 委托覆写；未接线时
     /// live `ClientState` 变化（进程自退、传输断连等）不产生状态事件（管理器 remember 路径
     /// 之外的变化须靠本回调触发 `MCPServerManager::fire_projected_if_changed`）。
+    ///
+    /// #322：三传输会在下一次 RPC（stdio/http `get_service`、SSE `send_request`）发现底层
+    /// service/stream 已关闭时惰性执行 `Connected -> Error` 迁移，从而触发本回调收敛 remembered。
     fn set_state_change_callback(
         &self,
         _callback: Box<dyn Fn(ClientState, ClientState) + Send + Sync>,
