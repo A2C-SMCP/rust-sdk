@@ -96,10 +96,9 @@ async fn manager_converges_http_natural_death_and_stop_succeeds() {
     let _health = tokio::time::timeout(TIMEOUT, manager.check_server_health(&bundle_id)).await;
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let rows = manager.get_server_runtime_statuses().await;
-            if rows.iter().any(|row| {
-                row.bundle_id == bundle_id && row.connection == MCPServerConnectionState::Error
-            }) {
+            if manager.remembered_connection_state(&bundle_id).await
+                == Some(MCPServerConnectionState::Error)
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -107,6 +106,17 @@ async fn manager_converges_http_natural_death_and_stop_succeeds() {
     })
     .await
     .expect("manager remembered state did not converge to Error after HTTP natural death");
+    assert_eq!(
+        manager.remembered_connection_state(&bundle_id).await,
+        Some(MCPServerConnectionState::Error),
+        "real transport death must converge manager remembered state to Error"
+    );
+    let rows = manager.get_server_runtime_statuses().await;
+    let row = rows
+        .iter()
+        .find(|row| row.bundle_id == bundle_id)
+        .expect("status row must exist after natural death");
+    assert_eq!(row.connection, MCPServerConnectionState::Error);
 
     let stopped = tokio::time::timeout(TIMEOUT, manager.stop_client_by_id(&bundle_id))
         .await
@@ -119,4 +129,8 @@ async fn manager_converges_http_natural_death_and_stop_succeeds() {
         .find(|row| row.bundle_id == bundle_id)
         .expect("status row must exist after stop");
     assert_eq!(row.connection, MCPServerConnectionState::Disconnected);
+    assert_eq!(
+        manager.remembered_connection_state(&bundle_id).await,
+        Some(MCPServerConnectionState::Disconnected)
+    );
 }

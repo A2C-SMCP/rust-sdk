@@ -12141,9 +12141,15 @@ mod tests {
         assert!(revision > before);
         assert_eq!(revision, computer.capability_revision());
 
-        // 确定性验证连接状态信号不 bump：先发连接信号，再发哨兵 capability 信号；
-        // 消费者顺序处理，若连接信号也 bump 则 revision 会多 +1。
-        manager.notify_connection_state(&bid("s"), false).await;
+        // 确定性验证连接状态处理不 bump capability：直接 await 反应器路径。
+        computer.handle_connection_state_change("s", false).await;
+        assert_eq!(
+            computer.capability_revision(),
+            revision,
+            "connection-state handling must not bump capability"
+        );
+
+        // 再验证 capability 通道消费者自身生效（独立等待，不依赖跨通道顺序）。
         manager.notify_capability_changed(&bid("s")).await;
         let sentinel = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
@@ -12157,11 +12163,7 @@ mod tests {
         })
         .await
         .expect("sentinel capability event not emitted");
-        assert_eq!(
-            sentinel,
-            revision + 1,
-            "connection-state signal must not bump capability (sentinel must be exactly +1)"
-        );
+        assert_eq!(sentinel, revision + 1);
         assert_eq!(computer.capability_revision(), revision + 1);
         computer.shutdown().await.unwrap();
     }

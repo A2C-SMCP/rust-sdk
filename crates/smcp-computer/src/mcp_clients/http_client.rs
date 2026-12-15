@@ -30,6 +30,7 @@ use rmcp::service::{PeerRequestOptions, RequestHandle, RunningService, ServiceEx
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{streamable_http_client::StreamableHttpError, StreamableHttpClientTransport};
 use rmcp::RoleClient;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::sync::{Mutex, OnceCell};
@@ -48,6 +49,15 @@ const CONNECT_TIMEOUT_SECS: u64 = 30;
 /// 只有连接级错误（`reqwest::Error` 无 HTTP status 的 connect/request/body 错误、IO、流中止、
 /// worker 退出）才说明传输不可用；HTTP 401/403 等带状态码的错误属于活服务器上的鉴权失败，
 /// 不得误判为自然死亡（保留既有 4006/4007 分类）。
+fn is_reqwest_transport_dead_error(e: &reqwest::Error) -> bool {
+    // 超时（总超时/读超时）映射为 Kind::Request + TimedOut：慢调用不等于传输死亡，必须排除。
+    e.status()
+        .is_some_and(|status| matches!(status.as_u16(), 502..=504))
+        || (e.status().is_none()
+            && !e.is_timeout()
+            && (e.is_connect() || e.is_request() || e.is_body()))
+}
+
 fn is_http_transport_dead_error(error: &rmcp::ServiceError) -> bool {
     fn unavailable_gateway_status(status: u16) -> bool {
         // 502/503/504：网关/上游不可用（含系统 HTTP 代理在本地服务下线后返回的 502）。
@@ -65,12 +75,7 @@ fn is_http_transport_dead_error(error: &rmcp::ServiceError) -> bool {
                 return false;
             };
             match http_error {
-                StreamableHttpError::Client(e) => {
-                    e.status()
-                        .is_some_and(|status| unavailable_gateway_status(status.as_u16()))
-                        || (e.status().is_none()
-                            && (e.is_connect() || e.is_request() || e.is_body()))
-                }
+                StreamableHttpError::Client(e) => is_reqwest_transport_dead_error(e),
                 // rmcp 把非 2xx 响应映射为 UnexpectedServerResponse("HTTP {status}: {body}")；
                 // 只有 5xx 网关不可用算死亡，4xx（401/403/404 等）是活服务器上的鉴权/协议错误。
                 StreamableHttpError::UnexpectedServerResponse(message) => message
@@ -87,6 +92,16 @@ fn is_http_transport_dead_error(error: &rmcp::ServiceError) -> bool {
         }
         _ => false,
     }
+}
+
+/// 仅当错误属于当前 service 代际（请求发出时的 epoch == 当前 epoch）且为传输死亡时才置 Error。
+/// 防止旧 service 的迟到请求错误把健康重连后的新 service 误标 Error。
+fn should_mark_transport_dead(
+    error: &rmcp::ServiceError,
+    request_epoch: u64,
+    current_epoch: u64,
+) -> bool {
+    request_epoch == current_epoch && is_http_transport_dead_error(error)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +129,8 @@ pub struct HttpMCPClient {
     base: BaseMCPClient<HttpServerParameters>,
     /// rmcp 运行服务（Streamable HTTP 传输）/ rmcp running service (Streamable HTTP transport)
     running_service: Arc<Mutex<Option<RunningService<RoleClient, A2cClientHandler>>>>,
+    /// service 代际（#322）：每次安装/移除 RunningService 时递增，用于把请求错误栅栏到发出时的 service。
+    service_epoch: Arc<AtomicU64>,
     /// 订阅管理器 / Subscription manager
     subscription_manager: SubscriptionManager,
     /// 资源缓存 / Resource cache
@@ -149,6 +166,7 @@ impl HttpMCPClient {
         Self {
             base: BaseMCPClient::new(params),
             running_service: Arc::new(Mutex::new(None)),
+            service_epoch: Arc::new(AtomicU64::new(0)),
             subscription_manager: SubscriptionManager::new(),
             resource_cache: ResourceCache::new(Duration::from_secs(60)), // 默认 60 秒 TTL
             notify: StdRwLock::new(None),
@@ -777,9 +795,16 @@ impl HttpMCPClient {
         &self,
         error: &rmcp::ServiceError,
         expected_generation: Option<u64>,
+        service_epoch: u64,
     ) {
         // #322：先做真实 HTTP 传输死亡检测（worker 不退出，只能从错误路径识别），再走 OAuth 观察。
-        if is_http_transport_dead_error(error) {
+        // epoch 栅栏：仅当请求发出时的 service 仍是当前 service 时才置 Error（防旧 service 迟到错误
+        // 把健康重连后的新 service 误标 Error）。
+        if should_mark_transport_dead(
+            error,
+            service_epoch,
+            self.service_epoch.load(Ordering::SeqCst),
+        ) {
             self.base.mark_error_if_connected().await;
         }
         let Some(expected_generation) = expected_generation else {
@@ -806,10 +831,14 @@ impl HttpMCPClient {
     async fn get_service(
         &self,
     ) -> Result<
-        tokio::sync::MutexGuard<'_, Option<RunningService<RoleClient, A2cClientHandler>>>,
+        (
+            tokio::sync::MutexGuard<'_, Option<RunningService<RoleClient, A2cClientHandler>>>,
+            u64,
+        ),
         MCPClientError,
     > {
         let guard = self.running_service.lock().await;
+        let epoch = self.service_epoch.load(Ordering::SeqCst);
         let closed = match guard.as_ref() {
             None => {
                 return Err(MCPClientError::ConnectionError(
@@ -827,7 +856,7 @@ impl HttpMCPClient {
                 "MCP service is closed".to_string(),
             ));
         }
-        Ok(guard)
+        Ok((guard, epoch))
     }
 
     // ========== 订阅管理 API / Subscription Management API ==========
@@ -909,7 +938,11 @@ impl MCPClientProtocol for HttpMCPClient {
             self.serve_anonymously().await?
         };
 
-        *self.running_service.lock().await = Some(service);
+        {
+            let mut slot = self.running_service.lock().await;
+            *slot = Some(service);
+            self.service_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         self.base.update_state(ClientState::Connected).await;
         info!("HTTP client connected successfully");
 
@@ -928,7 +961,14 @@ impl MCPClientProtocol for HttpMCPClient {
         // rmcp 传输 cancel 负责优雅关闭（含 DELETE session）/ transport cancel handles graceful shutdown.
         // #267 S4：关闭有界——服务器停 POST 时 rmcp 的会话清理 DELETE 自带 5s 上限，外层 1s 切断等待；
         // 超时后 rmcp 已取消 cancellation token 并分离任务，清理继续在后台按 rmcp 自身上限完成。
-        let service = self.running_service.lock().await.take();
+        let service = {
+            let mut slot = self.running_service.lock().await;
+            let service = slot.take();
+            if service.is_some() {
+                self.service_epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            service
+        };
         if let Some(mut service) = service {
             close_service_bounded(&mut service).await;
         }
@@ -953,7 +993,7 @@ impl MCPClientProtocol for HttpMCPClient {
         let mut tools = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            let guard = self.get_service().await?;
+            let (guard, epoch) = self.get_service().await?;
             let request = ClientRequest::ListToolsRequest(ListToolsRequest::with_param(
                 PaginatedRequestParams::default().with_cursor(cursor.clone()),
             ));
@@ -966,7 +1006,7 @@ impl MCPClientProtocol for HttpMCPClient {
                 Ok(handle) => handle,
                 Err(error) => {
                     drop(oauth_request);
-                    self.observe_oauth_service_error(&error, oauth_generation)
+                    self.observe_oauth_service_error(&error, oauth_generation, epoch)
                         .await;
                     return Err(MCPClientError::ProtocolError(format!(
                         "List tools error: {}",
@@ -980,7 +1020,8 @@ impl MCPClientProtocol for HttpMCPClient {
                 Ok(Ok(_)) => {
                     drop(oauth_request);
                     let e = rmcp::ServiceError::UnexpectedResponse;
-                    self.observe_oauth_service_error(&e, oauth_generation).await;
+                    self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                        .await;
                     return Err(MCPClientError::ProtocolError(format!(
                         "List tools error: {}",
                         e
@@ -988,7 +1029,8 @@ impl MCPClientProtocol for HttpMCPClient {
                 }
                 Ok(Err(e)) => {
                     drop(oauth_request);
-                    self.observe_oauth_service_error(&e, oauth_generation).await;
+                    self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                        .await;
                     return Err(MCPClientError::ProtocolError(format!(
                         "List tools error: {}",
                         e
@@ -997,7 +1039,8 @@ impl MCPClientProtocol for HttpMCPClient {
                 Err(_) => {
                     drop(oauth_request);
                     let e = rmcp::ServiceError::TransportClosed;
-                    self.observe_oauth_service_error(&e, oauth_generation).await;
+                    self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                        .await;
                     return Err(MCPClientError::ProtocolError(format!(
                         "List tools error: {}",
                         e
@@ -1030,7 +1073,7 @@ impl MCPClientProtocol for HttpMCPClient {
         let oauth_generation = oauth_request.as_ref().map(OAuthRequestGuard::generation);
 
         // #178：guard 仅覆盖「下发请求」，响应等待（rx.await）无锁（对齐 call_tool_cancellable）。
-        let guard = self.get_service().await?;
+        let (guard, epoch) = self.get_service().await?;
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(
             super::utils::call_tool_request_params(tool_name, params),
         ));
@@ -1043,7 +1086,7 @@ impl MCPClientProtocol for HttpMCPClient {
             Ok(handle) => handle,
             Err(error) => {
                 drop(oauth_request);
-                self.observe_oauth_service_error(&error, oauth_generation)
+                self.observe_oauth_service_error(&error, oauth_generation, epoch)
                     .await;
                 return Err(MCPClientError::ToolCallError(error));
             }
@@ -1066,13 +1109,15 @@ impl MCPClientProtocol for HttpMCPClient {
             }
             Ok(Err(e)) => {
                 drop(oauth_request);
-                self.observe_oauth_service_error(&e, oauth_generation).await;
+                self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                    .await;
                 Err(MCPClientError::ToolCallError(e))
             }
             Err(_) => {
                 drop(oauth_request);
                 let e = rmcp::ServiceError::TransportClosed;
-                self.observe_oauth_service_error(&e, oauth_generation).await;
+                self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                    .await;
                 Err(MCPClientError::ToolCallError(e))
             }
         }
@@ -1091,7 +1136,7 @@ impl MCPClientProtocol for HttpMCPClient {
             return Err(MCPClientError::ConnectionError("Not connected".to_string()));
         }
 
-        let guard = self.get_service().await?;
+        let (guard, epoch) = self.get_service().await?;
 
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(
             super::utils::call_tool_request_params(tool_name, params),
@@ -1107,7 +1152,7 @@ impl MCPClientProtocol for HttpMCPClient {
             Ok(handle) => handle,
             Err(error) => {
                 drop(oauth_request);
-                self.observe_oauth_service_error(&error, oauth_generation)
+                self.observe_oauth_service_error(&error, oauth_generation, epoch)
                     .await;
                 return Err(MCPClientError::ToolCallError(error));
             }
@@ -1129,12 +1174,12 @@ impl MCPClientProtocol for HttpMCPClient {
                         "Unexpected response variant for tools/call".to_string(),
                     )),
                     Ok(Err(e)) => {
-                        self.observe_oauth_service_error(&e, oauth_generation).await;
+                        self.observe_oauth_service_error(&e, oauth_generation, epoch).await;
                         Err(MCPClientError::ToolCallError(e))
                     },
                     Err(_) => {
                         let e = rmcp::ServiceError::TransportClosed;
-                        self.observe_oauth_service_error(&e, oauth_generation).await;
+                        self.observe_oauth_service_error(&e, oauth_generation, epoch).await;
                         Err(MCPClientError::ConnectionError("MCP transport closed".to_string()))
                     }
                 }
@@ -1167,7 +1212,7 @@ impl MCPClientProtocol for HttpMCPClient {
             return Err(MCPClientError::ConnectionError("Not connected".to_string()));
         }
 
-        let guard = self.get_service().await?;
+        let (guard, _epoch) = self.get_service().await?;
         let service = guard.as_ref().unwrap();
 
         // 能力校验：未声明 `resources` → CapabilityNotSupported（上层映射 4015）；改用 rmcp `peer_info`
@@ -1192,7 +1237,7 @@ impl MCPClientProtocol for HttpMCPClient {
         let mut all_resources = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            let guard = self.get_service().await?;
+            let (guard, epoch) = self.get_service().await?;
             let request = ClientRequest::ListResourcesRequest(ListResourcesRequest::with_param(
                 PaginatedRequestParams::default().with_cursor(cursor.clone()),
             ));
@@ -1205,7 +1250,7 @@ impl MCPClientProtocol for HttpMCPClient {
                 Ok(handle) => handle,
                 Err(error) => {
                     drop(oauth_request);
-                    self.observe_oauth_service_error(&error, oauth_generation)
+                    self.observe_oauth_service_error(&error, oauth_generation, epoch)
                         .await;
                     return Err(MCPClientError::ProtocolError(format!(
                         "List resources error: {}",
@@ -1219,7 +1264,8 @@ impl MCPClientProtocol for HttpMCPClient {
                 Ok(Ok(_)) => {
                     drop(oauth_request);
                     let e = rmcp::ServiceError::UnexpectedResponse;
-                    self.observe_oauth_service_error(&e, oauth_generation).await;
+                    self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                        .await;
                     return Err(MCPClientError::ProtocolError(format!(
                         "List resources error: {}",
                         e
@@ -1227,7 +1273,8 @@ impl MCPClientProtocol for HttpMCPClient {
                 }
                 Ok(Err(e)) => {
                     drop(oauth_request);
-                    self.observe_oauth_service_error(&e, oauth_generation).await;
+                    self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                        .await;
                     return Err(MCPClientError::ProtocolError(format!(
                         "List resources error: {}",
                         e
@@ -1236,7 +1283,8 @@ impl MCPClientProtocol for HttpMCPClient {
                 Err(_) => {
                     drop(oauth_request);
                     let e = rmcp::ServiceError::TransportClosed;
-                    self.observe_oauth_service_error(&e, oauth_generation).await;
+                    self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                        .await;
                     return Err(MCPClientError::ProtocolError(format!(
                         "List resources error: {}",
                         e
@@ -1266,7 +1314,7 @@ impl MCPClientProtocol for HttpMCPClient {
             return Err(MCPClientError::ConnectionError("Not connected".to_string()));
         }
 
-        let guard = self.get_service().await?;
+        let (guard, _epoch) = self.get_service().await?;
         let service = guard.as_ref().unwrap();
 
         // 能力校验：未声明 `resources` → CapabilityNotSupported（上层映射 4015）；改用 rmcp `peer_info`
@@ -1288,7 +1336,7 @@ impl MCPClientProtocol for HttpMCPClient {
         let oauth_generation = oauth_request.as_ref().map(OAuthRequestGuard::generation);
 
         // #178：guard 仅覆盖「下发请求」，响应等待（rx.await）无锁。
-        let guard = self.get_service().await?;
+        let (guard, epoch) = self.get_service().await?;
         let request = match param {
             Some(p) => ClientRequest::ListResourcesRequest(ListResourcesRequest::with_param(p)),
             None => ClientRequest::ListResourcesRequest(ListResourcesRequest::default()),
@@ -1302,7 +1350,7 @@ impl MCPClientProtocol for HttpMCPClient {
             Ok(handle) => handle,
             Err(error) => {
                 drop(oauth_request);
-                self.observe_oauth_service_error(&error, oauth_generation)
+                self.observe_oauth_service_error(&error, oauth_generation, epoch)
                     .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "List resources error: {}",
@@ -1317,7 +1365,8 @@ impl MCPClientProtocol for HttpMCPClient {
             Ok(Ok(_)) => {
                 drop(oauth_request);
                 let e = rmcp::ServiceError::UnexpectedResponse;
-                self.observe_oauth_service_error(&e, oauth_generation).await;
+                self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                    .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "List resources error: {}",
                     e
@@ -1325,7 +1374,8 @@ impl MCPClientProtocol for HttpMCPClient {
             }
             Ok(Err(e)) => {
                 drop(oauth_request);
-                self.observe_oauth_service_error(&e, oauth_generation).await;
+                self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                    .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "List resources error: {}",
                     e
@@ -1334,7 +1384,8 @@ impl MCPClientProtocol for HttpMCPClient {
             Err(_) => {
                 drop(oauth_request);
                 let e = rmcp::ServiceError::TransportClosed;
-                self.observe_oauth_service_error(&e, oauth_generation).await;
+                self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                    .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "List resources error: {}",
                     e
@@ -1359,7 +1410,7 @@ impl MCPClientProtocol for HttpMCPClient {
         let oauth_generation = oauth_request.as_ref().map(OAuthRequestGuard::generation);
 
         // #178：guard 仅覆盖「下发请求」，响应等待（rx.await）无锁。
-        let guard = self.get_service().await?;
+        let (guard, epoch) = self.get_service().await?;
         let request = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
             ReadResourceRequestParams::new(resource.uri.clone()),
         ));
@@ -1372,7 +1423,7 @@ impl MCPClientProtocol for HttpMCPClient {
             Ok(handle) => handle,
             Err(error) => {
                 drop(oauth_request);
-                self.observe_oauth_service_error(&error, oauth_generation)
+                self.observe_oauth_service_error(&error, oauth_generation, epoch)
                     .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "Read resource error: {}",
@@ -1387,7 +1438,8 @@ impl MCPClientProtocol for HttpMCPClient {
             Ok(Ok(_)) => {
                 drop(oauth_request);
                 let e = rmcp::ServiceError::UnexpectedResponse;
-                self.observe_oauth_service_error(&e, oauth_generation).await;
+                self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                    .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "Read resource error: {}",
                     e
@@ -1395,7 +1447,8 @@ impl MCPClientProtocol for HttpMCPClient {
             }
             Ok(Err(e)) => {
                 drop(oauth_request);
-                self.observe_oauth_service_error(&e, oauth_generation).await;
+                self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                    .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "Read resource error: {}",
                     e
@@ -1404,7 +1457,8 @@ impl MCPClientProtocol for HttpMCPClient {
             Err(_) => {
                 drop(oauth_request);
                 let e = rmcp::ServiceError::TransportClosed;
-                self.observe_oauth_service_error(&e, oauth_generation).await;
+                self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                    .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "Read resource error: {}",
                     e
@@ -1426,7 +1480,7 @@ impl MCPClientProtocol for HttpMCPClient {
         let oauth_generation = oauth_request.as_ref().map(OAuthRequestGuard::generation);
 
         // #178：guard 仅覆盖「下发请求」，响应等待（rx.await）无锁（订阅成功响应为 EmptyResult）。
-        let guard = self.get_service().await?;
+        let (guard, epoch) = self.get_service().await?;
         let request = ClientRequest::SubscribeRequest(SubscribeRequest::new(
             SubscribeRequestParams::new(resource.uri.clone()),
         ));
@@ -1439,7 +1493,7 @@ impl MCPClientProtocol for HttpMCPClient {
             Ok(handle) => handle,
             Err(error) => {
                 drop(oauth_request);
-                self.observe_oauth_service_error(&error, oauth_generation)
+                self.observe_oauth_service_error(&error, oauth_generation, epoch)
                     .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "Subscribe resource error: {}",
@@ -1457,7 +1511,8 @@ impl MCPClientProtocol for HttpMCPClient {
             Ok(Ok(_)) => {
                 drop(oauth_request);
                 let e = rmcp::ServiceError::UnexpectedResponse;
-                self.observe_oauth_service_error(&e, oauth_generation).await;
+                self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                    .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "Subscribe resource error: {}",
                     e
@@ -1465,7 +1520,8 @@ impl MCPClientProtocol for HttpMCPClient {
             }
             Ok(Err(e)) => {
                 drop(oauth_request);
-                self.observe_oauth_service_error(&e, oauth_generation).await;
+                self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                    .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "Subscribe resource error: {}",
                     e
@@ -1474,7 +1530,8 @@ impl MCPClientProtocol for HttpMCPClient {
             Err(_) => {
                 drop(oauth_request);
                 let e = rmcp::ServiceError::TransportClosed;
-                self.observe_oauth_service_error(&e, oauth_generation).await;
+                self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                    .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "Subscribe resource error: {}",
                     e
@@ -1517,7 +1574,7 @@ impl MCPClientProtocol for HttpMCPClient {
         let oauth_generation = oauth_request.as_ref().map(OAuthRequestGuard::generation);
 
         // #178：guard 仅覆盖「下发请求」，响应等待（rx.await）无锁。
-        let guard = self.get_service().await?;
+        let (guard, epoch) = self.get_service().await?;
         let request = ClientRequest::UnsubscribeRequest(UnsubscribeRequest::new(
             UnsubscribeRequestParams::new(resource.uri.clone()),
         ));
@@ -1530,7 +1587,7 @@ impl MCPClientProtocol for HttpMCPClient {
             Ok(handle) => handle,
             Err(error) => {
                 drop(oauth_request);
-                self.observe_oauth_service_error(&error, oauth_generation)
+                self.observe_oauth_service_error(&error, oauth_generation, epoch)
                     .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "Unsubscribe resource error: {}",
@@ -1548,7 +1605,8 @@ impl MCPClientProtocol for HttpMCPClient {
             Ok(Ok(_)) => {
                 drop(oauth_request);
                 let e = rmcp::ServiceError::UnexpectedResponse;
-                self.observe_oauth_service_error(&e, oauth_generation).await;
+                self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                    .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "Unsubscribe resource error: {}",
                     e
@@ -1556,7 +1614,8 @@ impl MCPClientProtocol for HttpMCPClient {
             }
             Ok(Err(e)) => {
                 drop(oauth_request);
-                self.observe_oauth_service_error(&e, oauth_generation).await;
+                self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                    .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "Unsubscribe resource error: {}",
                     e
@@ -1565,7 +1624,8 @@ impl MCPClientProtocol for HttpMCPClient {
             Err(_) => {
                 drop(oauth_request);
                 let e = rmcp::ServiceError::TransportClosed;
-                self.observe_oauth_service_error(&e, oauth_generation).await;
+                self.observe_oauth_service_error(&e, oauth_generation, epoch)
+                    .await;
                 return Err(MCPClientError::ProtocolError(format!(
                     "Unsubscribe resource error: {}",
                     e
@@ -1854,6 +1914,64 @@ mod tests {
         // 验证 Debug trait 实现
         let debug_str = format!("{:?}", client);
         assert!(debug_str.contains("HttpMCPClient"));
+    }
+
+    /// #322 review：超时不是传输死亡（慢调用不得置 Error）。
+    #[tokio::test]
+    async fn reqwest_timeout_is_not_dead_transport() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            // 保持连接但永不响应；客户端总超时触发 Kind::Request + TimedOut。
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(stream);
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let error = client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .expect_err("silent server; request must time out");
+        assert!(error.is_timeout(), "{error:?}");
+        assert!(
+            !is_reqwest_transport_dead_error(&error),
+            "timeout must not be classified as dead transport"
+        );
+    }
+
+    /// #322 review：连接级错误（connection refused）是传输死亡。
+    #[tokio::test]
+    async fn reqwest_connect_refused_is_dead_transport() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let error = client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .expect_err("no listener; request must fail to connect");
+        assert!(error.is_connect(), "{error:?}");
+        assert!(is_reqwest_transport_dead_error(&error));
+    }
+
+    /// #322 review：epoch 栅栏——旧 service 的迟到错误不得置 Error。
+    #[test]
+    fn dead_transport_requires_current_service_epoch() {
+        let closed = rmcp::ServiceError::TransportClosed;
+        assert!(should_mark_transport_dead(&closed, 5, 5));
+        assert!(!should_mark_transport_dead(&closed, 4, 5));
     }
 
     /// #322 S5：连接后传输自然关闭 → 下一次 RPC 惰性置 Error；随后 disconnect 清理并回 Disconnected。

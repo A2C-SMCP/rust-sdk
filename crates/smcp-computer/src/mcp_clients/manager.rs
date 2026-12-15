@@ -311,6 +311,15 @@ impl MCPServerManager {
         self.active_clients.read().await.contains_key(bundle_id)
     }
 
+    /// #322 测试/诊断观测接缝：返回 manager remembered 连接状态（不做 live 投影）。
+    #[doc(hidden)]
+    pub async fn remembered_connection_state(
+        &self,
+        bundle_id: &BundleId,
+    ) -> Option<MCPServerConnectionState> {
+        self.connection_states.read().await.get(bundle_id).copied()
+    }
+
     /// 创建新的管理器 / Create new manager
     pub fn new() -> Self {
         let (state_tx, _) = watch::channel(ManagerState::Uninitialized);
