@@ -28,8 +28,8 @@ use super::{
 };
 use crate::settings::scope::EnvMap;
 use crate::settings::store::{
-    installed_marketplace_order_from_installed, load_installed_plugins_intent_strict,
-    load_known_marketplaces_strict, preflight_governance_stores_strict,
+    governance_store_strict_read_errors, installed_marketplace_order_from_installed,
+    load_installed_plugins_intent_strict, load_known_marketplaces_strict,
 };
 use crate::skills::staging::{
     format_manifest_advisory, stage_marketplace_offline_or_clone_guarded, DEFAULT_GIT_TIMEOUT,
@@ -205,15 +205,25 @@ pub(crate) async fn rebuild_registry_with_context(
 ) -> RebuiltRegistryContext {
     let mut registry = SkillRegistry::new();
     let mut diagnostics: Vec<String> = Vec::new();
-    // #326 九轮 🔴1/🟡4：迁移前先 strict preflight 三治理文件——任意损坏（如 known corrupt + legacy
-    // ledger）时跳过迁移，避免先写空 intent / enabledPlugins；失败零写入。
-    // #326 十轮 🟡11：只有实际执行迁移失败才用迁移失败文案；preflight 失败是治理状态读取失败，
-    // 统一输出单条 strict read 诊断且不重复下方 known/intent strict loader 的同文件告警。
-    let preflight = preflight_governance_stores_strict(Some(home), env);
-    let preflight_failed = preflight.is_err();
-    if let Err(e) = &preflight {
+    // #326 九/十/十一轮 🔴1/🟡4/🟡11：迁移前先 strict preflight 三治理文件——收集全部文件错误
+    // 合并为一条诊断列出所有损坏文件，跳过迁移避免先写空 intent / enabledPlugins；失败零写入。
+    // 只有实际执行迁移失败才用迁移失败文案；下游 loader 仅抑制同文件重复告警。
+    let preflight_errors = governance_store_strict_read_errors(Some(home), env);
+    let known_preflight_failed = preflight_errors
+        .iter()
+        .any(|f| f.file == "known_marketplaces.json");
+    let intent_preflight_failed = preflight_errors
+        .iter()
+        .any(|f| f.file == "installed_plugins_intent.json");
+    let preflight_failed = !preflight_errors.is_empty();
+    if preflight_failed {
+        let details: Vec<String> = preflight_errors
+            .iter()
+            .map(|f| format!("{}: {}", f.file, f.error))
+            .collect();
         diagnostics.push(format!(
-            "governance state strict read failed (non-blocking): {e}"
+            "governance state strict read failed (non-blocking): {}",
+            details.join("; ")
         ));
     } else if let Err(e) = crate::settings::installer::migrate_ledger_to_intent_once(home, env) {
         // 迁移失败只返回诊断（caller 呈现一次；此处不重复 tracing）。
@@ -225,7 +235,7 @@ pub(crate) async fn rebuild_registry_with_context(
     let known = match load_known_marketplaces_strict(Some(home), env) {
         Ok(file) => file.account,
         Err(e) => {
-            if !preflight_failed {
+            if !known_preflight_failed {
                 diagnostics.push(format!(
                     "known_marketplaces.json strict read failed (degraded): {e}"
                 ));
@@ -236,7 +246,7 @@ pub(crate) async fn rebuild_registry_with_context(
     let installed = match load_installed_plugins_intent_strict(Some(home), env) {
         Ok(file) => file.account.installed_plugins,
         Err(e) => {
-            if !preflight_failed {
+            if !intent_preflight_failed {
                 diagnostics.push(format!(
                     "installed_plugins_intent.json strict read failed (degraded): {e}"
                 ));

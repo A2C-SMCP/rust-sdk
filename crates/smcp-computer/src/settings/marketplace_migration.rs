@@ -2795,6 +2795,17 @@ fn resume_from_journal(
         },
         secrets,
     )?;
+    // #326 十一轮 🟡8：恢复入口即发现治理状态损坏 → 直接 StateCorrupt（不做 seed/写入/空账本报告）。
+    if let Some(reason) = &ctx.plan.corrupt {
+        let path = reason
+            .split_once(": ")
+            .map(|(p, _)| PathBuf::from(p))
+            .unwrap_or_else(|| PathBuf::from("governance-state"));
+        return Err(MarketplaceMigrationError::StateCorrupt {
+            path,
+            reason: reason.clone(),
+        });
+    }
     verify_resume_hashes(home, env, &meta)?;
     // pre-v0.3.0：无论 intent 是否已存在，都幂等重跑 seed + enabled 回填（修复半 seed 崩溃窗口）。
     if meta.seed_intent {
@@ -2805,7 +2816,7 @@ fn resume_from_journal(
     }
     // fresh plan 与 journal 重建的 manual 取并集（混态不丢已完成项的 will-be-inactive）。
     let mut manual = ctx.plan.manual.clone();
-    manual.extend(manual_for_journal(home, env, cwd, &meta));
+    manual.extend(manual_for_journal(home, env, cwd, &meta)?);
     manual.sort_by(|a, b| (&a.file, &a.pointer).cmp(&(&b.file, &b.pointer)));
     manual.dedup_by(|a, b| a.file == b.file && a.pointer == b.pointer);
     let mut report_items: Vec<MigrationItem> = Vec::new();
@@ -2818,7 +2829,7 @@ fn resume_from_journal(
         .cloned()
         .collect();
     for m in &done_items {
-        let mut item = synthesized_item(m, &ctx);
+        let mut item = synthesized_item(m, &ctx)?;
         if m.action == "baselineonly" {
             item.action = MigrationAction::BaselineOnly;
             item.new_name = Some(m.old.clone());
@@ -2836,7 +2847,7 @@ fn resume_from_journal(
             break;
         }
         // 以 journal 的 old/new 映射驱动（崩溃后旧目录可能已不在，不能依赖重新检测）。
-        let mut item = synthesized_item(meta_item, &ctx);
+        let mut item = synthesized_item(meta_item, &ctx)?;
         if meta_item.action == "baselineonly" {
             item.action = MigrationAction::BaselineOnly;
             item.new_name = Some(meta_item.old.clone());
@@ -2891,7 +2902,7 @@ fn resume_from_journal(
     if !failed {
         // 续做完成前对全部 done 项复跑后置条件（含本轮与历史项），防止「静默洗白」不一致状态。
         for m in &done_items {
-            let mut item = synthesized_item(m, &ctx);
+            let mut item = synthesized_item(m, &ctx)?;
             if m.action == "baselineonly" {
                 item.action = MigrationAction::BaselineOnly;
                 item.new_name = Some(m.old.clone());
@@ -2941,8 +2952,9 @@ fn manual_for_journal(
     env: Option<&EnvMap>,
     cwd: Option<&Path>,
     meta: &MigrationMeta,
-) -> Vec<ManualReference> {
-    let ledger = crate::settings::store::load_installed_plugins(Some(home), env);
+) -> Result<Vec<ManualReference>, MarketplaceMigrationError> {
+    // #326 十一轮 🟡8：resume 期间也必须 strict 读（损坏不触发 loose `.corrupt-*.bak` 改名/空账本报告）。
+    let ledger = load_installed_plugins_strict(Some(home), env)?;
     let user_map = raw_write::read_strict_map(&user_settings_path(env)).unwrap_or_default();
     let items: Vec<MigrationItem> = meta
         .items
@@ -2968,26 +2980,29 @@ fn manual_for_journal(
             install_paths: Vec::new(),
         })
         .collect();
-    collect_manual_references(
+    Ok(collect_manual_references(
         env,
         cwd,
         &items,
         &ledger,
         &user_map,
         meta.update_declarations,
-    )
+    ))
 }
 
-fn synthesized_item(meta_item: &MetaItem, ctx: &PlanContext) -> MigrationItem {
-    // journal 不存 source（可能含凭据）：从当前 known 账本（旧名或新名）取回。
-    let known = crate::settings::store::load_known_marketplaces(Some(&ctx.home), None).account;
+fn synthesized_item(
+    meta_item: &MetaItem,
+    ctx: &PlanContext,
+) -> Result<MigrationItem, MarketplaceMigrationError> {
+    // journal 不存 source（可能含凭据）：从当前 known 账本（旧名或新名）取回；#326 十一轮 🟡8 strict。
+    let known = load_known_marketplaces_strict(Some(&ctx.home), None)?.account;
     let source_value = known
         .marketplaces
         .get(&meta_item.old)
         .or_else(|| known.marketplaces.get(&meta_item.new))
         .map(|e| e.source.clone())
         .unwrap_or(Value::Null);
-    MigrationItem {
+    Ok(MigrationItem {
         old_name: meta_item.old.clone(),
         new_name: Some(meta_item.new.clone()),
         action: MigrationAction::Rename,
@@ -3018,7 +3033,7 @@ fn synthesized_item(meta_item: &MetaItem, ctx: &PlanContext) -> MigrationItem {
             })
             .collect(),
         install_paths: Vec::new(),
-    }
+    })
 }
 
 /// resume 前哈希校验：当前文件必须等于 journal 的 pre-hash（尚未写）或最近 post-hash（已写），
@@ -4160,5 +4175,81 @@ mod tests {
         assert!(is_safe_timestamp("20261122T000000123456Z"));
         assert!(!is_safe_timestamp("../x"));
         assert!(!is_safe_timestamp("a/b"));
+    }
+
+    /// #326 十一轮 🟡8：resume 期间并发写坏 ledger/known 时，helper 必须 strict 失败且不改名
+    /// `.corrupt-*` 备份、不基于空账本生成报告（损坏文件逐字节不变）。
+    #[test]
+    fn resume_corrupt_known_or_ledger_strict_no_rename_backup_326() {
+        for (case, filename) in [
+            ("ledger", "installed_plugins.json"),
+            ("known", "known_marketplaces.json"),
+        ] {
+            let td = TempDir::new().unwrap();
+            let home = td.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let env = unit_env(&td);
+            let secrets = SecretStore::new();
+            seed_unit(&home, "old-name", "team-tools");
+            // 预置合法 intent → meta.seed_intent=false，resume 不会先写 intent/settings。
+            std::fs::write(
+                installed_plugins_intent_path(Some(&home), Some(&env)),
+                r#"{"version":1,"installedPlugins":[]}"#,
+            )
+            .unwrap();
+            let ctx = load_context(
+                &home,
+                Some(&env),
+                None,
+                MarketplaceMigrationOptions::default(),
+                &secrets,
+            )
+            .unwrap();
+            let report = apply_fresh(&ctx, Some(&env), &secrets, Some("after-rename")).unwrap();
+            assert_eq!(report.status(), MigrationStatus::Partial, "{case}");
+            let journal_path = home.join(MIGRATION_JOURNAL_FILENAME);
+            let mut meta = read_journal(&journal_path).unwrap();
+            let target = match case {
+                "ledger" => installed_plugins_path(Some(&home), Some(&env)),
+                _ => known_marketplaces_path(Some(&home), Some(&env)),
+            };
+            let corrupt = b"{ definitely not valid json";
+            std::fs::write(&target, corrupt).unwrap();
+            // helper 自身也必须 strict 失败（并发损坏发生在 load_context/哈希门之后的窗口）。
+            let helper_err = match case {
+                "ledger" => manual_for_journal(&home, Some(&env), None, &meta).unwrap_err(),
+                _ => synthesized_item(&meta.items[0], &ctx).unwrap_err(),
+            };
+            assert!(
+                matches!(helper_err, MarketplaceMigrationError::StateCorrupt { .. }),
+                "{case}: helper must strict-fail on corrupt state: {helper_err:?}"
+            );
+            // 模拟 resume 预检哈希已把该文件记录为 post-image（损坏发生在 helper 调用窗口）。
+            meta.post_hashes.insert(filename.to_string(), hex(corrupt));
+            write_journal(&home, &meta).unwrap();
+
+            let err = resume_marketplace_name_migration(&home, Some(&env), None, &secrets)
+                .expect_err("corrupt state during resume must fail strict");
+            assert!(
+                matches!(err, MarketplaceMigrationError::StateCorrupt { .. }),
+                "{case}: {err:?}"
+            );
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                corrupt,
+                "{case}: corrupt file must remain byte-identical"
+            );
+            let names: Vec<String> = std::fs::read_dir(&home)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                names
+                    .iter()
+                    .all(|n| !n.contains(".corrupt-") && !n.ends_with(".corrupt-bak")),
+                "{case}: no loose backup rename: {names:?}"
+            );
+        }
     }
 }

@@ -422,6 +422,18 @@ pub async fn recover_marketplace_skills(
     env: Option<&EnvMap>,
     declared: &Map<String, Value>,
 ) -> GovernanceRecoveryReport {
+    recover_marketplace_skills_with_mode(registry, home, env, declared, false).await
+}
+
+/// [`recover_marketplace_skills`] 内部模式（#326 十一轮 🟡2）：`offline_no_clone=true` 供 boot preflight
+/// 失败后的只读 recovery 使用——缺 clone 直接记 `failed_marketplaces`，不触网 clone、不创建目录/写盘。
+pub(crate) async fn recover_marketplace_skills_with_mode(
+    registry: &mut SkillRegistry,
+    home: &Path,
+    env: Option<&EnvMap>,
+    declared: &Map<String, Value>,
+    offline_no_clone: bool,
+) -> GovernanceRecoveryReport {
     let mut report = GovernanceRecoveryReport::default();
     // install-set 取自 `installedPlugins` 意图（v0.3.0 权威）；#326 六轮：intent/known 均 strict 读，
     // 损坏不改名 `.corrupt-`、不静默空写——记入 store_read_failures + WARN，fail-closed。
@@ -518,6 +530,16 @@ pub async fn recover_marketplace_skills(
             .unwrap_or(false);
 
         let snapshot = registry.clone();
+        // #326 十一轮 🟡2：preflight 失败后的只读 recovery 不允许缺 clone 时触网 clone/写盘；
+        // 缺目录直接记 failed_marketplace 并跳过（已有 clone 仍可离线恢复）。
+        if offline_no_clone && !marketplace_skill_dir(home, marketplace, &[]).exists() {
+            tracing::warn!(
+                marketplace = %marketplace,
+                "recover: offline-only recovery (preflight failed) requires existing clone; missing clone skipped without clone/write"
+            );
+            report.failed_marketplaces.push(marketplace.clone());
+            continue;
+        }
         // #326 五/六轮：已有 clone 统一离线校验（清单/baseline/git 根）；不合法 fail-closed（不触网/不改写）；
         // 仅缺失 clone 走 guarded refresh_marketplace_clone，绝不走 unguarded 直 clone。
         let staged = stage_marketplace_offline_or_clone_guarded(

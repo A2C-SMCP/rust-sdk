@@ -526,9 +526,9 @@ marketplace migrate --rollback <timestamp>            # 按备份回滚
   - 不写空 intent 标记（损坏 legacy 账本也不会被 loose 改名 `.corrupt-*.bak`），下次读取会**重试**；
   - 失败期间没有权威 intent，已装集合视为空（`skill list/plugin list` 暂不展示 legacy 插件）；
   - 修复账本或恢复可写后再次读取即可成功迁移并恢复展示。
-  - 迁移前 strict preflight 失败（corrupt known/intent/ledger）不是迁移尝试失败：输出恰好一条
-    `governance state strict read failed` 诊断（不与下方 known/intent strict loader 告警重复），
-    不误报为 migration failed。
+  - 迁移前 strict preflight 失败（corrupt known/intent/ledger）不是迁移尝试失败：收集三文件全部
+    strict 错误合并为一条 `governance state strict read failed` 诊断列出所有损坏文件名（不与下方
+    known/intent strict loader 同文件告警重复），不误报为 migration failed；多文件同时损坏仍单条。
 - 所有 `plugin` 子命令（list/info/install/enable/disable/uninstall/gc）与 REPL plugin 命令在任何
   loose 账本读取之前先做 strict 预读：损坏 legacy `installed_plugins.json` / `installed_plugins_intent.json`
   / `known_marketplaces.json` 统一用户错退出（exit 1），文件逐字节不变、不产生 `.corrupt-*.bak`、不写空
@@ -544,10 +544,13 @@ marketplace migrate --rollback <timestamp>            # 按备份回滚
   继续后续 pid；boot 迁移失败、recovery/known strict 失败与账本重建（resolve 严格读 known）均不触发
   loose 改名/空写，损坏文件保留供修复后下次启动重试。boot preflight 失败只阻断迁移/legacy cleanup 自身写入；
   若 `installed_plugins_intent.json` 已存在，仍运行 fail-closed 只读 reconcile（例如 valid intent + corrupt
-  ledger 仍可恢复 marketplace skills，同时 ledger 读失败进入 `store_read_failures` 与 Degraded 诊断）。
+  ledger 仍可恢复既有 clone skills，同时 ledger 读失败进入 `store_read_failures` 与 Degraded 诊断）；该模式
+  下缺失 clone 直接记 `failed_marketplaces` 并跳过，不触网 clone、不创建任何目录/不写盘。
 - 只读配置快照 `resolve_snapshot` 与治理快照 `resolve_governance_snapshot`（含 `Computer::list_*`）同样 strict
-  读取 known/intent/ledger：损坏不触发 loose `.corrupt-*` 改名/备份，降级空投影并把文件名/原因写入
-  `diagnostics`（治理快照 ledger 损坏且 intent 有已装项时该项为 `Degraded`）。
+  读取 known/intent/ledger（治理快照单次读取并复用同一份 account/错误构建投影与诊断，不双读文件）：
+  损坏不触发 loose `.corrupt-*` 改名/备份，降级空投影并把文件名/原因写入 `diagnostics`（治理快照 ledger
+  损坏且 intent 有已装项时该项为 `Degraded`）。strict intent loader 容忍迁移保留的 local-only（no-`@`）id，
+  快照/治理投影按旧 loose 口径过滤，只输出合法 `<plugin>@<marketplace>`（不产生 ghost plugin/`marketplace:""`）。
 - 公开 `marketplace add/refresh/remove` 与 `plugin install/enable/disable/uninstall`（含原生 lifecycle / Computer
   路径）入口先做 known/intent/ledger 三文件 strict preflight，内部 RMW 使用 strict 写变体并记录器 strict 化：
   任一损坏 fail-closed、零写入、字节不变、无 `.corrupt-*` 备份；`marketplace refresh` 返回 `Failed` +
@@ -563,13 +566,16 @@ marketplace migrate --rollback <timestamp>            # 按备份回滚
 - `plugin install --refresh` 遇既有目录无法证明（`SwapTargetUnmanaged`）或真路径守卫失败（`WorkDirIo`）必须
   硬失败上抛，不得降级继续 ensure 从异源目录物化；但旧 clone untracked 文件保全碰撞/复制失败仅是 refresh 未提交
   （旧 catalog 完整保留），按可恢复 I/O 降级继续使用旧 catalog（不扩宽 `WorkDirIo` 的守卫语义）。
-- `marketplace add` 在 clone 上游前先探测本地可非破坏性复用的同源健康 clone（已知 `--name` 或扫描
-  `<home>/marketplace/*` 且清单名与目录名一致）：命中即零 clone 复用，已知目录同源健康 clone 豁免引用守卫
-  （恢复既有绑定而非换源）；结果以 `MarketplaceAddOutcome.reused_existing` 显式区分。复用保留本地提交/
-  未跟踪用户文件、不 swap 覆盖；清单可读但改名返回 `ManifestNameChanged`。trust 写入失败补偿对复用目录只撤销
-  本次 known 条目与注册 SKILL，绝不 prune 删除复用树/外部树。幂等 add 与复用校验接受合法 git worktree
-  regular gitfile（只读/物化不改写外部 gitdir）；但 swap/fetch 原地改写路径仍要求 `.git` 为真实目录，
-  普通 gitfile/worktree 保守拒绝。
+- `marketplace add` 在 clone 上游前先解析目标名（显式 `--name`，否则先查 known 中同 source 条目；仅无匹配时
+  按名字典序确定性扫描 `<home>/marketplace/*` 且清单名与目录名一致），再探测本地可非破坏性复用的同源健康
+  clone：命中即零 clone 复用，已知目录同源健康 clone 豁免引用守卫（恢复既有绑定而非换源）；结果以
+  `MarketplaceAddOutcome.reused_existing` 显式区分。目标本地终态错误（清单改名/缺失/非法/不可读、路径守卫
+  `WorkDirIo`、`SwapTargetUnmanaged`）直接上抛为退出码 1 的 validation 错误，不回退 clone 误报网络错。
+  复用保留本地提交/未跟踪用户文件、不 swap 覆盖；清单可读但改名返回 `ManifestNameChanged`。
+- `marketplace add` 的 trust 持久化在 add 提交前经内部提交钩子完成（先落 trust；trust 写失败则 add 完全不执行，
+  known/registry/.plugins 外部树零净变更）；提交成功后 add 自身失败则 best-effort 撤销本次新增 trust。
+  幂等 add 与复用校验接受合法 git worktree regular gitfile（只读/物化不改写外部 gitdir）；但 swap/fetch 原地
+  改写路径仍要求 `.git` 为真实目录，普通 gitfile/worktree 保守拒绝。
 - REPL 的 settings/marketplace/plugin 命令与公开 `Computer` 的 add/refresh/remove/install/uninstall API
   默认使用本实例 `config_env`（显式 `options.env` 仍优先）；reconcile 在 known strict 读失败时保留既有
   源冲突记录，不在 name-conflict strict 读失败时吞掉 SKILL 源冲突诊断。
@@ -578,7 +584,7 @@ marketplace migrate --rollback <timestamp>            # 按备份回滚
   baseline 清单改名、路径 symlink/逃逸、未添加 marketplace 或离线 clone 失败均 fail-closed、错误可见、
   零账本/known 写入；已有合法 clone 离线复用不触网。
 - 离线复用既有 catalog 统一要求清单/baseline 合法且为 **git 仓库根 + origin 与注册 source 同源**（非破坏性
-  复用允许合法 worktree gitfile，拒绝 `.git` symlink）：manifest 文件缺失无论 legacy 与否均视为不可复用
+  复用允许合法 worktree gitfile，拒绝 `.git` symlink；身份探测合并为单次 git 根 + origin）：manifest 文件缺失无论 legacy 与否均视为不可复用
   （ensure 走 guarded staged-swap 自愈或 fail-closed）；异源 git 仓即使携带同名合法清单也拒绝。既有 clone
   不合法在 rebuild/recovery/reconcile/ensure/离线 materialize 中 fail-closed（不触网/不改写旧树），避免
   phase1.5/phase2 半恢复。既有目录要被 staged swap 替换时必须证明是**匹配请求 source 的托管 git clone**
@@ -593,4 +599,6 @@ marketplace migrate --rollback <timestamp>            # 按备份回滚
 - 账本重建（boot recovery 的 `materialize_plugin_record` / `rematerialize_missing_ledger_records`）严格离线：
   只复用既有 catalog 与外部 plugin 树并做离线清单/baseline + git 根 + origin 同源校验；缺失/损坏/非 git/异源
   树 fail-fast 记入 failed_rematerialize（损坏 known strict 读失败不写账本/不改名），**不 clone/fetch、不触网、不阻塞启动**。
+- `marketplace migrate --resume` 的手动引用/合成条目重建同样 strict 读取 ledger/known（损坏按 `StateCorrupt`
+  失败、不触发 loose `.corrupt-*` 改名备份、不基于空账本生成报告）。
   rebuild/recovery 离线复用既有 clone 时，缺失/不可用的外部 Git plugin 树同样不 clone（逐 plugin 降级）。

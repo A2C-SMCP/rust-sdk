@@ -363,6 +363,17 @@ pub struct SnapshotArgs<'a> {
     pub embed_servers: &'a [MCPServerConfig],
 }
 
+/// 快照内部治理 store 读取结果（#326 十一轮 🟡7）：供 governance 复用同一份 strict 读取 account/错误，
+/// 避免双读文件造成并发窗口下投影与诊断矛盾。
+pub(crate) struct SnapshotStoreReadState {
+    /// strict 读取的 known account（读取失败时为空）。
+    pub(crate) known: crate::settings::reconciler::KnownMarketplaces,
+    /// known strict 读取失败原因（原始错误文本；调用方负责脱敏展示）。
+    pub(crate) known_error: Option<String>,
+    /// intent strict 读取失败原因（原始错误文本；调用方负责脱敏展示）。
+    pub(crate) intent_error: Option<String>,
+}
+
 /// 解析统一 `ComputerConfig` 快照 = 多 scope reconcile 投影（读，无写）/ resolve the unified snapshot.
 ///
 /// 组合既有 resolver：`resolve_mcp_config`（mcp + inputs，已带 per-server origin）、settings 五层合并
@@ -370,6 +381,14 @@ pub struct SnapshotArgs<'a> {
 /// 绝不触碰 `value_store`/`secret_store`（→ 无 secret / input 明文）。
 #[must_use]
 pub fn resolve_snapshot(args: SnapshotArgs<'_>) -> ComputerConfigSnapshot {
+    resolve_snapshot_with_stores(args).0
+}
+
+/// [`resolve_snapshot`] 内部变体：额外返回本次 strict 读取的治理 account/错误，供 governance 投影与诊断
+/// 同源复用（单次读取 known/intent）。
+pub(crate) fn resolve_snapshot_with_stores(
+    args: SnapshotArgs<'_>,
+) -> (ComputerConfigSnapshot, SnapshotStoreReadState) {
     let SnapshotArgs {
         cwd,
         env,
@@ -457,11 +476,13 @@ pub fn resolve_snapshot(args: SnapshotArgs<'_>) -> ComputerConfigSnapshot {
     let mcp = McpConfigView { servers };
 
     // --- marketplace 治理 / marketplace governance ---
-    // #326 十轮 🟡6：只读快照必须 strict 读取治理状态（不触发 loose `.corrupt-*` 改名/备份）；
-    // 损坏 → 降级空投影 + 诊断（含路径/原因，脱敏后输出）。
+    // #326 十轮/十一轮 🟡6/🟡7：只读快照必须 strict 读取治理状态（不触发 loose `.corrupt-*` 改名/备份）；
+    // 损坏 → 降级空投影 + 诊断（含路径/原因，脱敏后输出）。原始 account/错误返回给 governance 复用。
+    let mut known_error = None;
     let mk_account = match load_known_marketplaces_strict(home, env) {
         Ok(file) => file.account,
         Err(e) => {
+            known_error = Some(e.to_string());
             diagnostics.push(governance_store_validation_error(
                 "known_marketplaces.json",
                 &known_marketplaces_path(home, env),
@@ -491,9 +512,11 @@ pub fn resolve_snapshot(args: SnapshotArgs<'_>) -> ComputerConfigSnapshot {
     };
 
     // --- plugin 意图（权威）+ enabledPlugins（合并 + 逐键 origin）/ plugin intent + enablement ---
+    let mut intent_error = None;
     let intent_account = match load_installed_plugins_intent_strict(home, env) {
         Ok(file) => file.account,
         Err(e) => {
+            intent_error = Some(e.to_string());
             diagnostics.push(governance_store_validation_error(
                 "installed_plugins_intent.json",
                 &installed_plugins_intent_path(home, env),
@@ -505,6 +528,15 @@ pub fn resolve_snapshot(args: SnapshotArgs<'_>) -> ComputerConfigSnapshot {
     let mut installed: Vec<PluginRecordView> =
         Vec::with_capacity(intent_account.installed_plugins.len());
     for id in &intent_account.installed_plugins {
+        // #326 十一轮 🟡3：strict loader 容忍 local-only（no-`@`）id 透传供迁移保留；快照投影与旧
+        // loose-loader 规则一致，只输出合法 `<plugin>@<marketplace>`（避免幽灵 plugin/marketplace:""）。
+        if !crate::settings::schema::is_valid_enabled_plugin_key(id) {
+            tracing::debug!(
+                plugin_id = %id,
+                "snapshot: skipping non-<plugin>@<marketplace> intent id (local-only) in projection"
+            );
+            continue;
+        }
         provenance.insert(EntityKey::Plugin(id.clone()), ProvenanceScope::Intent);
         installed.push(PluginRecordView {
             id: id.clone(),
@@ -544,7 +576,7 @@ pub fn resolve_snapshot(args: SnapshotArgs<'_>) -> ComputerConfigSnapshot {
         &provenance,
     );
 
-    ComputerConfigSnapshot {
+    let snapshot = ComputerConfigSnapshot {
         version: SNAPSHOT_VERSION,
         revision,
         mcp,
@@ -555,7 +587,15 @@ pub fn resolve_snapshot(args: SnapshotArgs<'_>) -> ComputerConfigSnapshot {
         runtime,
         provenance,
         diagnostics,
-    }
+    };
+    (
+        snapshot,
+        SnapshotStoreReadState {
+            known: mk_account,
+            known_error,
+            intent_error,
+        },
+    )
 }
 
 // ===========================================================================
@@ -1718,5 +1758,48 @@ mod tests {
                 "{case}: no backup/lock files"
             );
         }
+    }
+
+    /// #326 十一轮 🟡3：strict intent loader 透传的 local-only（no-`@`）id 不得进入快照投影
+    /// （旧 loose loader 过滤；仅合法 `<plugin>@<marketplace>` 投影）。
+    #[test]
+    fn snapshot_filters_local_only_intent_ids_326() {
+        let tmp = TempDir::new().unwrap();
+        let env = xdg_env(&tmp);
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        write(
+            &installed_plugins_intent_path(Some(&home), Some(&env)),
+            r#"{"version":1,"installedPlugins":["local-only","alpha@mp"]}"#,
+        );
+        let snap = resolve_snapshot(SnapshotArgs {
+            cwd: Some(tmp.path()),
+            env: Some(&env),
+            home: Some(&home),
+            managed_mcp_path: Some(&no_managed(&tmp)),
+            ..Default::default()
+        });
+        let ids: Vec<&str> = snap
+            .plugins
+            .installed
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["alpha@mp"],
+            "local-only id must be filtered from projection"
+        );
+        assert!(
+            !snap
+                .provenance
+                .contains_key(&EntityKey::Plugin("local-only".to_string())),
+            "local-only provenance must not leak"
+        );
+        assert!(
+            snap.diagnostics.is_empty(),
+            "valid strict intent with local-only entry must not produce store diagnostics: {:?}",
+            snap.diagnostics
+        );
     }
 }

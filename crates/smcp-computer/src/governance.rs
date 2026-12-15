@@ -36,17 +36,14 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::settings::config::snapshot::{resolve_snapshot, SnapshotArgs};
+use crate::settings::config::snapshot::{resolve_snapshot_with_stores, SnapshotArgs};
 use crate::settings::redaction::{
     known_git_source_for_display, redact_git_urls_in_text, sanitize_settings_reason,
     untrusted_name_for_display,
 };
 use crate::settings::schema::is_valid_marketplace_name;
 use crate::settings::scope::EnvMap;
-use crate::settings::store::{
-    load_installed_plugins_intent_strict, load_installed_plugins_strict_gc,
-    load_known_marketplaces_strict,
-};
+use crate::settings::store::load_installed_plugins_strict_gc;
 use crate::skills::frontmatter::parse_skill_frontmatter;
 use crate::skills::manifest::{
     check_strict_conflict, entry_is_strict, enumerate_bundled_server_files_checked,
@@ -405,7 +402,8 @@ pub(crate) fn resolve_governance_snapshot(
     } = args;
 
     // --- 复用统一 config 快照（marketplace/plugin/enablement + winning scope）---
-    let cfg = resolve_snapshot(SnapshotArgs {
+    // #326 十一轮 🟡7：单次 strict 读取 known/intent，account/错误同源复用于投影与诊断（不双读文件）。
+    let (cfg, snapshot_stores) = resolve_snapshot_with_stores(SnapshotArgs {
         cwd,
         env,
         home,
@@ -429,21 +427,18 @@ pub(crate) fn resolve_governance_snapshot(
     let blocked: BTreeSet<&str> = cfg.marketplace.blocked.iter().map(String::as_str).collect();
     let strict = cfg.marketplace.strict.unwrap_or(false);
 
-    // --- 富字段直读 store（#326 十轮 🟡6：strict 只读，损坏不触发 loose `.corrupt-*` 改名/备份）---
+    // --- 富字段直读 store（#326 十轮/十一轮 🟡6/🟡7：strict 只读，损坏不触发 loose `.corrupt-*`
+    //     改名/备份；known/intent 复用 snapshot 同一次读取的 account/错误，ledger 单次 strict 读取）---
     let mut snapshot_diagnostics: Vec<GovernanceDiagnostic> = Vec::new();
-    let mk_account = match load_known_marketplaces_strict(home, env) {
-        Ok(file) => file.account,
-        Err(e) => {
-            snapshot_diagnostics.push(GovernanceDiagnostic::new(
-                "governance_state_read_failed",
-                format!(
-                    "known_marketplaces.json strict read failed (degraded): {}",
-                    sanitize_settings_reason(&e.to_string())
-                ),
-            ));
-            Default::default()
-        }
-    };
+    if let Some(err) = &snapshot_stores.known_error {
+        snapshot_diagnostics.push(GovernanceDiagnostic::new(
+            "governance_state_read_failed",
+            format!(
+                "known_marketplaces.json strict read failed (degraded): {}",
+                sanitize_settings_reason(err)
+            ),
+        ));
+    }
     let ledger_account = match load_installed_plugins_strict_gc(home, env) {
         Ok(file) => file.account,
         Err(e) => {
@@ -457,12 +452,12 @@ pub(crate) fn resolve_governance_snapshot(
             Default::default()
         }
     };
-    if let Err(e) = load_installed_plugins_intent_strict(home, env) {
+    if let Some(err) = &snapshot_stores.intent_error {
         snapshot_diagnostics.push(GovernanceDiagnostic::new(
             "governance_state_read_failed",
             format!(
                 "installed_plugins_intent.json strict read failed (degraded): {}",
-                sanitize_settings_reason(&e.to_string())
+                sanitize_settings_reason(err)
             ),
         ));
     }
@@ -473,7 +468,7 @@ pub(crate) fn resolve_governance_snapshot(
 
     // --- marketplaces（按 name 排序，确定性）---
     let mut mk_entries: Vec<(&String, &crate::settings::KnownMarketplaceEntry)> =
-        mk_account.marketplaces.iter().collect();
+        snapshot_stores.known.marketplaces.iter().collect();
     mk_entries.sort_by(|a, b| a.0.cmp(b.0));
 
     let mut marketplaces: Vec<MarketplaceSnapshot> = Vec::with_capacity(mk_entries.len());
@@ -2044,6 +2039,18 @@ mod tests {
                     .iter()
                     .any(|d| d.code == "missing_ledger_record"));
             }
+            if case == "known" {
+                assert!(
+                    snap.marketplaces.is_empty(),
+                    "corrupt known projection must be empty in same snapshot as diagnostic"
+                );
+            }
+            if case == "intent" {
+                assert!(
+                    snap.plugins.iter().all(|p| !p.installed),
+                    "corrupt intent projection must contain no installed item in same snapshot as diagnostic"
+                );
+            }
             let names: Vec<String> = std::fs::read_dir(&home)
                 .unwrap()
                 .filter_map(Result::ok)
@@ -2056,5 +2063,49 @@ mod tests {
                 "{case}: no backup/lock files: {names:?}"
             );
         }
+    }
+
+    /// #326 十一轮 🟡3/🟡7：治理快照不得输出 local-only（no-`@`）幽灵 plugin；投影与诊断来自同一次
+    /// strict 读取（合法 local-only intent 不产 store 诊断、不产 ghost plugin；合法 alpha@mp 仍投影）。
+    #[test]
+    fn governance_snapshot_filters_local_only_intent_ids_326() {
+        let td = TempDir::new().unwrap();
+        let env = xdg_env(&td);
+        let home = td.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("installed_plugins_intent.json"),
+            r#"{"version":1,"installedPlugins":["local-only","alpha@mp"]}"#,
+        )
+        .unwrap();
+        let snap = resolve_governance_snapshot(
+            GovernanceArgs {
+                cwd: Some(td.path()),
+                env: Some(&env),
+                home: Some(&home),
+                managed_mcp_path: Some(&no_managed(&td)),
+                ..Default::default()
+            },
+            &GovernanceRuntimeOverlay::default(),
+        );
+        assert!(
+            snap.plugins
+                .iter()
+                .all(|p| p.id != "local-only" && !p.marketplace.is_empty()),
+            "local-only ghost plugin leaked: {:?}",
+            snap.plugins
+        );
+        assert!(
+            snap.plugins
+                .iter()
+                .any(|p| p.id == "alpha@mp" && p.marketplace == "mp"),
+            "valid plugin projection missing: {:?}",
+            snap.plugins
+        );
+        assert!(
+            snap.diagnostics.is_empty(),
+            "valid strict intent with local-only entry must not create snapshot diagnostics: {:?}",
+            snap.diagnostics
+        );
     }
 }

@@ -2227,6 +2227,18 @@ impl<S: Session> Computer<S> {
         hooks: Option<&dyn McpInstallHooks>,
         declared: Option<&serde_json::Map<String, serde_json::Value>>,
     ) -> GovernanceRecoveryReport {
+        self.reconcile_governance_with_mode(hooks, declared, false)
+            .await
+    }
+
+    /// [`reconcile_governance`](Self::reconcile_governance) 内部模式（#326 十一轮 🟡2）：
+    /// `offline_no_clone=true` 时 recovery 缺 clone 不触网/不写盘（boot preflight 失败只读恢复路径）。
+    async fn reconcile_governance_with_mode(
+        &self,
+        hooks: Option<&dyn McpInstallHooks>,
+        declared: Option<&serde_json::Map<String, serde_json::Value>>,
+        offline_no_clone: bool,
+    ) -> GovernanceRecoveryReport {
         let home = self.skill_home();
         // #121 A：以**本实例** User env 解析 settings / 账本，绝不混入宿主 ambient（守 boot 重启的归属一致）。
         let env = self.config_env();
@@ -2290,8 +2302,12 @@ impl<S: Session> Computer<S> {
             // #275：上一轮 add/refresh 的冲突记录先取出，本轮 recovery 后逐条复核——仅当 kept source 仍是
             // 该 name 的 owner 且被拒 marketplace 仍 known 才保留（只丢弃可证明已不存在的记录）。
             let prior = reg.drain_source_conflicts();
-            let report = crate::settings::recovery::recover_marketplace_skills(
-                &mut reg, &home, env, declared,
+            let report = crate::settings::recovery::recover_marketplace_skills_with_mode(
+                &mut reg,
+                &home,
+                env,
+                declared,
+                offline_no_clone,
             )
             .await;
             let known = match crate::settings::store::load_known_marketplaces_strict(
@@ -3368,15 +3384,16 @@ impl<S: Session> Computer<S> {
                     "governance boot: discarded legacy 'bundledMcpServers' ledger fields (#139); rebuilding from intent"
                 );
             }
-            self.reconcile_governance(None, None).await
+            self.reconcile_governance_with_mode(None, None, false).await
         } else if preflight_failed && intent_exists {
-            // #326 十轮 🟡3：preflight 失败只阻断迁移/legacy cleanup 自身写入；intent 已存在时仍运行
-            // fail-closed 只读 recovery/reconcile（如 valid intent + corrupt ledger 仍可恢复 skills，
-            // 同时 report.store_read_failures 产出 GovernanceStateReadFailed 诊断；损坏文件零写）。
+            // #326 十轮/十一轮 🟡3/🟡2：preflight 失败只阻断迁移/legacy cleanup 自身写入；intent 已存在时仍运行
+            // fail-closed 只读 recovery/reconcile（如 valid intent + corrupt ledger 仍可恢复既有 clone skills，
+            // 同时 report.store_read_failures 产出 GovernanceStateReadFailed 诊断；损坏文件零写）。缺 clone
+            // 时 offline_no_clone 直接记 failed_marketplace，绝不触网 clone/新建目录/写盘。
             warn!(
-                "governance boot: strict preflight failed; skipping legacy cleanup/migration writes but running fail-closed read-only recovery/reconcile"
+                "governance boot: strict preflight failed; skipping legacy cleanup/migration writes but running fail-closed offline read-only recovery/reconcile"
             );
-            self.reconcile_governance(None, None).await
+            self.reconcile_governance_with_mode(None, None, true).await
         } else {
             // #326 五/六轮：迁移失败（如损坏/不可写 legacy 账本）或已存在 intent 内容损坏且 preflight 失败
             // 无 intent 可恢复时不得继续 loose 读账本（legacy cleanup / recovery 会改名备份或写空 intent，
@@ -15655,6 +15672,119 @@ mod tests {
                 .message
                 .contains("installed_plugins.json"),
             "{:?}",
+            snap.diagnostics
+        );
+        computer.shutdown().await.unwrap();
+    }
+
+    /// #326 十一轮 🟡2：preflight 失败只读 recovery 缺 clone 时不得触网 clone/新建目录/写盘：
+    /// corrupt ledger + valid intent/known + missing catalog → 不创建 marketplace/acme，仍记诊断。
+    #[tokio::test]
+    async fn boot_up_preflight_corrupt_ledger_missing_clone_offline_no_clone_326() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("skill-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env: EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            tmp.path().join("env-xdg").to_string_lossy().into_owned(),
+        ))
+        .collect();
+        let url = build_marketplace_repo95(&tmp.path().join("repo"));
+        crate::settings::store::update_known_marketplaces(
+            {
+                let url = url.clone();
+                move |file| {
+                    file.account.marketplaces.insert(
+                        "acme".to_string(),
+                        crate::settings::KnownMarketplaceEntry {
+                            manifest_name_baseline: Some("acme".to_string()),
+                            source: serde_json::json!({"type": "git", "url": url}),
+                            extra: serde_json::Map::new(),
+                        },
+                    );
+                }
+            },
+            Some(&home),
+            Some(&env),
+        )
+        .unwrap();
+        let intent = crate::settings::store::installed_plugins_intent_path(Some(&home), Some(&env));
+        std::fs::write(
+            &intent,
+            r#"{"version":1,"installedPlugins":["audit@acme"]}"#,
+        )
+        .unwrap();
+        seed_user_settings_126(
+            &env,
+            serde_json::json!({ "enabledPlugins": { "audit@acme": true } }),
+        );
+        let ledger = crate::settings::store::installed_plugins_path(Some(&home), Some(&env));
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&ledger, corrupt).unwrap();
+        let entries_before: Vec<String> = std::fs::read_dir(&home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+
+        let computer = Computer::new(
+            "c326boot-offline-recovery",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_blob_cache_root(tmp.path().join("blob"))
+        .with_config_dir(tmp.path().join("config"))
+        .with_config_env(env);
+        computer.boot_up().await.unwrap();
+
+        assert!(
+            !home.join("marketplace/acme").exists(),
+            "offline recovery must not clone missing catalog"
+        );
+        assert!(
+            !home.join("marketplace").exists()
+                || std::fs::read_dir(home.join("marketplace"))
+                    .unwrap()
+                    .next()
+                    .is_none(),
+            "offline recovery must not create any marketplace tree/staging dir"
+        );
+        assert_eq!(
+            std::fs::read(&ledger).unwrap(),
+            corrupt,
+            "corrupt ledger left byte-identical"
+        );
+        let mut entries_after: Vec<String> = std::fs::read_dir(&home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        entries_after.sort();
+        let mut entries_before = entries_before;
+        entries_before.sort();
+        assert_eq!(
+            entries_after, entries_before,
+            "no new directories/files on offline recovery"
+        );
+        let snap = computer.status().await;
+        assert_eq!(snap.lifecycle, LifecycleState::Degraded);
+        assert!(
+            snap.diagnostics.iter().any(|d| {
+                d.code == DiagnosticCode::GovernanceStateReadFailed
+                    && d.operation == DiagnosticOperation::ReadGovernanceState
+            }),
+            "{:?}",
+            snap.diagnostics
+        );
+        assert!(
+            snap.diagnostics
+                .iter()
+                .any(|d| d.target == DiagnosticTarget::Marketplace("acme".into())),
+            "missing clone should be reported failed marketplace: {:?}",
             snap.diagnostics
         );
         computer.shutdown().await.unwrap();

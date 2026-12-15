@@ -735,10 +735,10 @@ pub fn load_installed_plugins_intent(
 
 /// 严格只读加载 `known_marketplaces.json`：缺失 → 空；损坏 → Err（**不**改名备份）。
 ///
-/// #326 十轮：生产只读路径统一 strict——strict preflight、迁移预检、recovery/reconcile、
+/// #326 十/十一轮：生产只读路径统一 strict——strict preflight、迁移/迁移 resume 预检、recovery/reconcile、
 /// `resolve_snapshot`/`resolve_governance_snapshot` 以及 CLI/REPL 展示读取；损坏时零写入并降级+诊断。
 /// 公共 [`load_known_marketplaces`] 仅保留为旧外部消费者兼容 API（容错 + 损坏备份降级），生产路径
-/// 不应再调用它。
+/// 不应再调用它（`marketplace_migration` resume 的 manual/synthesized helper 也已 strict 化）。
 pub(crate) fn load_known_marketplaces_strict(
     home: Option<&Path>,
     env: Option<&EnvMap>,
@@ -788,16 +788,56 @@ pub(crate) fn load_installed_plugins_intent_strict(
     }
 }
 
-/// 严格 preflight 三个治理状态文件（known / intent / ledger）：任一损坏 → Err，零写入、不触发 loose
-/// `.corrupt-*.bak` 改名。用于公开 add/refresh/remove/install/uninstall/enable/disable 入口。
+/// 三治理文件单个 strict 读失败（#326 十一轮 🟡4：preflight 聚合诊断用；file 为稳定文件名）。
+pub(crate) struct GovernanceStoreStrictReadError {
+    /// 数据文件名（如 `known_marketplaces.json`）。
+    pub(crate) file: &'static str,
+    /// strict 读错误。
+    pub(crate) error: SettingsStoreError,
+}
+
+/// 收集 known / intent / ledger 三文件**全部** strict 读错误（不首错短路；零写入、不触发 loose
+/// `.corrupt-*.bak` 改名）。
+pub(crate) fn governance_store_strict_read_errors(
+    home: Option<&Path>,
+    env: Option<&EnvMap>,
+) -> Vec<GovernanceStoreStrictReadError> {
+    let mut errors = Vec::new();
+    if let Err(error) = load_known_marketplaces_strict(home, env) {
+        errors.push(GovernanceStoreStrictReadError {
+            file: "known_marketplaces.json",
+            error,
+        });
+    }
+    if let Err(error) = load_installed_plugins_intent_strict(home, env) {
+        errors.push(GovernanceStoreStrictReadError {
+            file: "installed_plugins_intent.json",
+            error,
+        });
+    }
+    if let Err(error) = load_installed_plugins_strict_gc(home, env) {
+        errors.push(GovernanceStoreStrictReadError {
+            file: "installed_plugins.json",
+            error,
+        });
+    }
+    errors
+}
+
+/// 严格 preflight 三个治理状态文件（known / intent / ledger）：任一损坏 → Err（首个错误），零写入、
+/// 不触发 loose `.corrupt-*.bak` 改名。用于公开 add/refresh/remove/install/uninstall/enable/disable 入口；
+/// 需要聚合全部文件错误时用 [`governance_store_strict_read_errors`]。
 pub(crate) fn preflight_governance_stores_strict(
     home: Option<&Path>,
     env: Option<&EnvMap>,
 ) -> Result<(), SettingsStoreError> {
-    load_known_marketplaces_strict(home, env)?;
-    load_installed_plugins_intent_strict(home, env)?;
-    load_installed_plugins_strict_gc(home, env)?;
-    Ok(())
+    match governance_store_strict_read_errors(home, env)
+        .into_iter()
+        .next()
+    {
+        Some(first) => Err(first.error),
+        None => Ok(()),
+    }
 }
 
 /// 严格版 intent RMW（必提交）：损坏状态 fail-closed、不改名备份。

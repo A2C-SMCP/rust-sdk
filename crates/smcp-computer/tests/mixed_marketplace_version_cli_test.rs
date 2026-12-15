@@ -1190,6 +1190,58 @@ fn cli_skill_list_corrupt_known_and_intent_single_preflight_diagnostic_326() {
     }
 }
 
+/// #326 十一轮 🟡4：三治理文件同时损坏时 preflight 不首错短路——输出一条聚合诊断列出全部文件名，
+/// 不重复 loader 告警，损坏文件字节不变、无备份/锁。
+#[test]
+fn cli_skill_list_multi_corrupt_preflight_single_aggregated_diagnostic_326() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let skill_home = home.join("skill-home");
+    fs::create_dir_all(&skill_home).unwrap();
+    let files = [
+        "known_marketplaces.json",
+        "installed_plugins_intent.json",
+        "installed_plugins.json",
+    ];
+    let corrupt = b"{ definitely not valid json";
+    for name in files {
+        fs::write(skill_home.join(name), corrupt).unwrap();
+    }
+    let out = run_binary(home, &skill_home, &["skill", "list", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("strict read failed"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "multi-file corrupt must aggregate into exactly one strict read diagnostic: {stderr}"
+    );
+    for name in files {
+        assert!(
+            lines[0].contains(name),
+            "aggregated diagnostic must list {name}: {stderr}"
+        );
+        assert_eq!(fs::read(skill_home.join(name)).unwrap(), corrupt);
+    }
+    assert!(
+        !stderr.contains("migration failed") && !stderr.contains("迁移失败"),
+        "preflight failure must not be worded as migration failure: {stderr}"
+    );
+    let names: Vec<String> = fs::read_dir(&skill_home)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 3, "zero writes/no backups/locks: {names:?}");
+    assert!(
+        names.iter().all(|n| files.contains(&n.as_str())),
+        "{names:?}"
+    );
+}
+
 #[test]
 fn cli_plugin_install_missing_catalog_baseline_rename_rejects_zero_write_326() {
     let dir = tempdir().unwrap();

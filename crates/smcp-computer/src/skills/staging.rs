@@ -1028,6 +1028,15 @@ pub(crate) async fn git_remote_origin(
         );
         return None;
     }
+    git_remote_origin_at_verified_root(clone_dir, timeout, env).await
+}
+
+/// 读取已验证为 git 仓库根的目录 origin（不再重复 `rev-parse --show-toplevel`）。
+async fn git_remote_origin_at_verified_root(
+    clone_dir: &Path,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Option<String> {
     let dir = clone_dir.to_string_lossy().into_owned();
     run_git(&["-C", &dir, "remote", "get-url", "origin"], timeout, env)
         .await
@@ -2625,9 +2634,10 @@ pub(crate) fn validate_marketplace_manifest_for_offline_reuse(
     apply_manifest_policy(registered, baseline, &load).map_err(|ce| ce.error)
 }
 
-/// 统一离线复用校验（#326 六轮/十轮）：清单/baseline 校验 + 共享 existing-clone 身份校验
+/// 统一离线复用校验（#326 六轮/十轮/十一轮）：清单/baseline 校验 + 共享 existing-clone 身份校验
 /// （路径 + git 仓库根 + origin 同源 + gitfile 策略：非破坏性复用允许合法 worktree gitfile，拒绝 `.git` symlink）。
 ///
+/// 身份校验单次探测 git 根 + origin（避免重复 root 探针）；离线非 git 目录映射 `WorkDirIo`。
 /// reconciler / materialize_plugin(离线账本重建) / staging helper / ensure 共用，避免「phase1 复用校验通过但
 /// phase1.5/2 因非 git catalog 或异源仓半恢复」的口径漂移。失败 fail-closed，零读写。
 pub(crate) async fn validate_marketplace_clone_offline_reuse(
@@ -2641,23 +2651,62 @@ pub(crate) async fn validate_marketplace_clone_offline_reuse(
 ) -> Result<PolicyDecision, MarketplaceStageError> {
     let decision =
         validate_marketplace_manifest_for_offline_reuse(registered, baseline, clone_dir, home)?;
-    if !is_git_repo_root(clone_dir, timeout, env).await {
+    match inspect_existing_git_clone_target(clone_dir, registered, source, timeout, env, true)
+        .await?
+    {
+        ExistingCloneProbe::Managed => Ok(decision),
+        ExistingCloneProbe::Missing | ExistingCloneProbe::NotGit { .. } => {
+            tracing::error!(
+                marketplace = %untrusted_name_for_display(registered),
+                "offline marketplace clone is not a git repository root; refusing reuse"
+            );
+            Err(MarketplaceStageError::WorkDirIo {
+                marketplace: registered.to_string(),
+            })
+        }
+    }
+}
+
+/// 非破坏性复用探测（#326 十一轮 🟡5/🟢9）：区分可复用 / 不存在或空非 git 目录（可 fallback clone）/
+/// 终态拒绝。`ManifestNameChanged/Missing/Invalid/Unreadable`、`WorkDirIo`、`SwapTargetUnmanaged`
+/// 均作为终态错误直接上抛；仅缺失目录 / 空非 git 目录返回 `Ok(None)`。
+pub(crate) async fn probe_existing_clone_for_offline_reuse(
+    registered: &str,
+    baseline: Option<&str>,
+    source: &Value,
+    clone_dir: &Path,
+    home: &Path,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Result<Option<PolicyDecision>, MarketplaceStageError> {
+    if !dir_resolves_within(clone_dir, home) {
         tracing::error!(
             marketplace = %untrusted_name_for_display(registered),
-            "offline marketplace clone is not a git repository root; refusing reuse"
+            "add reuse probe: clone path escapes SKILL Home or is symlink; refusing"
         );
         return Err(MarketplaceStageError::WorkDirIo {
             marketplace: registered.to_string(),
         });
     }
-    if !validate_existing_git_clone_target(clone_dir, registered, source, timeout, env, true)
+    match inspect_existing_git_clone_target(clone_dir, registered, source, timeout, env, true)
         .await?
     {
-        return Err(MarketplaceStageError::WorkDirIo {
-            marketplace: registered.to_string(),
-        });
+        ExistingCloneProbe::Missing => return Ok(None),
+        ExistingCloneProbe::NotGit { non_empty: false } => return Ok(None),
+        ExistingCloneProbe::NotGit { non_empty: true } => {
+            tracing::error!(
+                marketplace = %untrusted_name_for_display(registered),
+                "add reuse probe: existing directory is not a git repository root and contains files; refusing (preserve user content)"
+            );
+            return Err(MarketplaceStageError::SwapTargetUnmanaged {
+                marketplace: registered.to_string(),
+            });
+        }
+        ExistingCloneProbe::Managed => {}
     }
-    Ok(decision)
+    let decision =
+        validate_marketplace_manifest_for_offline_reuse(registered, baseline, clone_dir, home)?;
+    Ok(Some(decision))
 }
 
 /// 统一 legacy manifest-name advisory 文案（含 `applied_baseline`；#326 六轮）。
@@ -3251,26 +3300,37 @@ impl CommittedMarketplace {
     }
 }
 
-/// 共享 existing-clone 身份校验（#326 十轮 🟡7/🟡8）：
-/// 路径元数据（symlink/非目录拒绝）+ `.git` 策略（symlink 拒绝；`allow_gitfile` 决定 worktree regular gitfile
-/// 是否允许）+ git 仓库根 + origin 同源。返回 `Ok(true)` = 健康托管 clone；`Ok(false)` = 缺失/空非 git 目录；
-/// 其它不合法 fail-closed（保留旧内容）。
+/// existing-clone 单次身份探测结果（#326 十一轮 🟡9：合并 root+origin 探测，避免重复 git 子进程）。
+enum ExistingCloneProbe {
+    /// 目录不存在（缺失）。
+    Missing,
+    /// 目录存在但不是 git 仓库根（附是否非空）。
+    NotGit { non_empty: bool },
+    /// 合法 git 仓库根且 origin 与请求 source 同源。
+    Managed,
+}
+
+/// 共享 existing-clone 身份校验（#326 十轮/十一轮）：路径元数据（symlink/非目录拒绝）+ `.git` 策略
+/// （symlink 拒绝；`allow_gitfile` 决定 worktree regular gitfile 是否允许）+ git 仓库根 + origin 同源。
+/// 单次调用只执行一次 git 根探测与一次 origin 读取。
 ///
 /// - `allow_gitfile=false`（swap / fetch 原地改写路径）：仅接受真实 `.git` 目录——regular gitfile（worktree）
 ///   可能指向受管边界外的 gitdir，swap 会令主仓 worktree 悬空、refresh 可能改写外部 gitdir。
 /// - `allow_gitfile=true`（非破坏性复用：add 幂等/复用、离线校验）：接受合法 worktree gitfile；只读/物化
 ///   不改写 git 元数据。
-async fn validate_existing_git_clone_target(
+async fn inspect_existing_git_clone_target(
     final_dir: &Path,
     name: &str,
     source: &Value,
     timeout: Duration,
     env: Option<&EnvMap>,
     allow_gitfile: bool,
-) -> Result<bool, MarketplaceStageError> {
+) -> Result<ExistingCloneProbe, MarketplaceStageError> {
     let meta = match std::fs::symlink_metadata(final_dir) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ExistingCloneProbe::Missing)
+        }
         Err(_) => {
             return Err(MarketplaceStageError::WorkDirIo {
                 marketplace: name.to_string(),
@@ -3299,19 +3359,10 @@ async fn validate_existing_git_clone_target(
         .map(|mut rd| rd.next().is_some())
         .unwrap_or(true);
     if !is_git_repo_root(final_dir, timeout, env).await {
-        if non_empty {
-            tracing::error!(
-                marketplace = name,
-                "existing directory is not a valid git repository root and contains files; refusing (preserve user content)"
-            );
-            return Err(MarketplaceStageError::SwapTargetUnmanaged {
-                marketplace: name.to_string(),
-            });
-        }
-        return Ok(false);
+        return Ok(ExistingCloneProbe::NotGit { non_empty });
     }
     let requested = marketplace_clone_url(source).ok();
-    let Some(origin) = git_remote_origin(final_dir, timeout, env).await else {
+    let Some(origin) = git_remote_origin_at_verified_root(final_dir, timeout, env).await else {
         tracing::error!(
             marketplace = name,
             "existing clone git repository has no readable origin; refusing (preserve user content)"
@@ -3334,7 +3385,33 @@ async fn validate_existing_git_clone_target(
             marketplace: name.to_string(),
         });
     }
-    Ok(true)
+    Ok(ExistingCloneProbe::Managed)
+}
+
+async fn validate_existing_git_clone_target(
+    final_dir: &Path,
+    name: &str,
+    source: &Value,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+    allow_gitfile: bool,
+) -> Result<bool, MarketplaceStageError> {
+    match inspect_existing_git_clone_target(final_dir, name, source, timeout, env, allow_gitfile)
+        .await?
+    {
+        ExistingCloneProbe::Missing => Ok(false),
+        ExistingCloneProbe::NotGit { non_empty: false } => Ok(false),
+        ExistingCloneProbe::NotGit { non_empty: true } => {
+            tracing::error!(
+                marketplace = name,
+                "existing directory is not a valid git repository root and contains files; refusing (preserve user content)"
+            );
+            Err(MarketplaceStageError::SwapTargetUnmanaged {
+                marketplace: name.to_string(),
+            })
+        }
+        ExistingCloneProbe::Managed => Ok(true),
+    }
 }
 
 /// 校验既有 swap 目标：不存在/空非 git 目录 → `Ok(false)`（可自愈替换）；有效 git 仓库根且 origin 与
