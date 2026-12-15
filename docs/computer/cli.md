@@ -557,15 +557,19 @@ marketplace migrate --rollback <timestamp>            # 按备份回滚
   损坏且 intent 有已装项时该项为 `Degraded`）。strict intent loader 容忍迁移保留的 local-only（no-`@`）id，
   快照/治理投影按旧 loose 口径过滤，只输出合法 `<plugin>@<marketplace>`（不产生 ghost plugin/`marketplace:""`）。
 - 运行期 settings policy seam（#324）：`Computer::with_policy_settings(map)` 构造期注入实例 policy 视图（测试/宿主
-  可信输入；注入后替代 ambient OS/remote policy，空 map = 显式无 policy；未注入保持按实例 env 现解析；仅覆盖
-  settings 五层中的 policy 层，policy-scope `managed-mcp.json` 仍由 `resolve_mcp_config` 的平台路径/
-  `managed_mcp_path` 解析）。实例 config 快照（`instance_config_context`）、governance/ownership、
-  `landingRoot`/`readRoots`/`path_access_policy`、reconcile/pending 与 marketplace 引用守卫共用同一
-  `effective_policy_settings` 来源；`landingRoot`/`readRoots`/instance settings/引用守卫共用
+  可信输入；注入后**完整替代** ambient OS/MDM/remote policy——非空 partial map 也不与 ambient 合并，未列出的
+  ambient 规则全部失效；空 map = 显式无 policy；未注入保持按实例 env 现解析；只覆盖 settings 五层中的 policy
+  层）。policy-scope `managed-mcp.json`（MCP 定义层）由独立 `Computer::with_managed_mcp_path(path)` 覆盖
+  （未注入时仍由 `resolve_mcp_config` 平台路径解析）。实例 config 快照（`instance_config_context`）、
+  governance/ownership、`landingRoot`/`readRoots`/`path_access_policy`、reconcile/pending 与 marketplace 引用守卫
+  共用同一 `effective_policy_settings` 来源；`landingRoot`/`readRoots`/instance settings/引用守卫共用
   `resolve_settings_with_policy` 五层配方，config 快照经 `ConfigContext`/`load_config` 传入同一 policy 视图
   （不再各自拼装 `resolve_policy_settings + resolve_settings`）；`reconcile_governance(declared=Some)` 的受信层
-  覆盖包含 flag `enabledPlugins` 与 policy 整层（安全层名单/`extraKnownMarketplaces`），policy-blind caller
-  不能绕过安全层；per-call `AddMarketplaceParams.policy_settings` 仍被实例视图覆盖（宿主不得用不可信输入绕过守卫）。
+  覆盖为**高优先级替换语义**（对象深合并、数组整体替换不做并集）：flag 覆盖 `enabledPlugins` /
+  `extraKnownMarketplaces` / `disabledMcpjsonServers` / `enabledMcpjsonServers` / `enableAllProjectMcpServers`，
+  policy 整层覆盖（含 `allowedMcpServers`/`deniedMcpServers` 等安全层名单原样取代 caller 旧名单），
+  flag/policy-blind caller 不能绕过安全层；per-call `AddMarketplaceParams.policy_settings` 仍被实例视图覆盖
+  （宿主不得用不可信输入绕过守卫）。
 - 公开 `marketplace add/refresh/remove` 与 `plugin install/enable/disable/uninstall`（含原生 lifecycle / Computer
   路径）入口先做 known/intent/ledger 三文件 strict preflight，内部 RMW 使用 strict 写变体并记录器 strict 化：
   任一损坏 fail-closed、零写入、字节不变、无 `.corrupt-*` 备份；`marketplace refresh` 返回 `Failed` +

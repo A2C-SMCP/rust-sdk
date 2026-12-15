@@ -372,17 +372,25 @@ pub fn resolve_policy_settings(
 
 /// 统一 effective policy 视图：实例/宿主注入优先（`Some`），否则按 `env` 现解析（`None`）。
 ///
-/// 注入地图是构造期受信接缝（测试 hermetic / 宿主显式策略集成）：`Some(空 map)` 语义为**显式无
-/// policy**（不再读 ambient OS/remote policy）；`None` 保持既有 ambient 解析。所有运行期解析点
-/// （settings 五层合并、config 快照、governance/ownership、landingRoot/readRoots）必须经本函数或
-/// [`resolve_settings_with_policy`]，避免同一实例出现两套 policy 层。
+/// 注入地图是构造期受信接缝（测试 hermetic / 宿主显式策略集成）：`Some(map)` 是**完整替代**（无论
+/// 空/非空都不再读 ambient OS/remote policy，未列出的 ambient 规则全部失效）；`None` 保持既有 ambient
+/// 解析。所有运行期解析点（settings 五层合并、config 快照、governance/ownership、landingRoot/readRoots）
+/// 必须经本函数或 [`resolve_settings_with_policy`]，避免同一实例出现两套 policy 层。
 pub(crate) fn effective_policy_settings<'a>(
     env: Option<&EnvMap>,
     injected: Option<&'a Map<String, Value>>,
 ) -> Cow<'a, Map<String, Value>> {
+    effective_policy_settings_with(injected, || resolve_policy_settings(env, None, None))
+}
+
+/// [`effective_policy_settings`] 的可测核心：ambient 解析由调用方注入（测试可验证 `Some` 不调用它）。
+pub(crate) fn effective_policy_settings_with<'a>(
+    injected: Option<&'a Map<String, Value>>,
+    resolve_ambient: impl FnOnce() -> Map<String, Value>,
+) -> Cow<'a, Map<String, Value>> {
     match injected {
         Some(policy) => Cow::Borrowed(policy),
-        None => Cow::Owned(resolve_policy_settings(env, None, None)),
+        None => Cow::Owned(resolve_ambient()),
     }
 }
 
@@ -684,5 +692,43 @@ mod tests {
         let resolved_empty =
             resolve_settings_with_policy(Some(&wd), Some(&env), None, Some(&empty));
         assert!(!resolved_empty.settings.contains_key("allowedMcpServers"));
+    }
+
+    /// #324 复审：非空 ambient policy 下 `Some(empty)` / 非空 partial 注入都是完整替代
+    /// （不调用 ambient resolver、不保留未列出的 ambient 规则）。
+    #[test]
+    fn effective_policy_settings_replaces_non_empty_ambient_completely_324() {
+        let ambient: Map<String, Value> =
+            json!({"allowedMcpServers": ["ambient"], "deniedMcpServers": ["bid"], "strictKnownMarketplaces": true})
+                .as_object()
+                .unwrap()
+                .clone();
+        let partial: Map<String, Value> = json!({"enabledPlugins": {"audit@acme": true}})
+            .as_object()
+            .unwrap()
+            .clone();
+
+        // Some(partial)：不得调用 ambient resolver，结果精确等于注入 map。
+        let with_partial = effective_policy_settings_with(Some(&partial), || {
+            panic!("Some(injected) must not resolve non-empty ambient policy")
+        });
+        assert!(matches!(with_partial, Cow::Borrowed(_)));
+        assert_eq!(with_partial.as_ref(), &partial);
+        assert!(!with_partial.contains_key("deniedMcpServers"));
+        assert!(!with_partial.contains_key("allowedMcpServers"));
+
+        // Some(empty)：即使 ambient 非空也必须完整丢弃（行为级隔离）。
+        let empty = Map::new();
+        let with_empty = effective_policy_settings_with(Some(&empty), || ambient.clone());
+        assert!(matches!(with_empty, Cow::Borrowed(_)));
+        assert!(
+            with_empty.is_empty(),
+            "Some(empty) must fully replace non-empty ambient policy: {:?}",
+            with_empty
+        );
+
+        // None：保持 ambient 解析（对照）。
+        let ambient_only = effective_policy_settings_with(None, || ambient.clone());
+        assert_eq!(ambient_only.as_ref(), &ambient);
     }
 }
