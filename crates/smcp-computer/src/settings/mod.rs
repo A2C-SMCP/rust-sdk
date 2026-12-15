@@ -8,20 +8,26 @@
 * 描述: Computer 治理层 settings 模块（意图层 settings.json 结构与字段级容错校验）
 *       Computer governance-layer settings module (intent-layer settings.json schema & validation)
 *
-* ## 写路径约定（#253 / #292）
+* ## 写路径约定（#253 / #292 / #323）
 *
-* 除显式例外——`config::validate::migrate_config`（有意有损规范化）、`config::crud::save_config`
-* （整文档 import/duplicate/整体写）与 `settings edit`（外部编辑器直接写文件）——所有 settings 文件写入
-* 均走 strict raw RMW：只改目标键、保留其余字段、corrupt 或目标容器畸形 fail-closed（拒绝写盘、原文件
-* 逐字节不变）。两条落点：`raw_write::update_raw_settings`（点写）与 `config::executor`（实体级写计划，
-* 自带持锁 RMW + 批前目标容器校验，#292）。
+* **strict raw RMW 两条落点**（只改目标键、保留其余字段含未知键/被校验过滤字段/非法兄弟条目；corrupt 或
+* 目标容器畸形 fail-closed，原文件逐字节不变）：`raw_write::update_raw_settings`（点写）与
+* `config::executor`（实体级写计划，自带持锁 RMW + 批前目标容器校验，#292）。显式例外：`settings edit`
+* （外部编辑器直接写文件）。
 *
-* **A+（2026-11-03 用户拍板）**：project scope 的 `readRoots` 写入期**保留 + WARN**，读面
-* trusted-scope-only 拒绝保持不动；不做任何主动删除。`config::executor` 自 #292 起同口径：显式
-* Set/Delete 命中该键 → 不写新值、保留旧键 + WARN。
+* **整文档写**：`config::crud::save_config` 为整体替换语义（incoming 覆盖其余键），仅 project `readRoots`
+* 按目标旧树权威保留/回填（#323）；旧树损坏 fail-closed 零写。
 *
-* **例外（行为不变）**：`save_config`（含 import/duplicate）与 `export_config` 仍按整文档边界剔除
-* project `readRoots`（分享物隐私边界）；`migrate_config` 经规范化 + `save_config` 有损处理。
+* **A+（2026-11-03 用户拍板；#323 补齐整文档面）**：project scope 的 `readRoots` 写入期**保留 + WARN**，
+* 读面 trusted-scope-only 拒绝保持不动；不做任何主动删除。
+*   - `config::executor`（#292 起）：显式 Set/Delete 命中该键 → 不写新值、保留旧键 + WARN。
+*   - `config::crud::save_config`（#323 起，含 import/duplicate）：目标旧树权威——旧树有则保留/回填旧值
+*     （incoming 值被忽略），旧树无则不写；损坏目标 fail-closed 零写；**有 `readRoots` 参与（保留/忽略）时
+*     发 WARN，两侧都无则静默**。
+*   - `config::portability::export_config`（#323 起）：保留原值随导出返回 + 导出专属 WARN（明确已在导出物
+*     中、可能含本地绝对路径，按敏感物处理）。
+*   - 唯一剩余例外：`migrate_config` 经规范化 + `save_config_lossy` 仍剔除 project `readRoots`
+*     （有意有损，保住幂等契约）；实际剔除时补发 dropped WARN，不静默。
 */
 
 pub mod config;
