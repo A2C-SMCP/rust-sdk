@@ -3293,18 +3293,6 @@ pub(crate) async fn validate_existing_swap_target(
     }
     let requested = marketplace_clone_url(source).ok();
     let Some(origin) = git_remote_origin(final_dir, timeout, env).await else {
-        // #325 fetch-failure 回退测试会移除 origin；仅当仓库根的 marketplace 清单身份与请求名一致时
-        // 视为可自愈的托管 catalog（仍不会替换无关用户 git 仓）；否则 fail-closed。
-        let manifest_matches_name = read_marketplace_manifest(final_dir).ok().is_some_and(
-            |manifest| matches!(manifest_name_check(&manifest), ManifestName::Name(n) if n == name),
-        );
-        if manifest_matches_name {
-            tracing::warn!(
-                marketplace = name,
-                "swap target git repository has no readable origin; manifest identity matches registered name; allowing staged refresh"
-            );
-            return Ok(true);
-        }
         tracing::error!(
             marketplace = name,
             "swap target git repository has no readable origin; refusing swap (preserve user content)"
