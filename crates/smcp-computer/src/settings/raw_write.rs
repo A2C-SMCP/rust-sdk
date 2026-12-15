@@ -8,8 +8,9 @@
 //! 写入语义：
 //! - 锁内 read → mutate → compare → write；`mutate` 返回 Err ⇒ 零写盘。
 //! - `changed` / `wrote` = mutate 后与原始语义内容不同（无变化不写盘、不扰 mtime）。
-//! - **A+（2026-11-03 用户拍板）**：project scope 的 `readRoots` **保留原键 + WARN**，不做任何
-//!   写入期剔除；读面 `trusted-scope-only` 拒绝保持不动。主动删除用户数据与 raw 保真目标相反。
+//! - **A+（2026-11-03 用户拍板；#323 补齐整文档面）**：project scope 的 `readRoots` **保留原键 + WARN**，
+//!   不做任何写入期剔除；读面 `trusted-scope-only` 拒绝保持不动。主动删除用户数据与 raw 保真目标相反。
+//!   #323 起整文档 `save_config`/`export_config` 复用本模块 WARN helper；仅 `migrate_config` 有损剔除。
 //! - 容器 guard（[`ensure_object_container`] / [`ensure_array_container`]）与 WARN 通道亦被
 //!   `config::executor` 复用（#292）：executor 的批前目标容器校验、project `readRoots` 保留告警
 //!   与本模块同一语义。

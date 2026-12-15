@@ -273,6 +273,58 @@ fn export_redacts_plaintext_secret_keeps_input_ref_and_drops_local_then_import_r
     );
 }
 
+/// #323 A+：export 保留 project readRoots；import 到全新目标不落地；已有旧键目标保留旧值。
+#[test]
+fn export_preserves_project_read_roots_and_import_never_materializes_them() {
+    let src = TempDir::new().unwrap();
+    let scd = src.path().join("config");
+    seed(
+        &workdir_project_settings_path(&scd),
+        r#"{"readRoots":["/src/root"],"strictKnownMarketplaces":true}"#,
+    );
+    let exported = export_config(&scd).unwrap();
+    assert_eq!(
+        exported.settings.as_ref().unwrap().get("readRoots"),
+        Some(&json!(["/src/root"])),
+        "export 须保留 project readRoots"
+    );
+
+    // 全新目标：import 不物化外来 readRoots，但报告诊断。
+    let fresh = TempDir::new().unwrap();
+    let fcd = fresh.path().join("config");
+    let report = import_config(&fcd, &exported).unwrap();
+    assert!(!report.is_valid(), "project readRoots 须记诊断");
+    let saved = read_json(&workdir_project_settings_path(&fcd));
+    assert!(saved.get("readRoots").is_none(), "{saved}");
+
+    // 已有旧键的目标：保留旧值。
+    let dst = TempDir::new().unwrap();
+    let dcd = dst.path().join("config");
+    seed(
+        &workdir_project_settings_path(&dcd),
+        r#"{"readRoots":["/dst/root"]}"#,
+    );
+    import_config(&dcd, &exported).unwrap();
+    let saved_dst = read_json(&workdir_project_settings_path(&dcd));
+    assert_eq!(saved_dst["readRoots"], json!(["/dst/root"]));
+    assert_eq!(saved_dst["strictKnownMarketplaces"], json!(true));
+}
+
+/// #323：migrate 仍是有损例外（删除 project readRoots）且保持幂等（第二次 false）。
+#[test]
+fn migrate_config_with_project_read_roots_stays_lossy_and_idempotent() {
+    let td = TempDir::new().unwrap();
+    let cd = td.path().join("config");
+    seed(
+        &workdir_project_settings_path(&cd),
+        r#"{"readRoots":["/data"],"strictKnownMarketplaces":"not-a-bool"}"#,
+    );
+    assert!(migrate_config(&cd).unwrap());
+    let saved = read_json(&workdir_project_settings_path(&cd));
+    assert!(saved.get("readRoots").is_none(), "{saved}");
+    assert!(!migrate_config(&cd).unwrap(), "第二次必须 false（幂等）");
+}
+
 // ---------------------------------------------------------------------------
 // 5. disable≠remove（override 落 local、声明不动、不 bump config revision）
 // ---------------------------------------------------------------------------
