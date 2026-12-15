@@ -27,10 +27,13 @@ use std::collections::HashSet;
 use serde_json::{Map, Value};
 
 use super::super::mcp_config::{validate_input, validate_server};
+use super::super::raw_write::emit_project_read_roots_warning;
 use super::super::schema::{
     sanitize_settings_error_for_display, validate_settings, SettingsScope, SettingsValidationError,
+    FIELD_READ_ROOTS,
 };
-use super::crud::{load_project_config_doc, save_config, ConfigCrudError, ProjectConfigDoc};
+use super::super::scope::workdir_project_settings_path;
+use super::crud::{load_project_config_doc, save_config_lossy, ConfigCrudError, ProjectConfigDoc};
 use std::path::Path;
 
 // 逻辑文件名（`SettingsValidationError.source_path` 溯源用；validate 对内存 doc 作业、无真实路径）。
@@ -183,14 +186,28 @@ fn mcp_err(
 /// migrate 只返回 `bool`、**不逐条回报**被规范化掉的内容——调用方若需预览「将被清理什么」，请先跑
 /// [`validate_config`]（其错误集即 settings 层将被丢弃的条目 + mcp 层 schema 问题）。
 ///
-/// **#292 例外**：`migrate_config` 经规范化 + [`save_config`] 整体写落盘，
-/// project `readRoots` 仍会被剔除——这是 A+（保留 + WARN）的显式例外（有意有损规范化）；实体级
-/// `config::executor` 路径不剔除。
+/// **#323 例外**：`migrate_config` 经规范化 + `save_config_lossy` 整体写落盘，
+/// project `readRoots` 仍会被剔除——这是 A+（保留 + WARN）的**唯一剩余**显式例外；其余整文档路径
+/// （`save_config` / `export_config`）已保留。走 lossy 旁路是为了保住「第二次调用返回 false」的幂等契约
+/// （若回填旧 `readRoots`，规范化结果与盘上新树再次不同 → 永远返回 true）。
+/// 规范化阶段已剥离该键，故若原始 settings 含 project `readRoots` 且本次确实重写 settings，
+/// 由本函数补发 dropped WARN（tracing + cli stderr），不静默删除。
 pub fn migrate_config(config_dir: &Path) -> Result<bool, ConfigCrudError> {
+    migrate_config_with_emitter(config_dir, emit_project_read_roots_warning)
+}
+
+fn migrate_config_with_emitter(
+    config_dir: &Path,
+    emit_warning: impl Fn(&Path, &str),
+) -> Result<bool, ConfigCrudError> {
     let doc = load_project_config_doc(config_dir)?;
+    let lost_read_roots = doc
+        .settings
+        .as_ref()
+        .is_some_and(|settings| settings.contains_key(FIELD_READ_ROOTS));
     let normalized = normalize_doc(&doc);
 
-    // 只落「内容真变」的 slot：normalized_slot == original_slot → None（save_config 跳过，不触 mtime）。
+    // 只落「内容真变」的 slot：normalized_slot == original_slot → None（save_config_lossy 跳过，不触 mtime）。
     let write_doc = ProjectConfigDoc {
         settings: changed_slot(&doc.settings, normalized.settings),
         settings_local: changed_slot(&doc.settings_local, normalized.settings_local),
@@ -200,7 +217,17 @@ pub fn migrate_config(config_dir: &Path) -> Result<bool, ConfigCrudError> {
     if write_doc == ProjectConfigDoc::default() {
         return Ok(false); // 已规范 → 无写（幂等）。
     }
-    save_config(config_dir, &write_doc)?;
+    let rewrites_settings = write_doc.settings.is_some();
+    save_config_lossy(config_dir, &write_doc)?;
+    if lost_read_roots && rewrites_settings {
+        let path = workdir_project_settings_path(config_dir);
+        let message = format!(
+            "project scope readRoots dropped by migrate_config lossy normalization \
+             (trusted-scope-only); move it to settings.local.json or the user scope at {}",
+            path.display()
+        );
+        emit_warning(&path, &message);
+    }
     Ok(true)
 }
 
@@ -453,8 +480,8 @@ mod tests {
 
     #[test]
     fn migrate_drops_project_read_roots_as_documented_exception() {
-        // #292 例外（有意有损规范化）：project `readRoots` 随 migrate 的 cleaned 形剔除。
-        // 变异锁：normalize 若改回 passthrough（或 save_config 不再剔除），本测试即红。
+        // #323：migrate 仍是 A+ 的唯一有损例外（有意有损规范化）——project `readRoots` 随 cleaned 形剔除。
+        // 变异锁：若 migrate 误用普通 `save_config`（回填旧 readRoots），第二次 migrate 会再次判变 → 红。
         let fx = Fx::new();
         write(
             &workdir_project_settings_path(&fx.wd),
@@ -468,6 +495,61 @@ mod tests {
         );
         // 第二次：已规范 → 幂等，无改写。
         assert!(!migrate_config(&fx.wd).unwrap(), "已规范 → 第二次幂等无写");
+    }
+
+    /// #323：migrate 真正剔除 project readRoots 时必须发 dropped WARN（不静默）。
+    #[test]
+    fn migrate_config_emits_warning_when_lossy_drops_project_read_roots() {
+        use std::cell::RefCell;
+        let fx = Fx::new();
+        write(
+            &workdir_project_settings_path(&fx.wd),
+            r#"{"readRoots":["/data"],"strictKnownMarketplaces":"not-a-bool"}"#,
+        );
+        let captured: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let emit = |_p: &Path, msg: &str| captured.borrow_mut().push(msg.to_string());
+        assert!(migrate_config_with_emitter(&fx.wd, emit).unwrap());
+        let msgs = captured.borrow();
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(
+            msgs[0].contains("dropped by migrate_config") && msgs[0].contains("readRoots"),
+            "{msgs:?}"
+        );
+        let after = read_json(&workdir_project_settings_path(&fx.wd));
+        assert!(after.get("readRoots").is_none(), "{after}");
+    }
+
+    /// #323：migrate 未涉及 project readRoots 时静默。
+    #[test]
+    fn migrate_config_is_silent_when_no_read_roots_dropped() {
+        use std::cell::RefCell;
+        let fx = Fx::new();
+        write(
+            &workdir_project_settings_path(&fx.wd),
+            r#"{"strictKnownMarketplaces":"not-a-bool"}"#,
+        );
+        let captured: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let emit = |_p: &Path, msg: &str| captured.borrow_mut().push(msg.to_string());
+        assert!(migrate_config_with_emitter(&fx.wd, emit).unwrap());
+        assert!(captured.borrow().is_empty());
+    }
+
+    /// #323：公共 `migrate_config` 必须绑定生产 WARN 发射器（源锚）。
+    #[test]
+    fn migrate_config_binds_production_emitter() {
+        let src = include_str!("validate.rs");
+        let production = src
+            .split_once("#[cfg(test)]")
+            .map_or(src, |(production, _)| production);
+        let start = production
+            .find("pub fn migrate_config(")
+            .expect("migrate_config present");
+        let body = &production[start..];
+        let end = body.find("\n}\n").map_or(body.len(), |i| i + 3);
+        assert!(
+            body[..end].contains("emit_project_read_roots_warning"),
+            "migrate_config 必须绑定生产 WARN 发射器"
+        );
     }
 
     #[test]
