@@ -8318,10 +8318,7 @@ mod tests {
                 "enabledPlugins": {"audit@acme": true}
             }));
             let mut reg = SkillRegistry::new();
-            let (logs, subscriber) = capture_subscriber();
-            let report = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default())
-                .with_subscriber(subscriber)
-                .await;
+            let report = reconcile(&mut reg, &home, &d, &store, ReconcileOptions::default()).await;
             assert_eq!(
                 report.failed,
                 vec!["acme".to_string()],
@@ -8349,9 +8346,6 @@ mod tests {
                 baseline,
                 "{case}: baseline 不变"
             );
-            // 日志内容不作断言：validate helper 的 tracing callsite 全局 interest 受并行用例影响
-            // （见 tracing-capture-shared-callsite）；行为断言（failed / 零注册 / 零账本写）已锁定 fail-closed。
-            let _ = logs.contents();
         }
     }
 }

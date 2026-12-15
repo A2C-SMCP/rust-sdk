@@ -531,10 +531,16 @@ marketplace migrate --rollback <timestamp>            # 按备份回滚
   / `known_marketplaces.json` 统一用户错退出（exit 1），文件逐字节不变、不产生 `.corrupt-*.bak`、不写空
   intent 标记；修复对应文件后重试即可迁移/读取。
 - boot/recovery 同样 strict 读取 intent/known/ledger（账本 strict_gc 允许手编非标准 pid key，但畸形记录
-  值仍整文件 fail-closed、不逐 key 跳过）：损坏不改名、不空写；strict 读失败记入恢复报告独立字段
-  `store_read_failures`（不向 `failed_marketplaces`/`failed_rematerialize` 注入哨兵，CLI 单独告警），并记
-  Governance `Degraded` 诊断；boot 迁移失败、recovery/known strict 失败与账本重建（resolve 严格读 known）
-  均不触发 loose 改名/空写，损坏文件保留供修复后下次启动重试。
+  值仍整文件 fail-closed、不逐 key 跳过）：损坏不改名、不空写；strict 读失败按 **file 去重**记入恢复报告
+  独立字段 `store_read_failures`（不向 `failed_marketplaces`/`failed_rematerialize` 注入哨兵，CLI 单独
+  告警且同 file 仅一行；reason 经 token 级脱敏保留 malformed record 正常诊断），并记独立
+  `GovernanceStateReadFailed` / `ReadGovernanceState` Governance `Degraded` 诊断（不再误标为账本重物化失败）。
+  rematerialize 开头 strict 校验 known，失败即记录返回、不逐 pid 归因；boot 迁移失败、recovery/known strict
+  失败与账本重建（resolve 严格读 known）均不触发 loose 改名/空写，损坏文件保留供修复后下次启动重试。
+- 公开 `marketplace add/refresh/remove` 与 `plugin install/enable/disable/uninstall`（含原生 lifecycle / Computer
+  路径）入口先做 known/intent/ledger 三文件 strict preflight，内部 RMW 使用 strict 写变体并记录器 strict 化：
+  任一损坏 fail-closed、零写入、字节不变、无 `.corrupt-*` 备份；`marketplace refresh` 返回 `Failed` +
+  `governance_state_unreadable` 诊断。`add` 遇到 corrupt known 时不得回退空 known 过滤源冲突。
 - REPL 的 settings/marketplace/plugin 命令与公开 `Computer` 的 add/refresh/remove/install/uninstall API
   默认使用本实例 `config_env`（显式 `options.env` 仍优先）；reconcile 在 known strict 读失败时保留既有
   源冲突记录，不在 name-conflict strict 读失败时吞掉 SKILL 源冲突诊断。
@@ -544,9 +550,12 @@ marketplace migrate --rollback <timestamp>            # 按备份回滚
   零账本/known 写入；已有合法 clone 离线复用不触网。
 - 离线复用既有 catalog 统一要求清单/baseline 合法且为 **git 仓库根**：manifest 文件缺失无论 legacy 与否均
   视为不可复用（ensure 走 guarded staged-swap 自愈或 fail-closed）；既有 clone 不合法在 rebuild/recovery/
-  reconcile 中 fail-closed（不触网/不改写旧树），避免 phase1.5/phase2 半恢复。既有**非空非 git** 目录被
-  stage/refresh（含 `marketplace add` 的 staged swap/commit）替换时 fail-closed 保留旧目录与用户文件
-  （空非 git 目录可自愈替换）。
+  reconcile 中 fail-closed（不触网/不改写旧树），避免 phase1.5/phase2 半恢复。既有目录要被 staged swap
+  替换时必须证明是**匹配请求 source 的托管 git clone**（`rev-parse --show-toplevel` 等于目录且 `.git`
+  非 symlink、origin 与请求 source 同源）：空非 git 目录可自愈替换；非 git 非空目录、无效/空 `.git` 文件或
+  目录、`.git` symlink、origin 不匹配的无关 git 仓一律 fail-closed 保留旧目录与用户文件，返回可区分的
+  `SwapTargetUnmanaged`（refresh 诊断 `workdir_unmanaged`）。幂等 `marketplace add` 早返回前同样校验目录
+  健康（空目录自愈、非 git 非空/无关仓 fail-closed）。
 - legacy（`manifestNameBaseline` 缺失）注册在 ensure/离线复用中遇到清单改名按统一 advisory 记录 WARN，
   日志/rebuild diagnostics 携带 `advisory` + `applied_baseline`，**不隐式持久化 baseline**（需要钉住请显式
   `marketplace refresh` 或 `install --refresh`）。

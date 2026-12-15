@@ -40,7 +40,7 @@ use crate::settings::redaction::{
 use crate::settings::schema::{is_valid_marketplace_name, FIELD_TRUSTED_MARKETPLACES};
 use crate::settings::scope::{load_settings_file, user_settings_path, EnvMap};
 use crate::settings::store::{
-    load_installed_plugins, load_known_marketplaces, update_known_marketplaces,
+    load_installed_plugins, load_known_marketplaces, update_known_marketplaces_checked_strict,
 };
 use crate::settings::{KnownMarketplaceEntry, KnownMarketplaces, SettingsScope};
 use crate::skills::SkillRegistry;
@@ -325,13 +325,10 @@ pub async fn marketplace_add(
                     if outcome.no_clone {
                         // no_clone 的 catalog 在调用前就存在：只撤本次插入的账本条目，绝不删目录。
                         let name = outcome.name.clone();
-                        let _ = crate::settings::store::update_known_marketplaces(
-                            |file| {
-                                file.account.marketplaces.shift_remove(&name);
-                            },
-                            Some(home),
-                            env,
-                        );
+                        let _ = update_known_marketplaces_checked_strict(Some(home), env, |file| {
+                            file.account.marketplaces.shift_remove(&name);
+                            ((), true)
+                        });
                     } else {
                         let pruned = crate::settings::reconciler::prune_marketplaces(
                             std::slice::from_ref(&outcome.name),
@@ -771,15 +768,12 @@ pub fn marketplace_set(
     }
 
     let name_for_write = name.to_string();
-    let res = update_known_marketplaces(
-        move |file| {
-            if let Some(entry) = file.account.marketplaces.get_mut(&name_for_write) {
-                entry.extra.insert("autoUpdate".to_string(), json!(val));
-            }
-        },
-        Some(home),
-        env,
-    );
+    let res = update_known_marketplaces_checked_strict(Some(home), env, move |file| {
+        if let Some(entry) = file.account.marketplaces.get_mut(&name_for_write) {
+            entry.extra.insert("autoUpdate".to_string(), json!(val));
+        }
+        ((), true)
+    });
     if let Err(e) = res {
         return err(
             &format!("failed to update marketplace: {e}"),

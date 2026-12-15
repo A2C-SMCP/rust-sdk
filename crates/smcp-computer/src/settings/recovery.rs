@@ -47,7 +47,9 @@
 //!    `refresh_marketplace_clone` 尝试 clone/fetch（每 marketplace 一次，baseline/§5.14 清单名校验；失败降级）。
 //!    阶段一·五账本重建**严格离线**：仅复用既有 catalog/外部 plugin 树，缺失/损坏 fail-fast，**不触网、不阻塞启动**。
 //! 4. **降级铁律**（§7.2）：marketplace 源不可达 / clone 树缺失且 clone 失败 → 该 marketplace 入
-//!    `failed_marketplaces` + WARN，**不**阻断恢复其余、**不**抛。
+//!    `failed_marketplaces` + WARN，**不**阻断恢复其余、**不**抛。治理状态文件的 strict 读失败（损坏/畸形
+//!    JSON/记录）不伪装为 marketplace/plugin 失败，统一记入
+//!    [`GovernanceRecoveryReport::store_read_failures`]（按 file 去重、不注入哨兵），文件保持原字节供修复重试。
 //!
 //! ## 阶段划分（锁纪律）/ Phases (lock discipline)
 //!
@@ -68,7 +70,7 @@ use serde_json::{Map, Value};
 
 use crate::mcp_clients::bundle_id::resolve_bundle_id;
 use crate::mcp_clients::model::{BundleId, MCPServerConfig};
-use crate::settings::installer::materialize_plugin_record;
+use crate::settings::installer::{materialize_plugin_record, PluginInstallError};
 use crate::settings::reconciler::{declared_marketplaces, source_for_log, REASON_SOURCE_CONFLICT};
 use crate::settings::schema::{
     sanitized_marketplace_error, split_enabled_plugin_key, SettingsScope, SettingsValidationError,
@@ -76,6 +78,7 @@ use crate::settings::schema::{
 };
 use crate::settings::scope::EnvMap;
 use crate::settings::store::{
+    installed_plugins_intent_path, installed_plugins_path, known_marketplaces_path,
     load_installed_plugins_intent_strict, load_installed_plugins_strict_gc,
     load_known_marketplaces_strict,
 };
@@ -92,10 +95,11 @@ use crate::skills::{compare_marketplace_sources, MarketplaceSourceRelation};
 ///
 /// #326 七轮 🟡5：recover/rematerialize 的 strict 读失败直接落入本结构，调用方据此呈现/降级。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct GovernanceStoreReadFailure {
     /// 读取失败的状态文件名（如 `installed_plugins_intent.json`）。
     pub file: String,
-    /// 脱敏后的错误原因。
+    /// token 级脱敏 + 控制字符清洗后的错误原因（保留正常诊断内容，如畸形记录 key/字段名）。
     pub reason: String,
 }
 
@@ -209,16 +213,43 @@ pub struct GovernanceRecoveryReport {
     pub pending_bundled_servers: Vec<BundledServerRecord>,
 }
 
-/// 记录一条治理状态 strict 读失败（脱敏原因；不写入 failed_marketplaces/failed_rematerialize）。
+/// 记录一条治理状态 strict 读失败（按 file 去重；reason 走 token 级 `sanitize_settings_reason` 保留正常
+/// 错误结构；不写入 failed_marketplaces/failed_rematerialize）。
 fn push_store_read_failure(
     report: &mut GovernanceRecoveryReport,
     file: &str,
     error: &crate::settings::store::SettingsStoreError,
 ) {
+    if report.store_read_failures.iter().any(|f| f.file == file) {
+        return;
+    }
     report.store_read_failures.push(GovernanceStoreReadFailure {
         file: file.to_string(),
-        reason: crate::settings::redaction::untrusted_name_for_display(&error.to_string()),
+        reason: crate::settings::redaction::sanitize_settings_reason(&error.to_string()),
     });
+}
+
+/// 记录来自 PluginInstallError::Store 的治理状态失败（按错误路径映射文件名；不归因 plugin pid）。
+fn push_store_failure_from_path(
+    report: &mut GovernanceRecoveryReport,
+    home: &Path,
+    env: Option<&EnvMap>,
+    error: &crate::settings::store::SettingsStoreError,
+) {
+    let path = match error {
+        crate::settings::store::SettingsStoreError::Lock { path, .. }
+        | crate::settings::store::SettingsStoreError::Io { path, .. } => path,
+    };
+    let file = if *path == known_marketplaces_path(Some(home), env) {
+        "known_marketplaces.json"
+    } else if *path == installed_plugins_intent_path(Some(home), env) {
+        "installed_plugins_intent.json"
+    } else if *path == installed_plugins_path(Some(home), env) {
+        "installed_plugins.json"
+    } else {
+        "governance-state"
+    };
+    push_store_read_failure(report, file, error);
 }
 
 /// 从 settings 校验错误中筛出 `extraKnownMarketplaces` 声明错误并脱敏 / collect declaration errors.
@@ -546,8 +577,8 @@ pub fn collect_enabled_bundled_servers(
     declared: &Map<String, Value>,
 ) -> Vec<BundledServerRecord> {
     // 权威 install-set = `installedPlugins` 意图；账本仅供 installPath / bundled 细节。
-    // #326 六轮/七轮：intent/known/ledger 均 strict 只读；ledger 用 strict_gc 允许手编非标准 key，但畸形
-    // 记录值仍整文件 fail-closed（不逐 key 跳过）。
+    // #326 六/七/八轮：intent/ledger strict 只读（known 不参与本采集）；ledger 用 strict_gc 允许手编非标准
+    // key，但畸形记录值仍整文件 fail-closed（不逐 key 跳过）。
     let intent = match load_installed_plugins_intent_strict(Some(home), env) {
         Ok(file) => file.account,
         Err(e) => {
@@ -657,9 +688,19 @@ pub async fn rematerialize_missing_ledger_records(
     report: &mut GovernanceRecoveryReport,
 ) {
     // 权威 install-set = `installedPlugins` 意图；单次账本快照供「已有记录」判定（逐 pid 只写自身、pid 唯一 →
-    // 快照跨迭代无 staleness）。#326 六轮：intent/ledger 严格只读（ledger strict_gc 允许手编非标准 key，
-    // 但 malformed record value 仍整文件 fail-closed，不逐 key 跳过）——损坏不算「无记录」，也不得 loose
-    // 改名/空写；strict 读失败记入 store_read_failures 降级。
+    // 快照跨迭代无 staleness）。#326 六/八轮：known/intent/ledger 严格只读（ledger strict_gc 允许手编非标准
+    // key，但 malformed record value 仍整文件 fail-closed，不逐 key 跳过）——损坏不算「无记录」，也不得
+    // loose 改名/空写；strict 读失败记入 store_read_failures 降级。
+    // #326 八轮 🟡6：先 strict 读 known；失败则记录后直接返回，避免逐 pid 走 resolve 被误归因为
+    // failed_rematerialize / Plugin 级诊断。
+    if let Err(e) = load_known_marketplaces_strict(Some(home), env) {
+        tracing::error!(
+            error = %e,
+            "recover: known_marketplaces.json strict read failed; skipping ledger rematerialization"
+        );
+        push_store_read_failure(report, "known_marketplaces.json", &e);
+        return;
+    }
     let intent = match load_installed_plugins_intent_strict(Some(home), env) {
         Ok(file) => file.account,
         Err(e) => {
@@ -707,6 +748,16 @@ pub async fn rematerialize_missing_ledger_records(
             Ok(_) => {
                 tracing::info!(plugin = %pid, "recover: rebuilt ledger record from installedPlugins intent (§63)");
                 report.rematerialized_plugins.push(pid.clone());
+            }
+            Err(PluginInstallError::Store(e)) => {
+                // #326 八轮 🟡6：store 错误归 store_read_failures（不伪装为 plugin 物化失败）。
+                tracing::error!(
+                    plugin = %pid,
+                    error = %e,
+                    "recover: rematerialize hit governed store failure; recording store failure and stopping"
+                );
+                push_store_failure_from_path(report, home, env, &e);
+                return;
             }
             Err(e) => {
                 tracing::warn!(plugin = %pid, error = %e, "recover: rematerialize ledger record failed (degraded, non-blocking)");
@@ -2663,5 +2714,93 @@ mod tests {
                 "{case}: no backup: {names:?}"
             );
         }
+    }
+    /// #326 八轮 🟡5/🟡6：corrupt known 在 rematerialize 开头拦截（不逐 pid 归因 failed_rematerialize）；
+    /// corrupt intent 经 recover + rematerialize 按 file 去重仅 1 条 store_read_failures。
+    #[tokio::test]
+    async fn rematerialize_corrupt_known_and_duplicate_intent_failures_326() {
+        // corrupt known: valid intent + missing ledger → only known store failure, no pid failures
+        {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            fs::create_dir_all(&home).unwrap();
+            fs::write(
+                home.join("installed_plugins_intent.json"),
+                r#"{"version":1,"installedPlugins":["audit@acme"]}"#,
+            )
+            .unwrap();
+            let known = home.join("known_marketplaces.json");
+            let corrupt = b"{ definitely not valid json";
+            fs::write(&known, corrupt).unwrap();
+            let mut report = GovernanceRecoveryReport::default();
+            rematerialize_missing_ledger_records(&home, None, &Map::new(), &mut report).await;
+            assert_eq!(report.store_read_failures.len(), 1, "{report:?}");
+            assert_eq!(
+                report.store_read_failures[0].file,
+                "known_marketplaces.json"
+            );
+            assert!(
+                report.failed_rematerialize.is_empty(),
+                "corrupt known must not be attributed per-pid: {report:?}"
+            );
+            assert!(report.rematerialized_plugins.is_empty());
+            assert_eq!(fs::read(&known).unwrap(), corrupt);
+            assert!(!home.join("installed_plugins.json").exists());
+        }
+        // corrupt intent: recover + rematerialize same report → dedup to 1 entry
+        {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            fs::create_dir_all(&home).unwrap();
+            let intent = home.join("installed_plugins_intent.json");
+            let corrupt = b"{ definitely not valid json";
+            fs::write(&intent, corrupt).unwrap();
+            let declared = declared_enabled(&["audit@acme"]);
+            let mut reg = SkillRegistry::new();
+            let mut report = recover_marketplace_skills(&mut reg, &home, None, &declared).await;
+            assert_eq!(report.store_read_failures.len(), 1, "{report:?}");
+            rematerialize_missing_ledger_records(&home, None, &declared, &mut report).await;
+            assert_eq!(
+                report.store_read_failures.len(),
+                1,
+                "duplicate corrupt intent must be deduped by file: {report:?}"
+            );
+            assert!(report.failed_rematerialize.is_empty());
+            assert_eq!(fs::read(&intent).unwrap(), corrupt);
+        }
+    }
+
+    /// #326 八轮 🟡3：store_read_failures.reason 用 token 级脱敏保留 malformed record 正常诊断。
+    #[tokio::test]
+    async fn store_read_failure_reason_preserves_malformed_record_detail_326() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            home.join("installed_plugins_intent.json"),
+            r#"{"version":1,"installedPlugins":["audit@acme"]}"#,
+        )
+        .unwrap();
+        let ledger = home.join("installed_plugins.json");
+        let raw = br#"{"version":1,"plugins":{"audit@acme":"not-an-array"}}"#;
+        fs::write(&ledger, raw).unwrap();
+        let mut report = GovernanceRecoveryReport::default();
+        rematerialize_missing_ledger_records(&home, None, &Map::new(), &mut report).await;
+        assert_eq!(report.store_read_failures.len(), 1, "{report:?}");
+        let failure = &report.store_read_failures[0];
+        assert_eq!(failure.file, "installed_plugins.json");
+        assert!(
+            failure.reason.contains("plugins entry")
+                && failure.reason.contains("audit@acme")
+                && failure.reason.contains("is invalid"),
+            "malformed record reason must stay readable: {}",
+            failure.reason
+        );
+        assert!(
+            !failure.reason.contains("<redacted-git-source>"),
+            "normal record diagnostic must not be whole-redacted: {}",
+            failure.reason
+        );
+        assert_eq!(fs::read(&ledger).unwrap(), raw);
     }
 }

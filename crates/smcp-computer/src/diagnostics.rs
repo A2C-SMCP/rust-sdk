@@ -90,6 +90,8 @@ pub enum DiagnosticCode {
     MarketplaceSyncFailed,
     /// 账本派生缓存重物化失败（§63，Degraded）。
     LedgerRematerializeFailed,
+    /// 治理状态文件严格读取失败（known/intent/ledger 损坏；文件保留供修复，Degraded）。
+    GovernanceStateReadFailed,
     /// 跨 marketplace 同名 plugin（安装层唯一性；存量双装 → Degraded）。
     PluginNameConflict,
     /// 同名 SKILL 已被其它 source 占用（保留先到者；被拒源 Degraded）。
@@ -156,6 +158,8 @@ pub enum DiagnosticOperation {
     MarketplaceSync,
     /// 账本重物化（阶段一·五）。
     LedgerRematerialize,
+    /// 治理状态文件严格读取（recovery strict preflight/read）。
+    ReadGovernanceState,
     /// 安装/启用前检查裸 plugin 名跨 marketplace 唯一性。
     CheckPluginNameUniqueness,
     /// 装配 Skill Registry 时注册 SKILL（跨 source 冲突）。
@@ -330,6 +334,14 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&DiagnosticOperation::RegisterSkill).unwrap(),
             "\"register_skill\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DiagnosticCode::GovernanceStateReadFailed).unwrap(),
+            "\"governance_state_read_failed\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DiagnosticOperation::ReadGovernanceState).unwrap(),
+            "\"read_governance_state\""
         );
     }
 

@@ -40,20 +40,25 @@ use crate::settings::reconciler::{
 };
 use crate::settings::redaction::{
     git_source_for_error, known_git_source_for_display, redact_git_urls_in_text,
-    untrusted_name_for_display, REDACTED_GIT_SOURCE,
+    sanitize_settings_reason, untrusted_name_for_display, REDACTED_GIT_SOURCE,
 };
 use crate::settings::scope::{resolve_settings, EnvMap, ResolveSettingsArgs};
 use crate::settings::store::{
-    installed_marketplace_order, load_installed_plugins, load_installed_plugins_intent,
-    load_known_marketplaces, resolve_install_location, update_known_marketplaces_checked,
-    FileSkillGovernanceStore, SettingsStoreError,
+    installed_marketplace_order_from_installed, load_installed_plugins_intent_strict,
+    load_installed_plugins_strict_gc, load_known_marketplaces_strict,
+    preflight_governance_stores_strict, resolve_install_location,
+    update_known_marketplaces_checked_strict, FileSkillGovernanceStore, SettingsStoreError,
+};
+#[cfg(test)]
+use crate::settings::store::{
+    load_installed_plugins, load_installed_plugins_intent, load_known_marketplaces,
 };
 use crate::settings::{is_valid_git_url, is_valid_marketplace_name, KnownMarketplaceEntry};
 use crate::skills::staging::{
     commit_prepared_marketplace, dir_resolves_within, git_remote_origin,
     materialize_marketplace_clone, prepare_marketplace_add, refresh_marketplace_clone,
-    require_manifest_plugins_array, same_source_url, MarketplaceFailureClass,
-    MarketplaceMaterializeOptions, DEFAULT_GIT_TIMEOUT,
+    require_manifest_plugins_array, same_source_url, validate_existing_swap_target,
+    MarketplaceFailureClass, MarketplaceMaterializeOptions, DEFAULT_GIT_TIMEOUT,
 };
 use crate::skills::{
     compare_marketplace_sources, marketplace_skill_dir, normalize_repo_shorthand,
@@ -197,6 +202,10 @@ pub enum RefreshDiagnosticCode {
     LegacyManifestNameMissing,
     /// legacy 注册 refresh 遇清单顶层 name 非法（保留旧名；advisory）。
     LegacyManifestNameInvalid,
+    /// 治理状态文件 strict 读失败（refresh fail-closed，不写任何文件）。
+    GovernanceStateUnreadable,
+    /// 既有 marketplace 工作目录不是匹配 source 的托管 git clone（拒绝替换保留用户内容）。
+    WorkDirUnmanaged,
 }
 
 impl RefreshDiagnosticCode {
@@ -213,6 +222,8 @@ impl RefreshDiagnosticCode {
             RefreshDiagnosticCode::LegacyManifestNameMismatch => "legacy_manifest_name_mismatch",
             RefreshDiagnosticCode::LegacyManifestNameMissing => "legacy_manifest_name_missing",
             RefreshDiagnosticCode::LegacyManifestNameInvalid => "legacy_manifest_name_invalid",
+            RefreshDiagnosticCode::GovernanceStateUnreadable => "governance_state_unreadable",
+            RefreshDiagnosticCode::WorkDirUnmanaged => "workdir_unmanaged",
         }
     }
 }
@@ -411,10 +422,16 @@ fn make_store(home: &Path, env: Option<&EnvMap>) -> FileSkillGovernanceStore {
 /// `known_marketplaces.json` 是否已含该名 / whether the ledger already knows this marketplace name。
 #[must_use]
 pub fn marketplace_name_taken(home: &Path, env: Option<&EnvMap>, name: &str) -> bool {
-    load_known_marketplaces(Some(home), env)
-        .account
-        .marketplaces
-        .contains_key(name)
+    match load_known_marketplaces_strict(Some(home), env) {
+        Ok(file) => file.account.marketplaces.contains_key(name),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "marketplace_name_taken: known_marketplaces.json strict read failed; treating as not registered"
+            );
+            false
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -454,8 +471,8 @@ fn marketplace_intent_references(
     name: &str,
     flag_settings_path: Option<&Path>,
     policy_settings: Option<&Map<String, Value>>,
-) -> Vec<String> {
-    let intent = load_installed_plugins_intent(Some(home), env).account;
+) -> Result<Vec<String>, GovernanceError> {
+    let intent = load_installed_plugins_intent_strict(Some(home), env)?.account;
     let cwd = config_cwd
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok());
@@ -475,9 +492,10 @@ fn marketplace_intent_references(
         policy_settings: Some(policy),
     });
     let refs = intent_reference_ids(name, &intent, settings.settings.get("enabledPlugins"));
-    refs.into_iter()
+    Ok(refs
+        .into_iter()
         .map(|id| untrusted_name_for_display(&id))
-        .collect()
+        .collect())
 }
 
 /// 在账本文件锁内认领注册名（#272「注册提交点」）/ Claim the registration name under the ledger lock。
@@ -500,7 +518,7 @@ fn claim_marketplace_registration(
     skip_reference_guard: bool,
 ) -> Result<RegistrationClaim, GovernanceError> {
     let target = resolve_install_location(final_dir);
-    let decision = update_known_marketplaces_checked(Some(home), env, |file| {
+    let decision = update_known_marketplaces_checked_strict(Some(home), env, |file| {
         let mut persist = false;
         let decision: Result<RegistrationClaim, GovernanceError> = (|| {
             if let Some(existing) = file.account.marketplaces.get(name) {
@@ -581,7 +599,7 @@ fn rollback_marketplace_registration(
     name: &str,
     source: &Value,
 ) {
-    let _ = update_known_marketplaces_checked(Some(home), env, |file| {
+    let _ = update_known_marketplaces_checked_strict(Some(home), env, |file| {
         if let Some(existing) = file.account.marketplaces.get(name) {
             if compare_marketplace_sources(&existing.source, source)
                 == MarketplaceSourceRelation::Same
@@ -602,7 +620,7 @@ fn rollback_marketplace_auto_update(
     source: &Value,
     prior_auto_update: Option<&Value>,
 ) {
-    let _ = update_known_marketplaces_checked(Some(home), env, |file| {
+    let _ = update_known_marketplaces_checked_strict(Some(home), env, |file| {
         let Some(existing) = file.account.marketplaces.get_mut(name) else {
             return ((), false);
         };
@@ -637,6 +655,9 @@ pub async fn add_marketplace(
     git_url: &str,
     params: AddMarketplaceParams<'_>,
 ) -> Result<MarketplaceAddOutcome, GovernanceError> {
+    // #326 八轮 🔴1：公开 add 入口 strict preflight（known/intent/ledger）——损坏 fail-closed、不改名不空写，
+    // 且先于 clone/staging/任何盘写入。
+    preflight_governance_stores_strict(Some(home), env)?;
     let request = resolve_marketplace_add_request(git_url, params.name)?;
     let source = json!({ "type": "git", "url": request.url.clone() });
     if params.no_clone {
@@ -740,7 +761,7 @@ pub async fn add_marketplace(
         &name,
         params.flag_settings_path,
         params.policy_settings,
-    );
+    )?;
     let claim = claim_marketplace_registration(
         home,
         env,
@@ -758,20 +779,52 @@ pub async fn add_marketplace(
             flags_updated,
             prior_auto_update,
         } => {
-            // 同源重复 add 幂等；仅当 clone 树缺失时自愈（swap staging 并重新物化）。
-            if final_dir.exists() {
-                return Ok(MarketplaceAddOutcome {
-                    name,
-                    url: request.url,
-                    skills: Vec::new(),
-                    no_clone: false,
-                    changed: false,
-                    created: false,
-                    flags_updated,
-                });
+            // #326 八轮 🟡7：幂等 add 早返回前校验目录健康（匹配 source 的托管 git clone）；空目录/缺失
+            // 走 staged swap 自愈，非 git 非空/无效 .git/无关 git 仓 fail-closed 保留用户内容。
+            match validate_existing_swap_target(
+                &final_dir,
+                &name,
+                &source,
+                DEFAULT_GIT_TIMEOUT,
+                env,
+            )
+            .await
+            {
+                Ok(true) => {
+                    return Ok(MarketplaceAddOutcome {
+                        name,
+                        url: request.url,
+                        skills: Vec::new(),
+                        no_clone: false,
+                        changed: false,
+                        created: false,
+                        flags_updated,
+                    });
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    if flags_updated {
+                        rollback_marketplace_auto_update(
+                            home,
+                            env,
+                            &name,
+                            &source,
+                            prior_auto_update.as_ref(),
+                        );
+                    }
+                    return Err(e.into());
+                }
             }
             let snapshot = registry.clone();
-            let committed = match commit_prepared_marketplace(prepared, home) {
+            let committed = match commit_prepared_marketplace(
+                prepared,
+                home,
+                &source,
+                DEFAULT_GIT_TIMEOUT,
+                env,
+            )
+            .await
+            {
                 Ok(c) => c,
                 Err(e) => {
                     if flags_updated {
@@ -837,7 +890,15 @@ pub async fn add_marketplace(
         }
         RegistrationClaim::Inserted => {
             let snapshot = registry.clone();
-            let committed = match commit_prepared_marketplace(prepared, home) {
+            let committed = match commit_prepared_marketplace(
+                prepared,
+                home,
+                &source,
+                DEFAULT_GIT_TIMEOUT,
+                env,
+            )
+            .await
+            {
                 Ok(c) => c,
                 Err(e) => {
                     rollback_marketplace_registration(home, env, &name, &source);
@@ -905,11 +966,35 @@ pub async fn refresh_marketplaces(
     env: Option<&EnvMap>,
     target: &str,
 ) -> Vec<MarketplaceRefreshRow> {
-    let mps = load_known_marketplaces(Some(home), env).account;
+    // #326 八轮 🔴1：公开 refresh 入口 strict preflight + strict 载入（损坏 fail-closed、不改名不空写）。
+    let (mps, intent) = match (|| -> Result<_, SettingsStoreError> {
+        preflight_governance_stores_strict(Some(home), env)?;
+        let known = load_known_marketplaces_strict(Some(home), env)?;
+        let intent = load_installed_plugins_intent_strict(Some(home), env)?;
+        Ok((known.account, intent.account))
+    })() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                target = %untrusted_name_for_display(target),
+                "marketplace refresh: governed state strict preflight failed; fail-closed (no writes)"
+            );
+            return vec![MarketplaceRefreshRow {
+                name: untrusted_name_for_display(target),
+                status: RefreshStatus::Failed,
+                skills: 0,
+                diagnostic: Some(MarketplaceRefreshDiagnostic {
+                    code: RefreshDiagnosticCode::GovernanceStateUnreadable,
+                    message: sanitize_settings_reason(&e.to_string()),
+                }),
+            }];
+        }
+    };
     let names: Vec<String> = if target == "all" {
         // #275：已装 plugin 的 marketplace 先 stage（installed intent 顺序），其余后置；避免仅添加的
         // 源凭 known_marketplaces 载入序抢占同名 SKILL 所有权。
-        let priority = installed_marketplace_order(Some(home), env);
+        let priority = installed_marketplace_order_from_installed(&intent.installed_plugins);
         let mut names: Vec<String> = priority
             .into_iter()
             .filter(|m| mps.marketplaces.contains_key(m))
@@ -1030,6 +1115,13 @@ pub async fn refresh_marketplaces(
                     }),
                 )
             }
+            Some(failure @ MarketplaceStageError::SwapTargetUnmanaged { .. }) => (
+                RefreshStatus::Failed,
+                Some(MarketplaceRefreshDiagnostic {
+                    code: RefreshDiagnosticCode::WorkDirUnmanaged,
+                    message: failure.to_string(),
+                }),
+            ),
             // 清单存在但损坏：旧内容保留（状态维持 unchanged），但必须给出可见诊断。
             Some(failure @ MarketplaceStageError::ManifestUnreadable) => (
                 RefreshStatus::Unchanged,
@@ -1121,7 +1213,27 @@ pub(crate) async fn remove_marketplace_detailed(
     params: RemoveMarketplaceParams<'_>,
     non_plugin_bundle_ids: &std::collections::HashSet<crate::mcp_clients::model::BundleId>,
 ) -> Result<(MarketplaceRemoveOutcome, Vec<String>), RemoveMarketplaceFailure> {
-    if !marketplace_name_taken(home, env, name) {
+    // #326 八轮 🔴1：公开 remove 入口 strict preflight（known/intent/ledger）——损坏 fail-closed、零写入。
+    let (known, installed) = match (|| -> Result<_, SettingsStoreError> {
+        preflight_governance_stores_strict(Some(home), env)?;
+        let known = load_known_marketplaces_strict(Some(home), env)?;
+        let installed = load_installed_plugins_strict_gc(Some(home), env)?;
+        Ok((known.account, installed.account))
+    })() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "remove_marketplace: governed state strict preflight failed; fail-closed (no writes)"
+            );
+            return Err(RemoveMarketplaceFailure {
+                error: GovernanceError::Store(e),
+                uninstalled_plugins: Vec::new(),
+                mutated_plugins: Vec::new(),
+            });
+        }
+    };
+    if !known.marketplaces.contains_key(name) {
         return Err(RemoveMarketplaceFailure {
             error: GovernanceError::UnknownMarketplace(untrusted_name_for_display(name)),
             uninstalled_plugins: Vec::new(),
@@ -1134,7 +1246,6 @@ pub(crate) async fn remove_marketplace_detailed(
     let mut mutated_plugins: Vec<String> = Vec::new();
     if !params.keep_plugins && valid_name {
         let suffix = format!("@{name}");
-        let installed = load_installed_plugins(Some(home), env).account;
         let victims: Vec<String> = installed
             .plugins
             .keys()
@@ -4104,5 +4215,231 @@ mod tests {
             .account
             .marketplaces
             .is_empty());
+    }
+    /// #326 八轮 🔴1：原生 lifecycle add/refresh/remove 入口 strict preflight——corrupt known/intent/ledger
+    /// 一律 fail-closed、零写入、字节不变、无备份。
+    #[tokio::test]
+    async fn lifecycle_entries_corrupt_state_strict_zero_write_326() {
+        for filename in [
+            "known_marketplaces.json",
+            "installed_plugins_intent.json",
+            "installed_plugins.json",
+        ] {
+            let dir = tempdir().unwrap();
+            let home = dir.path();
+            let target = home.join(filename);
+            let corrupt = b"{ definitely not valid json";
+            fs::write(&target, corrupt).unwrap();
+            let mut registry = SkillRegistry::new();
+
+            let err = add_marketplace(
+                &mut registry,
+                home,
+                None,
+                "https://example.com/acme.git",
+                AddMarketplaceParams {
+                    name: Some("acme"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, GovernanceError::Store(_)),
+                "{filename}: {err:?}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), corrupt);
+
+            let rows = refresh_marketplaces(&mut registry, home, None, "all").await;
+            assert_eq!(rows.len(), 1, "{filename}: {rows:?}");
+            assert_eq!(rows[0].status, RefreshStatus::Failed, "{filename}");
+            assert_eq!(
+                rows[0].diagnostic.as_ref().expect("diagnostic").code,
+                RefreshDiagnosticCode::GovernanceStateUnreadable,
+                "{filename}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), corrupt);
+
+            let err = remove_marketplace(
+                &mut registry,
+                home,
+                None,
+                "acme",
+                RemoveMarketplaceParams::default(),
+                &std::collections::HashSet::new(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, GovernanceError::Store(_)),
+                "{filename}: {err:?}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), corrupt);
+            let names: Vec<String> = fs::read_dir(home)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                names,
+                vec![filename.to_string()],
+                "{filename}: zero writes/no backups"
+            );
+        }
+    }
+
+    /// #326 八轮 🟡7：幂等 add 对既有空目录走 staged swap 自愈；非 git 非空目录 fail-closed 保留内容。
+    #[tokio::test]
+    async fn add_idempotent_empty_and_non_git_dirs_health_gate_326() {
+        // empty dir self-heal
+        {
+            let dir = tempdir().unwrap();
+            let home = dir.path();
+            let repo = dir.path().join("repo");
+            let src = build_repo(&repo, "acme");
+            let url = src["url"].as_str().unwrap().to_string();
+            let source = json!({"type": "git", "url": url});
+            update_known_marketplaces(
+                |f| {
+                    f.account.marketplaces.insert(
+                        "acme".to_string(),
+                        KnownMarketplaceEntry {
+                            manifest_name_baseline: Some("acme".to_string()),
+                            source: source.clone(),
+                            extra: Map::new(),
+                        },
+                    );
+                },
+                Some(home),
+                None,
+            )
+            .unwrap();
+            fs::create_dir_all(home.join("marketplace/acme")).unwrap();
+            let mut registry = SkillRegistry::new();
+            let env = test_env(home);
+            let outcome = add_marketplace(
+                &mut registry,
+                home,
+                Some(&env),
+                &url,
+                AddMarketplaceParams {
+                    name: Some("acme"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("empty existing dir should self-heal");
+            assert!(outcome.changed && !outcome.created, "{outcome:?}");
+            assert!(home
+                .join("marketplace/acme/.tfrobot-plugin/marketplace.json")
+                .is_file());
+            assert!(registry.contains("audit:code-review"));
+        }
+        // non-git nonempty dir fail-closed preserve
+        {
+            let dir = tempdir().unwrap();
+            let home = dir.path();
+            let repo = dir.path().join("repo");
+            let src = build_repo(&repo, "acme");
+            let url = src["url"].as_str().unwrap().to_string();
+            let source = json!({"type": "git", "url": url});
+            update_known_marketplaces(
+                |f| {
+                    f.account.marketplaces.insert(
+                        "acme".to_string(),
+                        KnownMarketplaceEntry {
+                            manifest_name_baseline: Some("acme".to_string()),
+                            source: source.clone(),
+                            extra: Map::new(),
+                        },
+                    );
+                },
+                Some(home),
+                None,
+            )
+            .unwrap();
+            let existing = home.join("marketplace/acme");
+            fs::create_dir_all(&existing).unwrap();
+            fs::write(existing.join("USER-KEEP.txt"), b"important user content").unwrap();
+            let mut registry = SkillRegistry::new();
+            let env = test_env(home);
+            let err = add_marketplace(
+                &mut registry,
+                home,
+                Some(&env),
+                &url,
+                AddMarketplaceParams {
+                    name: Some("acme"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("non-git nonempty existing dir must fail closed");
+            assert!(
+                matches!(
+                    err,
+                    GovernanceError::Validation(MarketplaceStageError::SwapTargetUnmanaged { .. })
+                ),
+                "{err:?}"
+            );
+            assert_eq!(
+                fs::read(existing.join("USER-KEEP.txt")).unwrap(),
+                b"important user content"
+            );
+            assert!(!existing.join(".tfrobot-plugin/marketplace.json").exists());
+            assert!(registry.is_empty());
+            assert!(load_known_marketplaces(Some(home), Some(&env))
+                .account
+                .marketplaces
+                .contains_key("acme"));
+        }
+    }
+
+    /// #326 八轮 🔴2：refresh 遇无关 git 仓（origin 不匹配）→ Failed + WorkDirUnmanaged 诊断，旧树保留。
+    #[tokio::test]
+    async fn refresh_unmanaged_git_repo_reports_diagnostic_and_preserves_tree_326() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let repo = dir.path().join("repo");
+        let src = build_repo(&repo, "acme");
+        let url = src["url"].as_str().unwrap().to_string();
+        update_known_marketplaces(
+            |f| {
+                f.account.marketplaces.insert(
+                    "acme".to_string(),
+                    KnownMarketplaceEntry {
+                        manifest_name_baseline: Some("acme".to_string()),
+                        source: json!({"type": "git", "url": url}),
+                        extra: Map::new(),
+                    },
+                );
+            },
+            Some(home),
+            None,
+        )
+        .unwrap();
+        let existing = home.join("marketplace/acme");
+        fs::create_dir_all(&existing).unwrap();
+        git(&["init", "-q"], &existing);
+        git(
+            &["remote", "add", "origin", "https://example.com/other.git"],
+            &existing,
+        );
+        fs::write(existing.join("KEEP-ME.txt"), b"keep").unwrap();
+        let mut registry = SkillRegistry::new();
+        let rows = refresh_marketplaces(&mut registry, home, None, "all").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].status, RefreshStatus::Failed, "{rows:?}");
+        let diag = rows[0].diagnostic.as_ref().expect("diagnostic");
+        assert_eq!(diag.code, RefreshDiagnosticCode::WorkDirUnmanaged);
+        assert!(
+            diag.message.contains("managed git clone"),
+            "{}",
+            diag.message
+        );
+        assert_eq!(fs::read(existing.join("KEEP-ME.txt")).unwrap(), b"keep");
+        assert!(fs::read_dir(existing)
+            .unwrap()
+            .any(|e| e.unwrap().file_name() == "KEEP-ME.txt"));
     }
 }

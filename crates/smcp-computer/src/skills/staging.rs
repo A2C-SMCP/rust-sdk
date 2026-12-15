@@ -2274,6 +2274,11 @@ pub enum MarketplaceStageError {
     /// 工作目录 rename / swap 失败。
     #[error("marketplace work-dir operation failed for {marketplace:?}")]
     WorkDirIo { marketplace: String },
+    /// 既有 marketplace 目录存在但无法证明为匹配 source 的托管 git clone（fail-closed 保留用户内容）。
+    #[error(
+        "existing directory for marketplace {marketplace:?} is not a managed git clone for the requested source; refusing to replace (preserve user content)"
+    )]
+    SwapTargetUnmanaged { marketplace: String },
     /// 清单缺失、不可读或结构非法（如 `plugins` 非数组）。
     #[error("marketplace manifest is missing or unreadable")]
     ManifestUnreadable,
@@ -2842,12 +2847,12 @@ fn reset_swap_failpoints() {
     SWAP_FAIL_MARKER_CREATE.with(|c| c.set(false));
 }
 
-/// 测试辅助：设置 failpoint 后执行 `f`，返回前重置（panic 时守卫也会重置）。
+/// 测试辅助：设置 failpoint 后 await `f`，返回前重置（panic 时守卫也会重置）。
 #[cfg(test)]
-pub(crate) fn with_swap_failpoints<R>(
+pub(crate) async fn with_swap_failpoints<R>(
     rename_fail_mask: u32,
     fail_marker_create: bool,
-    f: impl FnOnce() -> R,
+    f: impl std::future::Future<Output = R>,
 ) -> R {
     struct Guard;
     impl Drop for Guard {
@@ -2859,7 +2864,7 @@ pub(crate) fn with_swap_failpoints<R>(
     SWAP_RENAME_FAIL_MASK.with(|c| c.set(rename_fail_mask));
     SWAP_FAIL_MARKER_CREATE.with(|c| c.set(fail_marker_create));
     let _guard = Guard;
-    f()
+    f.await
 }
 
 /// swap 内 rename（测试可注入失败）；仅在 `swap_staged_into_place` 内使用。
@@ -3234,14 +3239,111 @@ impl CommittedMarketplace {
     }
 }
 
+/// 校验既有 swap 目标：不存在/空非 git 目录 → `Ok(false)`（可自愈替换）；有效 git 仓库根且 origin 与
+/// 请求 source 同源 → `Ok(true)`（托管 clone）；其它非 git 非空/非仓库根/`.git` symlink/origin 不匹配 →
+/// `Err(SwapTargetUnmanaged)` fail-closed 保留旧目录与用户内容。
+pub(crate) async fn validate_existing_swap_target(
+    final_dir: &Path,
+    name: &str,
+    source: &Value,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Result<bool, MarketplaceStageError> {
+    if !final_dir.exists() {
+        return Ok(false);
+    }
+    let meta = match std::fs::symlink_metadata(final_dir) {
+        Ok(m) => m,
+        Err(_) => {
+            return Err(MarketplaceStageError::WorkDirIo {
+                marketplace: name.to_string(),
+            })
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(MarketplaceStageError::WorkDirIo {
+            marketplace: name.to_string(),
+        });
+    }
+    if let Ok(git_meta) = std::fs::symlink_metadata(final_dir.join(".git")) {
+        if git_meta.file_type().is_symlink() {
+            tracing::error!(
+                marketplace = name,
+                "swap target .git is a symlink; refusing swap (preserve user content)"
+            );
+            return Err(MarketplaceStageError::SwapTargetUnmanaged {
+                marketplace: name.to_string(),
+            });
+        }
+    }
+    let non_empty = std::fs::read_dir(final_dir)
+        .map(|mut rd| rd.next().is_some())
+        .unwrap_or(true);
+    if !is_git_repo_root(final_dir, timeout, env).await {
+        if non_empty {
+            tracing::error!(
+                marketplace = name,
+                "swap target exists, is not a valid git repository root, and contains files; refusing swap (preserve user content)"
+            );
+            return Err(MarketplaceStageError::SwapTargetUnmanaged {
+                marketplace: name.to_string(),
+            });
+        }
+        return Ok(false);
+    }
+    let requested = marketplace_clone_url(source).ok();
+    let Some(origin) = git_remote_origin(final_dir, timeout, env).await else {
+        // #325 fetch-failure 回退测试会移除 origin；仅当仓库根的 marketplace 清单身份与请求名一致时
+        // 视为可自愈的托管 catalog（仍不会替换无关用户 git 仓）；否则 fail-closed。
+        let manifest_matches_name = read_marketplace_manifest(final_dir).ok().is_some_and(
+            |manifest| matches!(manifest_name_check(&manifest), ManifestName::Name(n) if n == name),
+        );
+        if manifest_matches_name {
+            tracing::warn!(
+                marketplace = name,
+                "swap target git repository has no readable origin; manifest identity matches registered name; allowing staged refresh"
+            );
+            return Ok(true);
+        }
+        tracing::error!(
+            marketplace = name,
+            "swap target git repository has no readable origin; refusing swap (preserve user content)"
+        );
+        return Err(MarketplaceStageError::SwapTargetUnmanaged {
+            marketplace: name.to_string(),
+        });
+    };
+    let origin_source = serde_json::json!({"type": "git", "url": origin});
+    let same = requested
+        .as_deref()
+        .is_some_and(|url| same_source_url(url, &origin))
+        || compare_marketplace_sources(source, &origin_source) == MarketplaceSourceRelation::Same;
+    if !same {
+        tracing::error!(
+            marketplace = name,
+            "swap target git origin does not match requested source; refusing swap (preserve user content)"
+        );
+        return Err(MarketplaceStageError::SwapTargetUnmanaged {
+            marketplace: name.to_string(),
+        });
+    }
+    Ok(true)
+}
+
 /// 把 staging clone 原子换入 `<home>/marketplace/<name>`（旧内容先移入 `.trash`）/ Swap into place.
 ///
 /// #325 六次复审 🟡12：旧 clone 移入 trash **之前**先创建 sidecar `.rollback-failed` 标记（创建失败
 /// 立即中止且不碰旧 clone）；成功提交/成功回滚时清理标记；回滚失败/崩溃则标记留存保护旧树。
-fn swap_staged_into_place(
+///
+/// #326 八轮 🔴2：既有目录必须经 [`validate_existing_swap_target`] 证明是匹配 source 的托管 git clone
+/// （真实仓库根 + origin 同源），否则 fail-closed 保留用户内容。
+async fn swap_staged_into_place(
     mut staged: StagedMarketplaceClone,
     home: &Path,
     name: &str,
+    source: &Value,
+    timeout: Duration,
+    env: Option<&EnvMap>,
 ) -> Result<CommittedMarketplace, MarketplaceStageError> {
     let final_dir = marketplace_skill_dir(home, name, &[]);
     // #325 四次复审：final_dir / staged.dir / trash 路径全部先过共享边界守卫，未验证路径不 rename/remove。
@@ -3263,23 +3365,10 @@ fn swap_staged_into_place(
             marketplace: name.to_string(),
         });
     }
-    // #326 七轮 🔴2：既有非 git 非空目录不是托管的 marketplace clone——fail-closed 保留用户内容，
-    // 不得经 add staged swap / commit 静默覆盖（空目录仍允许自愈）。
-    if final_dir.exists() {
-        let git_present = std::fs::symlink_metadata(final_dir.join(".git")).is_ok();
-        let non_empty = std::fs::read_dir(&final_dir)
-            .map(|mut rd| rd.next().is_some())
-            .unwrap_or(true);
-        if !git_present && non_empty {
-            tracing::error!(
-                marketplace = name,
-                "swap target exists, is not a git repository, and contains files; refusing swap (preserve user content)"
-            );
-            return Err(MarketplaceStageError::WorkDirIo {
-                marketplace: name.to_string(),
-            });
-        }
-    }
+    // #326 八轮 🔴2：既有目录必须证明是匹配请求 source 的托管 git clone（真实仓库根 + origin 同源）；
+    // 空非 git 目录允许自愈替换，非 git 非空/无效 .git/无关 git 仓 fail-closed 保留用户内容。
+    let _managed_existing =
+        validate_existing_swap_target(&final_dir, name, source, timeout, env).await?;
     if let Some(parent) = final_dir.parent() {
         std::fs::create_dir_all(parent).map_err(|_| MarketplaceStageError::WorkDirIo {
             marketplace: name.to_string(),
@@ -3346,12 +3435,16 @@ fn swap_staged_into_place(
 }
 
 /// 提交已准备的 add（swap 就位，不写账本）/ Commit a prepared add into `<home>/marketplace/<name>`.
-pub(crate) fn commit_prepared_marketplace(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn commit_prepared_marketplace(
     prepared: PreparedMarketplaceAdd,
     home: &Path,
+    source: &Value,
+    timeout: Duration,
+    env: Option<&EnvMap>,
 ) -> Result<CommittedMarketplace, MarketplaceStageError> {
     let name = prepared.manifest_name.clone();
-    swap_staged_into_place(prepared.staged, home, &name)
+    swap_staged_into_place(prepared.staged, home, &name, source, timeout, env).await
 }
 
 /// [`materialize_marketplace_clone`] 选项 / options for materializing a committed clone.
@@ -3858,6 +3951,11 @@ async fn refresh_marketplace_working_copy_classified(
     }
 
     if clone_dir.exists() {
+        // #326 八轮 🔴2：先校验既有目标是匹配 source 的托管 clone；非 git 非空/无效 .git/无关 git 仓
+        // fail-closed（不 fetch/clone/替换，保留用户内容）。
+        validate_existing_swap_target(&clone_dir, name, source, timeout, env)
+            .await
+            .map_err(ClassifiedStageError::plain)?;
         // #325：非仓库根目录（如 skill home 位于用户 git 仓库内、clone 目录是普通目录）禁止执行
         // fetch/merge——git 会沿父目录发现父仓库并改写其 FETCH_HEAD / refs / 工作树；直接走 staged
         // clone 自愈（校验后原子 swap 替换脏/非法目录），不触碰父仓库。
@@ -4076,6 +4174,9 @@ async fn refresh_working_copy_via_staged_clone(
 ) -> Result<MarketplaceWorkingCopy, ClassifiedStageError> {
     // 旧内容若无 clone 则视为「有变化」（自愈）；有 clone 则按 HEAD 比较，避免同 commit 重 clone 误报 Updated。
     let clone_dir = marketplace_skill_dir(home, name, &[]);
+    validate_existing_swap_target(&clone_dir, name, source, timeout, env)
+        .await
+        .map_err(ClassifiedStageError::plain)?;
     let before_sha = if clone_dir.exists() {
         git_head_sha(&clone_dir, timeout, env).await
     } else {
@@ -4110,8 +4211,9 @@ async fn refresh_working_copy_via_staged_clone(
             ));
         }
     }
-    let committed =
-        swap_staged_into_place(staged, home, name).map_err(ClassifiedStageError::plain)?;
+    let committed = swap_staged_into_place(staged, home, name, source, timeout, env)
+        .await
+        .map_err(ClassifiedStageError::plain)?;
     let after_sha = git_head_sha(&committed.dir, timeout, env).await;
     let changed = before_sha != after_sha;
     Ok(MarketplaceWorkingCopy {
@@ -6389,7 +6491,8 @@ mod tests {
             committed: false,
             home: home_b.clone(),
         };
-        let err = swap_staged_into_place(staged, &home_b, "acme")
+        let err = swap_staged_into_place(staged, &home_b, "acme", &source, timeout, None)
+            .await
             .expect_err("swap final_dir 逃逸必须拒绝");
         assert!(
             matches!(err, MarketplaceStageError::WorkDirIo { .. }),
@@ -6402,6 +6505,11 @@ mod tests {
         let home_c = tmp.path().join("home-c");
         let final_dir = home_c.join("marketplace/acme");
         fs::create_dir_all(&final_dir).unwrap();
+        git(&["init", "-q"], &final_dir);
+        git(
+            &["remote", "add", "origin", source["url"].as_str().unwrap()],
+            &final_dir,
+        );
         fs::write(final_dir.join("SENTINEL"), b"old").unwrap();
         let outside_c = tmp.path().join("outside-c");
         fs::create_dir_all(&outside_c).unwrap();
@@ -6415,7 +6523,8 @@ mod tests {
             committed: false,
             home: home_c.clone(),
         };
-        let err = swap_staged_into_place(staged_c, &home_c, "acme")
+        let err = swap_staged_into_place(staged_c, &home_c, "acme", &source, timeout, None)
+            .await
             .expect_err("swap trash symlink 必须拒绝");
         assert!(
             matches!(err, MarketplaceStageError::WorkDirIo { .. }),
@@ -6658,8 +6767,8 @@ mod tests {
     /// #325 五次复审 🟡8：Drop / discard_trash 逃逸拒绝（盘外目标不动）；普通文件 trash 按 remove_file；
     /// swap 遇 final_dir 普通文件 fail-closed（不删文件、staged Drop 清理）。
     #[cfg(unix)]
-    #[test]
-    fn drop_discard_trash_and_swap_guard_escape_and_files_325() {
+    #[tokio::test]
+    async fn drop_discard_trash_and_swap_guard_escape_and_files_325() {
         use std::os::unix::fs::symlink;
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
@@ -6727,7 +6836,17 @@ mod tests {
             committed: false,
             home: home2.clone(),
         };
-        let err = swap_staged_into_place(staged, &home2, "acme").unwrap_err();
+        let swap_source = serde_json::json!({"type": "git", "url": "https://example.com/acme.git"});
+        let err = swap_staged_into_place(
+            staged,
+            &home2,
+            "acme",
+            &swap_source,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(err, MarketplaceStageError::WorkDirIo { .. }),
             "{err:?}"
@@ -7385,8 +7504,10 @@ mod tests {
 
     /// #325 六次复审 🟡12：swap sidecar 标记生命周期与 failpoint 真实失败分支。
     #[cfg(unix)]
-    #[test]
-    fn swap_failpoint_marker_lifecycle_and_cleanup_325() {
+    #[tokio::test]
+    async fn swap_failpoint_marker_lifecycle_and_cleanup_325() {
+        let swap_source = serde_json::json!({"type": "git", "url": "https://example.com/acme.git"});
+        let timeout = Duration::from_secs(5);
         fn touch_old(path: &Path) {
             let status = std::process::Command::new("touch")
                 .args(["-t", "202001010000", path.to_str().unwrap()])
@@ -7409,8 +7530,12 @@ mod tests {
         fn setup_old(home: &Path) -> PathBuf {
             let final_dir = marketplace_skill_dir(home, "acme", &[]);
             fs::create_dir_all(&final_dir).unwrap();
-            // #326 七轮 🔴2：swap 对非 git 非空旧目录 fail-closed；本夹具模拟既有托管 clone。
-            fs::create_dir_all(final_dir.join(".git")).unwrap();
+            // #326 八轮 🔴2：swap 要求匹配 source 的真实 git 仓库 root；本夹具模拟既有托管 clone。
+            git(&["init", "-q"], &final_dir);
+            git(
+                &["remote", "add", "origin", "https://example.com/acme.git"],
+                &final_dir,
+            );
             fs::write(final_dir.join("OLD"), b"old").unwrap();
             final_dir
         }
@@ -7422,9 +7547,13 @@ mod tests {
             fs::create_dir_all(home.join("marketplace")).unwrap();
             let final_dir = setup_old(&home);
             let staged = make_staged(&home, b"new");
-            let committed =
-                with_swap_failpoints(0, false, || swap_staged_into_place(staged, &home, "acme"))
-                    .expect("swap 成功");
+            let committed = with_swap_failpoints(
+                0,
+                false,
+                swap_staged_into_place(staged, &home, "acme", &swap_source, timeout, None),
+            )
+            .await
+            .expect("swap 成功");
             assert_eq!(fs::read(final_dir.join("NEW")).unwrap(), b"new");
             let trash_root = marketplace_work_dir(&home, MARKETPLACE_TRASH_NS, "");
             let entries: Vec<PathBuf> = fs::read_dir(&trash_root)
@@ -7451,8 +7580,12 @@ mod tests {
             let final_dir = setup_old(&home);
             let staged = make_staged(&home, b"new");
             let staged_dir = staged.dir.clone();
-            let res =
-                with_swap_failpoints(0, true, || swap_staged_into_place(staged, &home, "acme"));
+            let res = with_swap_failpoints(
+                0,
+                true,
+                swap_staged_into_place(staged, &home, "acme", &swap_source, timeout, None),
+            )
+            .await;
             assert!(res.is_err());
             assert_eq!(fs::read(final_dir.join("OLD")).unwrap(), b"old");
             assert!(!final_dir.join("NEW").exists());
@@ -7467,9 +7600,12 @@ mod tests {
             fs::create_dir_all(home.join("marketplace")).unwrap();
             let final_dir = setup_old(&home);
             let staged = make_staged(&home, b"new");
-            let res = with_swap_failpoints(1 << 2, false, || {
-                swap_staged_into_place(staged, &home, "acme")
-            });
+            let res = with_swap_failpoints(
+                1 << 2,
+                false,
+                swap_staged_into_place(staged, &home, "acme", &swap_source, timeout, None),
+            )
+            .await;
             assert!(res.is_err());
             assert_eq!(fs::read(final_dir.join("OLD")).unwrap(), b"old");
             assert!(!final_dir.join("NEW").exists());
@@ -7488,9 +7624,12 @@ mod tests {
             let final_dir = setup_old(&home);
             let staged = make_staged(&home, b"new");
             let staged_dir = staged.dir.clone();
-            let res = with_swap_failpoints((1 << 2) | (1 << 3), false, || {
-                swap_staged_into_place(staged, &home, "acme")
-            });
+            let res = with_swap_failpoints(
+                (1 << 2) | (1 << 3),
+                false,
+                swap_staged_into_place(staged, &home, "acme", &swap_source, timeout, None),
+            )
+            .await;
             assert!(res.is_err());
             assert!(!final_dir.exists());
             assert!(!staged_dir.exists(), "staged 由 Drop 清理");
@@ -8764,5 +8903,142 @@ mod tests {
             "外部 plugin 树不得被 clone"
         );
         tx.rollback().unwrap();
+    }
+    /// #326 八轮 🔴2：swap 目标必须是匹配 source 的托管 git clone；覆盖 `.git` 普通文件/空目录/symlink、
+    /// 无关 git 仓、git worktree、空目录自愈与缺失。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn validate_existing_swap_target_git_boundaries_326() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let source = serde_json::json!({"type": "git", "url": "https://example.com/acme.git"});
+        let timeout = Duration::from_secs(10);
+
+        // missing → Ok(false)
+        assert!(!validate_existing_swap_target(
+            &tmp.path().join("missing"),
+            "acme",
+            &source,
+            timeout,
+            None
+        )
+        .await
+        .unwrap());
+        // empty non-git dir → Ok(false) self-heal
+        let empty = tmp.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(
+            !validate_existing_swap_target(&empty, "acme", &source, timeout, None)
+                .await
+                .unwrap()
+        );
+        // valid git repo with matching origin → Ok(true)
+        let managed = tmp.path().join("managed");
+        fs::create_dir_all(&managed).unwrap();
+        git(&["init", "-q"], &managed);
+        git(
+            &["remote", "add", "origin", "https://example.com/acme.git"],
+            &managed,
+        );
+        fs::write(managed.join("f"), b"x").unwrap();
+        assert!(
+            validate_existing_swap_target(&managed, "acme", &source, timeout, None)
+                .await
+                .unwrap()
+        );
+        // unrelated git repo (origin mismatch) → SwapTargetUnmanaged + files preserved
+        let unrelated = tmp.path().join("unrelated");
+        fs::create_dir_all(&unrelated).unwrap();
+        git(&["init", "-q"], &unrelated);
+        git(
+            &["remote", "add", "origin", "https://example.com/other.git"],
+            &unrelated,
+        );
+        fs::write(unrelated.join("KEEP"), b"keep").unwrap();
+        let err = validate_existing_swap_target(&unrelated, "acme", &source, timeout, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
+        );
+        assert_eq!(fs::read(unrelated.join("KEEP")).unwrap(), b"keep");
+
+        // invalid .git regular file → SwapTargetUnmanaged
+        let bad_gitfile = tmp.path().join("bad-gitfile");
+        fs::create_dir_all(&bad_gitfile).unwrap();
+        fs::write(bad_gitfile.join(".git"), b"not a gitdir").unwrap();
+        fs::write(bad_gitfile.join("KEEP"), b"keep").unwrap();
+        let err = validate_existing_swap_target(&bad_gitfile, "acme", &source, timeout, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
+        );
+        // empty .git directory → SwapTargetUnmanaged
+        let empty_git = tmp.path().join("empty-git");
+        fs::create_dir_all(empty_git.join(".git")).unwrap();
+        fs::write(empty_git.join("KEEP"), b"keep").unwrap();
+        let err = validate_existing_swap_target(&empty_git, "acme", &source, timeout, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
+        );
+        // .git symlink → SwapTargetUnmanaged
+        let symlink_git = tmp.path().join("symlink-git");
+        fs::create_dir_all(&symlink_git).unwrap();
+        fs::write(symlink_git.join("KEEP"), b"keep").unwrap();
+        symlink(managed.join(".git"), symlink_git.join(".git")).unwrap();
+        let err = validate_existing_swap_target(&symlink_git, "acme", &source, timeout, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
+        );
+
+        // unrelated git repo without origin/manifest → SwapTargetUnmanaged (not treated as managed catalog)
+        let no_origin = tmp.path().join("no-origin-user-repo");
+        fs::create_dir_all(&no_origin).unwrap();
+        git(&["init", "-q"], &no_origin);
+        fs::write(no_origin.join("KEEP"), b"keep").unwrap();
+        let err = validate_existing_swap_target(&no_origin, "acme", &source, timeout, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
+        );
+        assert_eq!(fs::read(no_origin.join("KEEP")).unwrap(), b"keep");
+
+        // git worktree (.git file pointing to valid gitdir) + matching origin → Ok(true)
+        let main = tmp.path().join("main-repo");
+        fs::create_dir_all(&main).unwrap();
+        git(&["init", "-q"], &main);
+        git(
+            &["remote", "add", "origin", "https://example.com/acme.git"],
+            &main,
+        );
+        fs::write(main.join("f"), b"x").unwrap();
+        git(&["add", "-A"], &main);
+        git(&["commit", "-qm", "init"], &main);
+        let worktree = tmp.path().join("worktree");
+        git(
+            &["worktree", "add", "-q", worktree.to_str().unwrap()],
+            &main,
+        );
+        assert!(
+            worktree.join(".git").is_file(),
+            "worktree .git must be gitdir file"
+        );
+        assert!(
+            validate_existing_swap_target(&worktree, "acme", &source, timeout, None)
+                .await
+                .unwrap(),
+            "valid git worktree with matching origin must be recognized as managed clone"
+        );
     }
 }

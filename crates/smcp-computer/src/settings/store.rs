@@ -735,7 +735,8 @@ pub fn load_installed_plugins_intent(
 
 /// 严格只读加载 `known_marketplaces.json`：缺失 → 空；损坏 → Err（**不**改名备份）。
 ///
-/// 迁移预检专用（零写入保证）；日常读取仍用 [`load_known_marketplaces`]（容错 + 损坏降级）。
+/// 治理入口 strict preflight / 迁移预检 / recovery/reconcile 专用（零写入保证）；日常展示读取仍用
+/// [`load_known_marketplaces`]（容错 + 损坏降级）。
 pub(crate) fn load_known_marketplaces_strict(
     home: Option<&Path>,
     env: Option<&EnvMap>,
@@ -783,6 +784,35 @@ pub(crate) fn load_installed_plugins_intent_strict(
         Some(data) => coerce_installed_plugins_intent_strict(&data, &path),
         None => Ok(empty_installed_plugins_intent()),
     }
+}
+
+/// 严格 preflight 三个治理状态文件（known / intent / ledger）：任一损坏 → Err，零写入、不触发 loose
+/// `.corrupt-*.bak` 改名。用于公开 add/refresh/remove/install/uninstall/enable/disable 入口。
+pub(crate) fn preflight_governance_stores_strict(
+    home: Option<&Path>,
+    env: Option<&EnvMap>,
+) -> Result<(), SettingsStoreError> {
+    load_known_marketplaces_strict(home, env)?;
+    load_installed_plugins_intent_strict(home, env)?;
+    load_installed_plugins_strict_gc(home, env)?;
+    Ok(())
+}
+
+/// 严格版 intent RMW（必提交）：损坏状态 fail-closed、不改名备份。
+pub(crate) fn update_installed_plugins_intent_strict(
+    mutator: impl FnOnce(&mut InstalledPluginsIntentFile),
+    home: Option<&Path>,
+    env: Option<&EnvMap>,
+) -> Result<InstalledPluginsIntentFile, SettingsStoreError> {
+    Ok(try_update_installed_plugins_intent_strict(
+        |current| {
+            mutator(current);
+            true
+        },
+        home,
+        env,
+    )?
+    .expect("strict intent update always commits"))
 }
 
 /// 加锁 + 原子写 `known_marketplaces.json`（带写保护头 + `version`）/ Locked atomic write。
@@ -1044,6 +1074,7 @@ pub fn update_installed_plugins_intent(
 ///
 /// #275 TOCTOU 复核用：锁内发现同裸名抢跑时放弃插入，避免「拒绝仍重写 intent」造成抢跑路径的
 /// 非字节级变更。返回 `None` 表示放弃；`Some(file)` 表示已提交落盘。
+#[cfg(test)]
 pub(crate) fn try_update_installed_plugins_intent(
     mutator: impl FnOnce(&mut InstalledPluginsIntentFile) -> bool,
     home: Option<&Path>,
@@ -1085,9 +1116,17 @@ fn update_installed_plugins_intent_locked(
 /// 用于 CLI 离线重建 / refresh-all 的 **staging 排序**：已装 plugin 的源必须先于「仅添加」的源注册，
 /// 否则跨 marketplace 同名 SKILL 的「先到者胜」会被字母序的 catalog 载入顺序错误仲裁。
 pub fn installed_marketplace_order(home: Option<&Path>, env: Option<&EnvMap>) -> Vec<String> {
-    let installed = load_installed_plugins_intent(home, env)
-        .account
-        .installed_plugins;
+    // #326 八轮 🔴1：strict 只读（损坏返回空序并告警，不触发 loose `.corrupt-*` 改名）。
+    let installed = match load_installed_plugins_intent_strict(home, env) {
+        Ok(file) => file.account.installed_plugins,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "installed_marketplace_order: installed_plugins_intent.json strict read failed; using empty order"
+            );
+            return Vec::new();
+        }
+    };
     installed_marketplace_order_from_installed(&installed)
 }
 
@@ -1287,7 +1326,7 @@ impl KnownMarketplaceRecorder for FileSkillGovernanceStore {
     }
 
     fn record_with_baseline(&self, rec: KnownMarketplaceRecord<'_>, baseline: Option<&str>) {
-        let res = update_known_marketplaces_checked(Some(&self.home), self.env(), |file| {
+        let res = update_known_marketplaces_checked_strict(Some(&self.home), self.env(), |file| {
             let prior = file.account.marketplaces.get(rec.name).cloned();
             let entry = compose_known_marketplace_entry(
                 prior.as_ref(),
@@ -1314,17 +1353,27 @@ impl KnownMarketplaceRecorder for FileSkillGovernanceStore {
 
 impl SkillGovernanceStore for FileSkillGovernanceStore {
     fn load_known_marketplaces(&self) -> KnownMarketplaces {
-        load_known_marketplaces(Some(&self.home), self.env()).account
+        // #326 八轮 🔴1：strict 只读失败降级空并告警（不触发 loose `.corrupt-*` 改名）。
+        match load_known_marketplaces_strict(Some(&self.home), self.env()) {
+            Ok(file) => file.account,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "load_known_marketplaces: strict read failed; using empty snapshot"
+                );
+                KnownMarketplaces::default()
+            }
+        }
     }
 
     fn update_known_marketplaces(&self, mutate: &mut dyn FnMut(&mut KnownMarketplaces)) {
-        let res = update_known_marketplaces(
-            |file| mutate(&mut file.account),
-            Some(&self.home),
-            self.env(),
-        );
+        // #326 八轮 🔴1：strict RMW（不触发 loose `.corrupt-*` 改名/空写）。
+        let res = update_known_marketplaces_checked_strict(Some(&self.home), self.env(), |file| {
+            mutate(&mut file.account);
+            ((), true)
+        });
         if let Err(e) = res {
-            tracing::error!(error = %e, "update known_marketplaces.json failed (degraded)");
+            tracing::error!(error = %e, "strict update known_marketplaces.json failed (fail-closed)");
         }
     }
 
@@ -1345,7 +1394,16 @@ impl SkillGovernanceStore for FileSkillGovernanceStore {
     }
 
     fn load_installed_plugins(&self) -> InstalledPlugins {
-        load_installed_plugins(Some(&self.home), self.env()).account
+        match load_installed_plugins_strict_gc(Some(&self.home), self.env()) {
+            Ok(file) => file.account,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "load_installed_plugins: strict read failed; using empty snapshot"
+                );
+                InstalledPlugins::default()
+            }
+        }
     }
 
     fn try_load_installed_plugins(
@@ -1355,13 +1413,14 @@ impl SkillGovernanceStore for FileSkillGovernanceStore {
     }
 
     fn update_installed_plugins(&self, mutate: &mut dyn FnMut(&mut InstalledPlugins)) {
-        let res = update_installed_plugins(
-            |file| mutate(&mut file.account),
-            Some(&self.home),
-            self.env(),
-        );
+        // #326 八轮 🔴1：strict RMW（损坏/畸形记录 fail-closed，不改名不空写）。
+        let res =
+            update_installed_plugins_checked_strict_gc(Some(&self.home), self.env(), |file| {
+                mutate(&mut file.account);
+                ((), true)
+            });
         if let Err(e) = res {
-            tracing::error!(error = %e, "update installed_plugins.json failed (degraded)");
+            tracing::error!(error = %e, "strict update installed_plugins.json failed (fail-closed)");
         }
     }
 
@@ -1379,7 +1438,16 @@ impl SkillGovernanceStore for FileSkillGovernanceStore {
     }
 
     fn load_installed_plugins_intent(&self) -> InstalledPluginsIntent {
-        load_installed_plugins_intent(Some(&self.home), self.env()).account
+        match load_installed_plugins_intent_strict(Some(&self.home), self.env()) {
+            Ok(file) => file.account,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "load_installed_plugins_intent: strict read failed; using empty snapshot"
+                );
+                InstalledPluginsIntent::default()
+            }
+        }
     }
 
     fn try_load_installed_plugins_intent(
@@ -1389,13 +1457,16 @@ impl SkillGovernanceStore for FileSkillGovernanceStore {
     }
 
     fn update_installed_plugins_intent(&self, mutate: &mut dyn FnMut(&mut InstalledPluginsIntent)) {
-        let res = update_installed_plugins_intent(
+        let res = update_installed_plugins_intent_strict(
             |file| mutate(&mut file.account),
             Some(&self.home),
             self.env(),
         );
         if let Err(e) = res {
-            tracing::error!(error = %e, "update installed_plugins_intent.json failed (degraded)");
+            tracing::error!(
+                error = %e,
+                "strict update installed_plugins_intent.json failed (fail-closed)"
+            );
         }
     }
 

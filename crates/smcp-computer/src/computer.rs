@@ -748,6 +748,24 @@ fn live_skill_source_conflicts(
         .collect()
 }
 
+/// #326 八轮 🟡4：add 阶段冲突诊断的 known 视图解析——strict known 读失败时保守保留已记录的源冲突，
+/// 不得回退空 known 过滤后丢失 live 冲突（与 refresh/reconcile 同口径）。
+fn resolve_add_source_conflicts(
+    registry: &SkillRegistry,
+    known: Result<crate::settings::KnownMarketplaces, crate::settings::SettingsStoreError>,
+) -> Vec<SkillSourceConflict> {
+    match known {
+        Ok(known) => live_skill_source_conflicts(registry, &known, registry.source_conflicts()),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "add_marketplace: known_marketplaces.json strict read failed; preserving recorded source conflicts"
+            );
+            registry.source_conflicts().to_vec()
+        }
+    }
+}
+
 /// 递归扫描配置 JSON，收集所有 `${input:<id>}` 引用的 input id（#112 S5）/ collect referenced input ids。
 ///
 /// 与 [`ConfigRender`](crate::mcp_clients::ConfigRender) 同一占位符文法（`\$\{input:<id>}`）。供
@@ -1571,17 +1589,9 @@ impl<S: Session> Computer<S> {
                     .await;
             // #275：add 阶段被跨源守卫拒绝的 SKILL 不静默——即时写结构化诊断（仅发仍成立的冲突；
             // 保留记录供 reconcile 复核，不在此 drain）。#326 七轮：known strict + 实例 env。
-            let known = match crate::settings::store::load_known_marketplaces_strict(
-                Some(&home),
-                env,
-            ) {
-                Ok(file) => file.account,
-                Err(e) => {
-                    tracing::warn!(error = %e, "add_marketplace: known_marketplaces.json strict read failed; keeping source conflicts conservative");
-                    crate::settings::reconciler::KnownMarketplaces::default()
-                }
-            };
-            let conflicts = live_skill_source_conflicts(&reg, &known, reg.source_conflicts());
+            let known = crate::settings::store::load_known_marketplaces_strict(Some(&home), env)
+                .map(|file| file.account);
+            let conflicts = resolve_add_source_conflicts(&reg, known);
             (res, conflicts)
         };
         // #272：同源重复 add 幂等（`changed=false`）不得虚假 bump / 标脏 / 重发冲突诊断；
@@ -1736,7 +1746,20 @@ impl<S: Session> Computer<S> {
         home: &std::path::Path,
         env: Option<&crate::settings::scope::EnvMap>,
     ) -> Option<String> {
-        let installed = crate::settings::store::load_installed_plugins(Some(home), env);
+        // #326 八轮 🔴1：strict 只读；损坏不得 loose 改名 `.corrupt-*`（后续 installer preflight fail-closed）。
+        let installed = match crate::settings::store::load_installed_plugins_strict_gc(
+            Some(home),
+            env,
+        ) {
+            Ok(file) => file,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "resolve_plugin_install_scope: installed_plugins.json strict read failed; fallback to default scope"
+                );
+                return None;
+            }
+        };
         let records = installed.account.plugins.get(plugin_id)?;
         records.iter().find_map(|r| {
             r.extra
@@ -2338,14 +2361,15 @@ impl<S: Session> Computer<S> {
                 continue;
             }
             self.status.record_diagnostic(RuntimeDiagnostic::new(
-                DiagnosticCode::LedgerRematerializeFailed,
+                DiagnosticCode::GovernanceStateReadFailed,
                 DiagnosticSeverity::Degraded,
                 DiagnosticSource::Governance,
-                DiagnosticOperation::LedgerRematerialize,
+                DiagnosticOperation::ReadGovernanceState,
                 DiagnosticTarget::Runtime,
                 format!(
                     "governance state strict read failed ({}): {}; recovery degraded (corrupt files left untouched for manual repair/retry)",
-                    failure.file, failure.reason
+                    crate::settings::redaction::untrusted_name_for_display(&failure.file),
+                    failure.reason
                 ),
             ));
         }
@@ -15518,14 +15542,27 @@ mod tests {
             );
             let snap = computer.status().await;
             assert_eq!(snap.lifecycle, LifecycleState::Degraded, "{case}");
+            assert_eq!(
+                snap.diagnostics.len(),
+                1,
+                "{case}: 损坏 intent/known 仅一条治理降级诊断: {:?}",
+                snap.diagnostics
+            );
+            let expected_code = if case == "intent" {
+                // corrupt intent 命中 boot 迁移失败分支（保持既有 LedgerRematerializeFailed 语义）。
+                DiagnosticCode::LedgerRematerializeFailed
+            } else {
+                // corrupt known 走 reconciliation strict store read（独立码，不再误标 ledger 重建失败）。
+                DiagnosticCode::GovernanceStateReadFailed
+            };
             assert!(
-                snap.diagnostics.iter().any(|d| {
-                    d.code == DiagnosticCode::LedgerRematerializeFailed
+                snap.diagnostics.iter().all(|d| {
+                    d.code == expected_code
                         && d.severity == DiagnosticSeverity::Degraded
                         && d.source == DiagnosticSource::Governance
                         && d.target == DiagnosticTarget::Runtime
                 }),
-                "{case}: 须写 Governance Degraded 诊断: {:?}",
+                "{case}: 须写 {expected_code:?} Degraded 诊断: {:?}",
                 snap.diagnostics
             );
             computer.shutdown().await.unwrap();
@@ -15599,14 +15636,20 @@ mod tests {
         );
         let snap = computer.status().await;
         assert_eq!(snap.lifecycle, LifecycleState::Degraded);
+        assert_eq!(
+            snap.diagnostics.len(),
+            1,
+            "corrupt known 不得额外产生 Plugin 级诊断: {:?}",
+            snap.diagnostics
+        );
         assert!(
-            snap.diagnostics.iter().any(|d| {
-                d.code == DiagnosticCode::LedgerRematerializeFailed
+            snap.diagnostics.iter().all(|d| {
+                d.code == DiagnosticCode::GovernanceStateReadFailed
                     && d.severity == DiagnosticSeverity::Degraded
                     && d.source == DiagnosticSource::Governance
                     && d.target == DiagnosticTarget::Runtime
             }),
-            "须写 Governance Degraded 诊断: {:?}",
+            "须写 GovernanceStateReadFailed 诊断: {:?}",
             snap.diagnostics
         );
         assert!(
@@ -15842,6 +15885,21 @@ mod tests {
         let known = home.join("known_marketplaces.json");
         let corrupt = b"{ definitely not valid json";
         std::fs::write(&known, corrupt).unwrap();
+        let env_home = tmp.path().join("env-home");
+        let env_xdg = tmp.path().join("env-xdg");
+        std::fs::create_dir_all(&env_home).unwrap();
+        std::fs::create_dir_all(&env_xdg).unwrap();
+        let config_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let env: EnvMap = [
+            ("HOME".to_string(), env_home.to_string_lossy().into_owned()),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                env_xdg.to_string_lossy().into_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect();
         let computer = Computer::new(
             "c326conflict7",
             SilentSession::new("s"),
@@ -15851,6 +15909,8 @@ mod tests {
             false,
         )
         .with_skill_home(home.clone())
+        .with_config_dir(config_dir)
+        .with_config_env(env)
         .with_blob_cache_root(tmp.path().join("blob"));
         let prior = crate::skills::SkillSourceConflict {
             name: "alpha:code-review".to_string(),
@@ -15863,12 +15923,18 @@ mod tests {
             .await
             .record_source_conflicts([prior.clone()]);
         let report = computer.reconcile_governance(None, None).await;
+        assert_eq!(
+            report.store_read_failures.len(),
+            1,
+            "corrupt known 去重后仅一条 store failure: {report:?}"
+        );
+        assert_eq!(
+            report.store_read_failures[0].file,
+            "known_marketplaces.json"
+        );
         assert!(
-            report
-                .store_read_failures
-                .iter()
-                .any(|f| f.file == "known_marketplaces.json"),
-            "{report:?}"
+            report.failed_rematerialize.is_empty(),
+            "corrupt known 不得归因为 plugin failed_rematerialize: {report:?}"
         );
         let arc = computer.skill_registry_arc();
         let reg = arc.read().await;
@@ -15916,5 +15982,199 @@ mod tests {
             snap.diagnostics
         );
         assert_eq!(std::fs::read(&intent_path).unwrap(), corrupt);
+    }
+    /// #326 八轮 🔴1/🟡12：Computer 公开 add/refresh/remove 在 corrupt known/intent/ledger 下严格失败、
+    /// 零写入、字节不变、无备份、注入 env 零写入。
+    #[tokio::test]
+    async fn computer_lifecycle_entries_corrupt_state_strict_zero_write_326() {
+        for filename in [
+            "known_marketplaces.json",
+            "installed_plugins_intent.json",
+            "installed_plugins.json",
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let env_home = tmp.path().join("env-home");
+            let env_xdg = tmp.path().join("env-xdg");
+            let config_dir = tmp.path().join("config");
+            std::fs::create_dir_all(&env_home).unwrap();
+            std::fs::create_dir_all(&env_xdg).unwrap();
+            std::fs::create_dir_all(&config_dir).unwrap();
+            let env: EnvMap = [
+                ("HOME".to_string(), env_home.to_string_lossy().into_owned()),
+                (
+                    "XDG_CONFIG_HOME".to_string(),
+                    env_xdg.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect();
+            let target = home.join(filename);
+            let corrupt = b"{ definitely not valid json";
+            std::fs::write(&target, corrupt).unwrap();
+            let computer = Computer::new(
+                "c326corrupt7",
+                SilentSession::new("s"),
+                None,
+                None,
+                false,
+                false,
+            )
+            .with_skill_home(home.clone())
+            .with_config_dir(config_dir)
+            .with_config_env(env)
+            .with_blob_cache_root(tmp.path().join("blob"));
+
+            let err = computer
+                .add_marketplace(
+                    "https://example.com/acme.git",
+                    crate::settings::lifecycle::AddMarketplaceParams {
+                        name: Some("acme"),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, crate::settings::GovernanceError::Store(_)),
+                "add {filename}: {err:?}"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), corrupt);
+
+            let rows = computer.refresh_marketplace("all").await;
+            assert_eq!(rows.len(), 1, "{filename}: {rows:?}");
+            assert_eq!(
+                rows[0].status,
+                crate::settings::RefreshStatus::Failed,
+                "{filename}"
+            );
+            assert_eq!(
+                rows[0].diagnostic.as_ref().expect("diagnostic").code,
+                crate::settings::RefreshDiagnosticCode::GovernanceStateUnreadable,
+                "{filename}"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), corrupt);
+
+            let err = computer
+                .remove_marketplace(
+                    "acme",
+                    crate::settings::lifecycle::RemoveMarketplaceParams::default(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, crate::settings::GovernanceError::Store(_)),
+                "remove {filename}: {err:?}"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), corrupt);
+            let names: Vec<String> = std::fs::read_dir(&home)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                names,
+                vec![filename.to_string()],
+                "{filename}: zero writes/no backups"
+            );
+            assert!(
+                std::fs::read_dir(&env_home).unwrap().next().is_none(),
+                "{filename}: injected HOME zero writes"
+            );
+            assert!(
+                std::fs::read_dir(&env_xdg).unwrap().next().is_none(),
+                "{filename}: injected XDG zero writes"
+            );
+        }
+    }
+
+    /// #326 八轮 🟡4：strict known 读失败时 add 冲突解析保守保留已记录冲突（不回退空 known 过滤）。
+    #[test]
+    fn resolve_add_source_conflicts_preserves_prior_on_known_error_326() {
+        let prior = crate::skills::SkillSourceConflict {
+            name: "alpha:code-review".to_string(),
+            kept_source: "marketplace:mp-a".to_string(),
+            rejected_source: "marketplace:mp-b".to_string(),
+        };
+        let mut reg = crate::skills::SkillRegistry::new();
+        reg.record_source_conflicts([prior.clone()]);
+        let err = crate::settings::SettingsStoreError::Io {
+            path: std::path::PathBuf::from("/tmp/known_marketplaces.json"),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt"),
+        };
+        assert_eq!(resolve_add_source_conflicts(&reg, Err(err)), vec![prior]);
+    }
+
+    /// #326 八轮 🟡5/🟡10：corrupt intent 经 reconcile 只产生一条 store_read_failures 与独立
+    /// GovernanceStateReadFailed 诊断，不归为 plugin failed_rematerialize。
+    #[tokio::test]
+    async fn reconcile_corrupt_intent_reports_single_store_failure_326() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env_home = tmp.path().join("env-home");
+        let env_xdg = tmp.path().join("env-xdg");
+        let config_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&env_home).unwrap();
+        std::fs::create_dir_all(&env_xdg).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let env: EnvMap = [
+            ("HOME".to_string(), env_home.to_string_lossy().into_owned()),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                env_xdg.to_string_lossy().into_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let intent = home.join("installed_plugins_intent.json");
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&intent, corrupt).unwrap();
+        let computer = Computer::new(
+            "c326corrupt-intent8",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_config_dir(config_dir)
+        .with_config_env(env)
+        .with_blob_cache_root(tmp.path().join("blob"));
+        let report = computer.reconcile_governance(None, None).await;
+        assert_eq!(
+            report.store_read_failures.len(),
+            1,
+            "corrupt intent deduped: {report:?}"
+        );
+        assert_eq!(
+            report.store_read_failures[0].file,
+            "installed_plugins_intent.json"
+        );
+        assert!(
+            report.failed_rematerialize.is_empty(),
+            "corrupt intent must not be attributed per-pid: {report:?}"
+        );
+        let snap = computer.status().await;
+        assert_eq!(
+            snap.diagnostics.len(),
+            1,
+            "single governance store-read diagnostic: {:?}",
+            snap.diagnostics
+        );
+        assert!(
+            snap.diagnostics.iter().all(|d| {
+                d.code == DiagnosticCode::GovernanceStateReadFailed
+                    && d.operation == DiagnosticOperation::ReadGovernanceState
+                    && d.severity == DiagnosticSeverity::Degraded
+                    && d.source == DiagnosticSource::Governance
+                    && d.target == DiagnosticTarget::Runtime
+            }),
+            "diagnostic contract: {:?}",
+            snap.diagnostics
+        );
+        assert_eq!(std::fs::read(&intent).unwrap(), corrupt);
     }
 }

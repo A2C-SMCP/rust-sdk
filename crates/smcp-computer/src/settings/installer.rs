@@ -65,9 +65,16 @@ use crate::settings::scope::{
     workdir_project_settings_path, EnvMap,
 };
 use crate::settings::store::{
-    self, load_installed_plugins, load_installed_plugins_intent, load_installed_plugins_strict_gc,
-    load_known_marketplaces_strict, update_installed_plugins, update_installed_plugins_intent,
-    update_known_marketplaces, InstalledPluginsFile, SettingsStoreError,
+    self, load_installed_plugins_intent_strict, load_installed_plugins_strict_gc,
+    load_known_marketplaces_strict, preflight_governance_stores_strict,
+    try_update_installed_plugins_intent_strict, update_installed_plugins_checked_strict_gc,
+    update_installed_plugins_intent_strict, update_known_marketplaces_checked_strict,
+    SettingsStoreError,
+};
+#[cfg(test)]
+use crate::settings::store::{
+    load_installed_plugins, load_installed_plugins_intent, update_installed_plugins,
+    update_installed_plugins_intent, InstalledPluginsFile,
 };
 use crate::skills::home::{marketplace_skill_dir, SOURCE_MARKETPLACE};
 use crate::skills::manifest::{
@@ -562,6 +569,16 @@ fn plugin_skill_names_all(
     registry.names_for_source(&want_source, &prefix, true)
 }
 
+/// #326 八轮 🔴1：公开治理写入口 strict preflight（known/intent/ledger）——损坏 fail-closed，零写入、
+/// 不触发 loose `.corrupt-*` 改名。
+fn strict_preflight_governance_stores(
+    home: &Path,
+    env: Option<&EnvMap>,
+) -> Result<(), PluginInstallError> {
+    preflight_governance_stores_strict(Some(home), env)?;
+    Ok(())
+}
+
 /// 安装层唯一性前置（协议 skill.md §1.5 / conformance-tests.md:365）：已装集合
 /// （`installedPlugins` 意图）中不得存在同裸名、不同 marketplace 的 pid。
 ///
@@ -572,7 +589,7 @@ fn ensure_bare_plugin_not_installed(
     home: &Path,
     env: Option<&EnvMap>,
 ) -> Result<(), PluginInstallError> {
-    let intent = load_installed_plugins_intent(Some(home), env);
+    let intent = load_installed_plugins_intent_strict(Some(home), env)?;
     for pid in &intent.account.installed_plugins {
         if pid == requested_pid {
             continue;
@@ -604,7 +621,16 @@ fn clear_uninstalled_marketplace_skill_names(
     requested_source: &str,
     skill_prefix: &str,
 ) {
-    let intent = load_installed_plugins_intent(Some(home), env);
+    let intent = match load_installed_plugins_intent_strict(Some(home), env) {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "clear_uninstalled_marketplace_skill_names: strict intent read failed; preserving registry"
+            );
+            return;
+        }
+    };
     // pid 粒度保护：只有「该 skill 所属 plugin 的 pid 确在 installedPlugins」才保留占名。
     // marketplace 粒度会把同源其它已装 plugin（如 mp-a 的 beta）误当保护伞，挡住 alpha@mp-b。
     let installed_pids: HashSet<String> =
@@ -1002,7 +1028,16 @@ async fn cleanup_attempt_servers(
     // 「只移除本 plugin 贡献」处理（mode 仅日志），避免无谓读账本。
     let reclaimable = match non_plugin_bundle_ids {
         Some(non_plugin) => {
-            let installed = load_installed_plugins(Some(home), env);
+            let installed = match load_installed_plugins_strict_gc(Some(home), env) {
+                Ok(file) => file,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "cleanup_attempt_servers: strict ledger read failed; skipping reclaim classification"
+                    );
+                    return;
+                }
+            };
             let other =
                 crate::settings::reconciler::other_plugin_mcp_deps(&installed.account, plugin_id);
             crate::settings::reconciler::reclaimable_mcp_deps(&ids, &other, non_plugin)
@@ -1038,7 +1073,16 @@ async fn cleanup_attempt_servers(
 
 /// 该 plugin 物化记录里全部声明依赖 **bundle_id**（跨 scope 记录并集）/ All declared dependency bundle_ids。
 fn bundled_servers_of(home: &Path, plugin_id: &str, env: Option<&EnvMap>) -> HashSet<BundleId> {
-    let installed = load_installed_plugins(Some(home), env);
+    let installed = match load_installed_plugins_strict_gc(Some(home), env) {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "bundled_servers_of: strict ledger read failed; treating as no bundled servers"
+            );
+            return HashSet::new();
+        }
+    };
     let mut out: HashSet<BundleId> = HashSet::new();
     if let Some(records) = installed.account.plugins.get(plugin_id) {
         for rec in records {
@@ -1493,28 +1537,24 @@ fn write_ledger_record(
     let pid = plugin_id.to_string();
     let scope_owned = scope.to_string();
     let put_record = record.clone();
-    // 多 scope 数组：替换同 scope 记录、保留其它 scope（v0.2.1 常见单元素）。
-    update_installed_plugins(
-        move |data: &mut InstalledPluginsFile| {
-            let plugins = &mut data.account.plugins;
-            let mut kept: Vec<InstalledPluginRecord> = plugins
-                .get(&pid)
-                .map(|recs| {
-                    recs.iter()
-                        .filter(|r| {
-                            r.extra.get("scope").and_then(Value::as_str)
-                                != Some(scope_owned.as_str())
-                        })
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            kept.push(put_record);
-            plugins.insert(pid, kept);
-        },
-        Some(home),
-        env,
-    )?;
+    // 多 scope 数组：替换同 scope 记录、保留其它 scope（v0.2.1 常见单元素）。strict RMW（损坏 fail-closed）。
+    update_installed_plugins_checked_strict_gc(Some(home), env, move |data| {
+        let plugins = &mut data.account.plugins;
+        let mut kept: Vec<InstalledPluginRecord> = plugins
+            .get(&pid)
+            .map(|recs| {
+                recs.iter()
+                    .filter(|r| {
+                        r.extra.get("scope").and_then(Value::as_str) != Some(scope_owned.as_str())
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        kept.push(put_record);
+        plugins.insert(pid, kept);
+        ((), true)
+    })?;
     Ok(record)
 }
 
@@ -1547,6 +1587,7 @@ pub async fn materialize_plugin_record(
     env: Option<&EnvMap>,
     timeout: Duration,
 ) -> Result<InstalledPluginRecord, PluginInstallError> {
+    strict_preflight_governance_stores(home, env)?;
     let mut m =
         materialize_plugin(plugin_id, home, env, false, timeout, None, false, false).await?;
     let record = write_ledger_record(home, plugin_id, "user", None, &m, env)?;
@@ -1588,6 +1629,8 @@ pub async fn install_plugin(
     options: InstallOptions<'_>,
     hooks: Option<&dyn McpInstallHooks>,
 ) -> Result<InstalledPluginRecord, PluginInstallError> {
+    // #326 八轮 🔴1：公开 install 入口 strict preflight（known/intent/ledger）——损坏 fail-closed、零写入。
+    strict_preflight_governance_stores(home, options.env)?;
     let mut refreshed_working_copy: Option<MarketplaceWorkingCopy> = None;
     let result = install_plugin_inner(
         plugin_id,
@@ -1649,17 +1692,16 @@ async fn install_plugin_inner(
                     if let Some(baseline) = copy.applied_baseline.as_deref() {
                         let mp = marketplace.clone();
                         let new_baseline = baseline.to_string();
-                        if let Err(e) = update_known_marketplaces(
-                            move |file| {
+                        if let Err(e) =
+                            update_known_marketplaces_checked_strict(Some(home), env, move |file| {
                                 if let Some(entry) = file.account.marketplaces.get_mut(&mp) {
                                     if entry.manifest_name_baseline.is_none() {
                                         entry.manifest_name_baseline = Some(new_baseline);
                                     }
                                 }
-                            },
-                            Some(home),
-                            env,
-                        ) {
+                                ((), true)
+                            })
+                        {
                             tracing::warn!(
                                 marketplace = %marketplace,
                                 error = %e,
@@ -1800,7 +1842,7 @@ async fn install_plugin_inner(
         let bare_for_intent = plugin.clone();
         let mut raced_with: Option<String> = None;
         let mut intent_inserted = false;
-        crate::settings::store::try_update_installed_plugins_intent(
+        try_update_installed_plugins_intent_strict(
             |file| {
                 for other in &file.account.installed_plugins {
                     if other != &pid_intent {
@@ -1836,7 +1878,7 @@ async fn install_plugin_inner(
                 // 从 intent 重建账本收敛（intent 为权威）。
                 if intent_inserted {
                     let pid_rollback = plugin_id.to_string();
-                    if let Err(rb) = crate::settings::store::try_update_installed_plugins_intent(
+                    if let Err(rb) = try_update_installed_plugins_intent_strict(
                         |file| file.account.installed_plugins.shift_remove(&pid_rollback),
                         Some(home),
                         env,
@@ -1953,20 +1995,32 @@ pub(crate) async fn uninstall_plugin_detailed(
     })?;
     let marketplace_source = format!("{SOURCE_MARKETPLACE}:{marketplace}");
     let env = options.env;
-    let installed = load_installed_plugins(Some(home), env);
+    strict_preflight_governance_stores(home, env).map_err(|error| UninstallFailure {
+        error,
+        mutated: false,
+    })?;
+    let installed =
+        load_installed_plugins_strict_gc(Some(home), env).map_err(|e| UninstallFailure {
+            error: e.into(),
+            mutated: false,
+        })?;
     let records = match installed.account.plugins.get(plugin_id) {
         Some(r) if !r.is_empty() => r.clone(),
         _ => {
             // 账本无记录：正常即「未安装」no-op。但若 `installedPlugins` 意图仍残留该 pid（config-first 下 install
             // 写意图后写账本失败留下的悬挂条目）→ 收敛：从意图移除 + 清 enabledPlugins（否则 list/info 会永久显示
             // 「已安装但无详情」，仅重装同 pid 才自愈；且 gc 的孤儿判定=账本∉意图，与此相反、清不掉）。
-            let dangling = load_installed_plugins_intent(Some(home), env)
+            let dangling = load_installed_plugins_intent_strict(Some(home), env)
+                .map_err(|e| UninstallFailure {
+                    error: e.into(),
+                    mutated: false,
+                })?
                 .account
                 .installed_plugins
                 .contains(plugin_id);
             if dangling {
                 let pid_intent = plugin_id.to_string();
-                if let Err(e) = update_installed_plugins_intent(
+                if let Err(e) = update_installed_plugins_intent_strict(
                     move |file| {
                         file.account.installed_plugins.shift_remove(&pid_intent);
                     },
@@ -2121,9 +2175,10 @@ pub(crate) async fn uninstall_plugin_detailed(
 
     // 账本写入仅在成功后才计为真实副作用（写失败时 mutated 只反映之前真实发生的 clone/hook 变更）。
     let pid = plugin_id.to_string();
+    let pid_check = pid.clone();
     let scope_owned = options.scope.map(String::from);
-    let ledger_after = match update_installed_plugins(
-        move |data: &mut InstalledPluginsFile| {
+    let ledger_has_pid_after =
+        match update_installed_plugins_checked_strict_gc(Some(home), env, move |data| {
             let plugins = &mut data.account.plugins;
             match &scope_owned {
                 None => {
@@ -2149,26 +2204,24 @@ pub(crate) async fn uninstall_plugin_detailed(
                     }
                 }
             }
-        },
-        Some(home),
-        env,
-    ) {
-        Ok(v) => {
-            mutated = true;
-            v
-        }
-        Err(e) => {
-            return Err(UninstallFailure {
-                error: e.into(),
-                mutated,
-            })
-        }
-    };
+            (data.account.plugins.contains_key(&pid_check), true)
+        }) {
+            Ok(v) => {
+                mutated = true;
+                v
+            }
+            Err(e) => {
+                return Err(UninstallFailure {
+                    error: e.into(),
+                    mutated,
+                })
+            }
+        };
 
     // 该 pid 已无任何 scope 账本记录 → 从全局安装意图 `installedPlugins` 移除（config-first 权威随之收敛）。
-    if !ledger_after.account.plugins.contains_key(plugin_id) {
+    if !ledger_has_pid_after {
         let pid_intent = plugin_id.to_string();
-        if let Err(e) = update_installed_plugins_intent(
+        if let Err(e) = update_installed_plugins_intent_strict(
             move |file| {
                 file.account.installed_plugins.shift_remove(&pid_intent);
             },
@@ -2242,6 +2295,7 @@ pub async fn disable_plugin(
     hooks: Option<&dyn McpInstallHooks>,
 ) -> Result<bool, PluginInstallError> {
     let (plugin, marketplace) = split_plugin_id(plugin_id)?;
+    strict_preflight_governance_stores(home, options.env)?;
     let scope = options.scope.unwrap_or("user");
     // `changed`＝enabledPlugins 真的从 true→false（#115 R1）；已 disable 再 disable → false。server 停摘 /
     // skill orphan 幂等、仍无条件执行（不因 no-op 而漏兜底），仅**配置内容**变化由 `changed` 表达上抛。
@@ -2251,7 +2305,7 @@ pub async fn disable_plugin(
         let deps: Vec<BundleId> = bundled_servers_of(home, plugin_id, options.env)
             .into_iter()
             .collect();
-        let installed = load_installed_plugins(Some(home), options.env);
+        let installed = load_installed_plugins_strict_gc(Some(home), options.env)?;
         let other =
             crate::settings::reconciler::other_plugin_mcp_deps(&installed.account, plugin_id);
         let mut reclaim =
@@ -2345,11 +2399,12 @@ pub(crate) async fn enable_plugin_with_reclaim(
     let scope = options.scope.unwrap_or("user");
     let timeout = options.timeout.unwrap_or(DEFAULT_GIT_TIMEOUT);
     let env = options.env;
+    strict_preflight_governance_stores(home, env)?;
     // 门控锚点：调用方运行期锚点优先；未提供 → 回退本次写盘锚（`options.project_path`），兼容 installer
     // 直接调用与既有测试（Computer/CLI 恒显式传运行期锚点）。
     let mut ctx = ctx;
     ctx.gate_project_path = ctx.gate_project_path.or(options.project_path);
-    let installed = load_installed_plugins(Some(home), env);
+    let installed = load_installed_plugins_strict_gc(Some(home), env)?;
     let records = match installed.account.plugins.get(plugin_id) {
         Some(r) if !r.is_empty() => r.clone(),
         _ => {
@@ -2648,17 +2703,14 @@ pub fn discard_legacy_bundled_mcp_servers(home: &Path, env: Option<&EnvMap>) -> 
         );
     }
     let n = stale.len();
-    let _ = update_installed_plugins(
-        move |data: &mut InstalledPluginsFile| {
-            // 整条丢弃含旧键的记录；丢空的 pid 整个移除 ⇒ rematerialize 判「账本缺记录」→ 从意图重建。
-            data.account.plugins.retain(|_pid, recs| {
-                recs.retain(|r| !r.extra.contains_key(LEGACY_KEY));
-                !recs.is_empty()
-            });
-        },
-        Some(home),
-        env,
-    );
+    let _ = update_installed_plugins_checked_strict_gc(Some(home), env, move |data| {
+        // 整条丢弃含旧键的记录；丢空的 pid 整个移除 ⇒ rematerialize 判「账本缺记录」→ 从意图重建。
+        data.account.plugins.retain(|_pid, recs| {
+            recs.retain(|r| !r.extra.contains_key(LEGACY_KEY));
+            !recs.is_empty()
+        });
+        ((), true)
+    });
     n
 }
 
@@ -2703,7 +2755,7 @@ pub fn migrate_ledger_to_intent_once(
 
     // ① 回填意图（即使账本为空，也落一个空意图文件以标记「迁移已跑」，避免下次 boot 重判）。
     let pids_for_intent = pids.clone();
-    update_installed_plugins_intent(
+    update_installed_plugins_intent_strict(
         move |file| {
             for pid in pids_for_intent {
                 file.account.installed_plugins.insert(pid);
@@ -3330,7 +3382,11 @@ mod tests {
         )
         .unwrap();
 
-        let n = discard_legacy_bundled_mcp_servers(home, Some(&env));
+        // #326 八轮 🟡9：共享 discard tracing callsite，统一挂 capture 防并行 interest 缓存 flaky。
+        let (_logs, subscriber) = capture_subscriber();
+        let n = tracing::subscriber::with_default(subscriber, || {
+            discard_legacy_bundled_mcp_servers(home, Some(&env))
+        });
         assert_eq!(n, 1, "命中一条旧格式记录");
         let after = load_installed_plugins(Some(home), Some(&env)).account;
         assert!(
@@ -10775,7 +10831,11 @@ mod tests {
             }
         });
         fs::write(&ledger, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
-        assert_eq!(discard_legacy_bundled_mcp_servers(&home, Some(&env)), 1);
+        let (_logs, subscriber) = capture_subscriber();
+        let n = tracing::subscriber::with_default(subscriber, || {
+            discard_legacy_bundled_mcp_servers(&home, Some(&env))
+        });
+        assert_eq!(n, 1);
         let saved: Value = serde_json::from_str(
             std::fs::read_to_string(&ledger)
                 .unwrap()
@@ -10913,5 +10973,90 @@ mod tests {
             crate::skills::staging::format_manifest_advisory("install", "acme", &None, None)
                 .is_none()
         );
+    }
+    /// #326 八轮 🔴1/🟡12：install/enable/uninstall 公开入口在 corrupt known/intent/ledger 下严格失败
+    /// （PluginInstallError::Store）、零写入、字节不变、无备份。
+    #[tokio::test]
+    async fn install_enable_uninstall_corrupt_state_strict_zero_write_326() {
+        for filename in [
+            "known_marketplaces.json",
+            "installed_plugins_intent.json",
+            "installed_plugins.json",
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            fs::create_dir_all(&home).unwrap();
+            let env = xdg_only(&tmp);
+            let target = home.join(filename);
+            let corrupt = b"{ definitely not valid json";
+            fs::write(&target, corrupt).unwrap();
+            let mut reg = SkillRegistry::new();
+
+            let err = install_plugin(
+                "audit@acme",
+                &mut reg,
+                &home,
+                InstallOptions {
+                    env: Some(&env),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, PluginInstallError::Store(_)),
+                "install {filename}: {err:?}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), corrupt);
+
+            let err = enable_plugin(
+                "audit@acme",
+                &mut reg,
+                &home,
+                EnableOptions {
+                    env: Some(&env),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, PluginInstallError::Store(_)),
+                "enable {filename}: {err:?}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), corrupt);
+
+            let non_plugin = HashSet::new();
+            let err = uninstall_plugin(
+                "audit@acme",
+                &mut reg,
+                &home,
+                UninstallOptions {
+                    env: Some(&env),
+                    ..Default::default()
+                },
+                &non_plugin,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, PluginInstallError::Store(_)),
+                "uninstall {filename}: {err:?}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), corrupt);
+            let names: Vec<String> = fs::read_dir(&home)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                names,
+                vec![filename.to_string()],
+                "{filename}: zero writes/no backups"
+            );
+        }
     }
 }
