@@ -57,8 +57,9 @@ use crate::settings::{is_valid_git_url, is_valid_marketplace_name, KnownMarketpl
 use crate::skills::staging::{
     commit_prepared_marketplace, dir_resolves_within, git_remote_origin,
     materialize_marketplace_clone, prepare_marketplace_add, refresh_marketplace_clone,
-    require_manifest_plugins_array, same_source_url, validate_existing_swap_target,
-    MarketplaceFailureClass, MarketplaceMaterializeOptions, DEFAULT_GIT_TIMEOUT,
+    require_manifest_plugins_array, same_source_url, validate_existing_clone_reuse_target,
+    validate_marketplace_clone_offline_reuse, MarketplaceFailureClass,
+    MarketplaceMaterializeOptions, PreparedMarketplaceAdd, DEFAULT_GIT_TIMEOUT,
 };
 use crate::skills::{
     compare_marketplace_sources, marketplace_skill_dir, normalize_repo_shorthand,
@@ -142,6 +143,11 @@ pub struct MarketplaceAddOutcome {
     ///
     /// CLI 在 trust 写失败时只回滚 `created == true` 的注册，绝不 prune 既有注册。
     pub created: bool,
+    /// #326 十轮 🔴1：本次是否复用了**既有**目录 clone（known 缺失但目录已有同源健康 clone）。
+    ///
+    /// `created == true` 且 `reused_existing == true` 表示本次新建 known 注册但**不拥有**该目录树；
+    /// trust 失败补偿只能撤本次账本条目/注册，绝不得 prune/删除复用目录及其用户文件。
+    pub reused_existing: bool,
     /// 幂等 add 是否顺带更新了账本旗标（如 `--auto-update`）/ whether flags were updated on an idempotent add。
     pub flags_updated: bool,
 }
@@ -654,6 +660,105 @@ fn rollback_marketplace_auto_update(
     });
 }
 
+/// clone 失败保留网络错分类（CLI → 退出码 2）；其余 staging 错误归 validation。
+fn map_add_clone_error(error: MarketplaceStageError) -> GovernanceError {
+    match error {
+        // 注册名尚未知，载荷为空串。
+        MarketplaceStageError::CloneFailed { marketplace } => {
+            GovernanceError::CloneFailed(marketplace)
+        }
+        other => GovernanceError::Validation(other),
+    }
+}
+
+async fn prepare_add_clone(
+    source: &Value,
+    expected_name: Option<&str>,
+    home: &Path,
+    env: Option<&EnvMap>,
+) -> Result<PreparedMarketplaceAdd, GovernanceError> {
+    prepare_marketplace_add(source, expected_name, home, None, env)
+        .await
+        .map_err(map_add_clone_error)
+}
+
+/// 查找可**非破坏性复用**的本地同源健康 clone（#326 十轮 🟡4/🟡5）：先于任何上游 clone。
+///
+/// - `expected_name` 已知：仅校验该目录（baseline=expected 强制清单名一致 + git 根 + origin 同源）。
+/// - `expected_name` 未知：扫描 `<home>/marketplace/*`，仅接受目录名合法、清单顶层 name 与目录名一致
+///   且 origin 同源的 clone（确定性按名排序）。
+///
+/// 校验失败（清单缺失/改名/异源/非 git/symlink）→ `None`（走既有 clone/guard 路径；不在此处改写/删除）。
+async fn find_reusable_local_marketplace_clone(
+    source: &Value,
+    expected_name: Option<&str>,
+    home: &Path,
+    env: Option<&EnvMap>,
+) -> Option<(String, std::path::PathBuf)> {
+    if let Some(expected) = expected_name {
+        let dir = marketplace_skill_dir(home, expected, &[]);
+        return validate_marketplace_clone_offline_reuse(
+            expected,
+            Some(expected),
+            source,
+            &dir,
+            home,
+            DEFAULT_GIT_TIMEOUT,
+            env,
+        )
+        .await
+        .ok()
+        .map(|_| (expected.to_string(), dir));
+    }
+    let root = home.join(crate::skills::SOURCE_MARKETPLACE);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return None;
+    };
+    let mut candidates: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            is_valid_marketplace_name(&name).then_some(name)
+        })
+        .collect();
+    candidates.sort();
+    for name in candidates {
+        let dir = marketplace_skill_dir(home, &name, &[]);
+        if !dir.is_dir() {
+            continue;
+        }
+        if validate_marketplace_clone_offline_reuse(
+            &name,
+            Some(&name),
+            source,
+            &dir,
+            home,
+            DEFAULT_GIT_TIMEOUT,
+            env,
+        )
+        .await
+        .is_ok()
+        {
+            return Some((name, dir));
+        }
+    }
+    None
+}
+
+/// 读取既有 clone 清单的顶层注册名（结构非法/缺失按具体错误区分，供复用分支 fail-closed）。
+fn read_existing_clone_manifest_name(clone_dir: &Path) -> Result<String, MarketplaceStageError> {
+    let manifest = read_marketplace_manifest(clone_dir)
+        .map_err(|_| MarketplaceStageError::ManifestUnreadable)?;
+    crate::skills::manifest::marketplace_manifest_name(&manifest).map_err(|e| match e {
+        crate::skills::manifest::ManifestNameError::Missing => {
+            MarketplaceStageError::ManifestNameMissing
+        }
+        crate::skills::manifest::ManifestNameError::Invalid => {
+            MarketplaceStageError::ManifestNameInvalid
+        }
+    })
+}
+
 /// 添加 marketplace（clone/读清单定名 + 锁内认领 + swap + 注册）——非 CLI 高层入口 / add a marketplace。
 ///
 /// 信任门由 CLI/产品 client 在调用前自理（user-scope 决策，不属 `skill_home` 治理边界）。
@@ -738,21 +843,31 @@ pub async fn add_marketplace(
             no_clone: true,
             changed: inserted,
             created: inserted,
+            reused_existing: false,
             flags_updated,
         });
     }
 
-    let prepared =
-        prepare_marketplace_add(&source, request.expected_name.as_deref(), home, None, env)
-            .await
-            .map_err(|e| match e {
-                // clone 失败保留网络错分类（CLI → 退出码 2）；注册名尚未知，载荷为空串。
-                MarketplaceStageError::CloneFailed { marketplace } => {
-                    GovernanceError::CloneFailed(marketplace)
-                }
-                other => GovernanceError::Validation(other),
-            })?;
-    let name = prepared.manifest_name.clone();
+    // #326 十轮 🟡4/🟡5：先探测本地同源健康 clone（非破坏性复用校验，接受合法 worktree）——
+    // 命中即跳过上游 clone，且已知目录同源健康 clone 可豁免引用守卫（恢复既有绑定，非换源）。
+    let candidate =
+        find_reusable_local_marketplace_clone(&source, request.expected_name.as_deref(), home, env)
+            .await;
+    let replay_existing = candidate.is_some();
+    let mut prepared: Option<PreparedMarketplaceAdd> = if candidate.is_some() {
+        None
+    } else {
+        Some(prepare_add_clone(&source, request.expected_name.as_deref(), home, env).await?)
+    };
+    let name = if let Some((candidate_name, _)) = &candidate {
+        candidate_name.clone()
+    } else {
+        prepared
+            .as_ref()
+            .expect("prepared clone present when no reusable candidate")
+            .manifest_name
+            .clone()
+    };
     let final_dir = marketplace_skill_dir(home, &name, &[]);
     // #325 六次复审 🟡11：入口先守卫 final_dir（在 claim / exists() 幂等早返回之前）——
     // symlink/普通文件/逃逸 fail-closed，不把 symlink 当既有 clone 幂等成功。
@@ -782,8 +897,9 @@ pub async fn add_marketplace(
         &source,
         params.auto_update,
         &references,
-        // 普通 add：强制引用守卫（remove/re-add 不得静默重绑）。
-        false,
+        // #326 十轮 🟡4：复用既有同源健康 clone（清单名+origin 已证）是恢复既有绑定，豁免引用守卫；
+        // 普通新注册仍强制引用守卫（remove/re-add 不得静默重绑）。
+        replay_existing,
     )?;
     let store = make_store(home, env);
     match claim {
@@ -791,9 +907,9 @@ pub async fn add_marketplace(
             flags_updated,
             prior_auto_update,
         } => {
-            // #326 八轮 🟡7：幂等 add 早返回前校验目录健康（匹配 source 的托管 git clone）；空目录/缺失
-            // 走 staged swap 自愈，非 git 非空/无效 .git/无关 git 仓 fail-closed 保留用户内容。
-            match validate_existing_swap_target(
+            // #326 八轮 🟡7/十轮 🟡8：幂等 add 早返回前校验目录健康（非破坏性复用校验：接受合法 worktree）；
+            // 空目录/缺失走 staged swap 自愈，非 git 非空/无效 .git/无关 git 仓 fail-closed 保留用户内容。
+            match validate_existing_clone_reuse_target(
                 &final_dir,
                 &name,
                 &source,
@@ -810,6 +926,7 @@ pub async fn add_marketplace(
                         no_clone: false,
                         changed: false,
                         created: false,
+                        reused_existing: false,
                         flags_updated,
                     });
                 }
@@ -826,6 +943,45 @@ pub async fn add_marketplace(
                     }
                     return Err(e.into());
                 }
+            }
+            let prepared = match prepared.take() {
+                Some(p) => p,
+                None => {
+                    match prepare_add_clone(&source, request.expected_name.as_deref(), home, env)
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if flags_updated {
+                                rollback_marketplace_auto_update(
+                                    home,
+                                    env,
+                                    &name,
+                                    &source,
+                                    prior_auto_update.as_ref(),
+                                );
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+            };
+            if prepared.manifest_name != name {
+                if flags_updated {
+                    rollback_marketplace_auto_update(
+                        home,
+                        env,
+                        &name,
+                        &source,
+                        prior_auto_update.as_ref(),
+                    );
+                }
+                return Err(GovernanceError::Validation(
+                    MarketplaceStageError::ExpectedNameMismatch {
+                        expected: name,
+                        actual: prepared.manifest_name,
+                    },
+                ));
             }
             let snapshot = registry.clone();
             let committed = match commit_prepared_marketplace(
@@ -897,14 +1053,15 @@ pub async fn add_marketplace(
                 no_clone: false,
                 changed: true,
                 created: false,
+                reused_existing: false,
                 flags_updated,
             })
         }
         RegistrationClaim::Inserted => {
             let snapshot = registry.clone();
-            // #326 九轮 🟡8：known 缺失但目录已有匹配 source 的健康 clone（含用户文件/本地提交）时优先
+            // #326 九/十轮 🟡8：known 缺失但目录已有匹配 source 的健康 clone（含用户文件/本地提交）时优先
             // 复用并登记，不 swap 覆盖；无法证明托管/异源则 fail-closed 保留旧目录。
-            let existing_managed = match validate_existing_swap_target(
+            let existing_managed = match validate_existing_clone_reuse_target(
                 &final_dir,
                 &name,
                 &source,
@@ -920,20 +1077,27 @@ pub async fn add_marketplace(
                 }
             };
             if existing_managed {
-                // 现有 clone 的清单身份也须与本次注册名一致（不健康则 fail-closed 保留旧树）。
-                let existing_manifest_name_ok = read_marketplace_manifest(&final_dir)
-                    .ok()
-                    .and_then(|m| crate::skills::manifest::marketplace_manifest_name(&m).ok())
-                    .as_deref()
-                    == Some(name.as_str());
-                if !existing_manifest_name_ok {
+                // 现有 clone 的清单身份也须与本次注册名一致；可读但改名 → ManifestNameChanged（非 Unreadable），
+                // 缺失/非法/不可读按具体错误 fail-closed 保留旧树。
+                let existing_manifest_name = match read_existing_clone_manifest_name(&final_dir) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        rollback_marketplace_registration(home, env, &name, &source);
+                        return Err(GovernanceError::Validation(e));
+                    }
+                };
+                if existing_manifest_name != name {
                     rollback_marketplace_registration(home, env, &name, &source);
                     return Err(GovernanceError::Validation(
-                        MarketplaceStageError::ManifestUnreadable,
+                        MarketplaceStageError::ManifestNameChanged {
+                            marketplace: name.clone(),
+                            baseline: name.clone(),
+                            incoming: existing_manifest_name,
+                        },
                     ));
                 }
                 // 复用既有 clone（不 swap/不删用户文件或本地提交）；丢弃仅用于 name 解析的 staging clone。
-                drop(prepared);
+                drop(prepared.take());
                 let staged = materialize_marketplace_clone(
                     &name,
                     &source,
@@ -964,8 +1128,32 @@ pub async fn add_marketplace(
                     no_clone: false,
                     changed: true,
                     created: true,
+                    reused_existing: true,
                     flags_updated: false,
                 });
+            }
+            let prepared = match prepared.take() {
+                Some(p) => p,
+                None => {
+                    match prepare_add_clone(&source, request.expected_name.as_deref(), home, env)
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            rollback_marketplace_registration(home, env, &name, &source);
+                            return Err(e);
+                        }
+                    }
+                }
+            };
+            if prepared.manifest_name != name {
+                rollback_marketplace_registration(home, env, &name, &source);
+                return Err(GovernanceError::Validation(
+                    MarketplaceStageError::ExpectedNameMismatch {
+                        expected: name,
+                        actual: prepared.manifest_name,
+                    },
+                ));
             }
             let committed = match commit_prepared_marketplace(
                 prepared,
@@ -1021,6 +1209,7 @@ pub async fn add_marketplace(
                 no_clone: false,
                 changed: true,
                 created: true,
+                reused_existing: false,
                 flags_updated: false,
             })
         }
@@ -4548,7 +4737,10 @@ mod tests {
         )
         .await
         .expect("existing managed same-source clone should be reused");
-        assert!(outcome.changed && outcome.created, "{outcome:?}");
+        assert!(
+            outcome.changed && outcome.created && outcome.reused_existing,
+            "{outcome:?}"
+        );
         assert_eq!(rev_parse(&final_dir, "HEAD"), head_before);
         assert_eq!(
             fs::read(final_dir.join("USER-KEEP.txt")).unwrap(),
@@ -4568,6 +4760,262 @@ mod tests {
                 .marketplaces
                 .contains_key("acme"),
             "复用路径仍须登记 known_marketplaces"
+        );
+    }
+
+    /// #326 十轮 🟡4：known 缺失 + 既有同源健康 clone，同时 installedPlugins 存在 `<plugin>@<name>`
+    /// 引用——复用既有绑定（origin+清单名已证）应豁免引用守卫并成功登记，不误报 MarketplaceNameReferenced。
+    #[tokio::test]
+    async fn add_reuses_existing_same_source_clone_with_installed_reference_326() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        let repo = dir.path().join("repo");
+        let src = build_repo(&repo, "acme");
+        let url = src["url"].as_str().unwrap().to_string();
+        let final_dir = home.join("marketplace/acme");
+        fs::create_dir_all(final_dir.parent().unwrap()).unwrap();
+        git(&["clone", "-q", &url, final_dir.to_str().unwrap()], home);
+        fs::write(final_dir.join("USER-KEEP.txt"), b"important user content").unwrap();
+        let head_before = rev_parse(&final_dir, "HEAD");
+        crate::settings::store::update_installed_plugins_intent(
+            |file| {
+                file.account
+                    .installed_plugins
+                    .insert("audit@acme".to_string());
+            },
+            Some(home),
+            Some(&env),
+        )
+        .unwrap();
+
+        let mut registry = SkillRegistry::new();
+        let outcome = add_marketplace(
+            &mut registry,
+            home,
+            Some(&env),
+            &url,
+            AddMarketplaceParams::default(),
+        )
+        .await
+        .expect("same-source healthy existing clone should be reused despite intent reference");
+        assert!(
+            outcome.changed && outcome.created && outcome.reused_existing,
+            "{outcome:?}"
+        );
+        assert_eq!(rev_parse(&final_dir, "HEAD"), head_before);
+        assert_eq!(
+            fs::read(final_dir.join("USER-KEEP.txt")).unwrap(),
+            b"important user content"
+        );
+        assert!(registry.contains("audit:code-review"));
+        assert!(
+            load_installed_plugins_intent_strict(Some(home), Some(&env))
+                .unwrap()
+                .account
+                .installed_plugins
+                .contains("audit@acme"),
+            "既有安装意图引用不得被改写/删除"
+        );
+        assert!(load_known_marketplaces_strict(Some(home), Some(&env))
+            .unwrap()
+            .account
+            .marketplaces
+            .contains_key("acme"));
+    }
+
+    /// #326 十轮 🟡5：复用本地同源 clone **先于任何上游 clone**——上游源不可用（删除）时 add 仍成功
+    /// （零 clone），且重复 add 幂等同样不触网。
+    #[tokio::test]
+    async fn add_reuses_local_clone_without_cloning_when_upstream_unavailable_326() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        let repo = dir.path().join("repo");
+        let src = build_repo(&repo, "acme");
+        let url = src["url"].as_str().unwrap().to_string();
+        let final_dir = home.join("marketplace/acme");
+        fs::create_dir_all(final_dir.parent().unwrap()).unwrap();
+        git(&["clone", "-q", &url, final_dir.to_str().unwrap()], home);
+        fs::write(final_dir.join("LOCAL-COMMIT.txt"), b"local commit").unwrap();
+        git(&["add", "-A"], &final_dir);
+        git(&["commit", "-qm", "local change"], &final_dir);
+        fs::write(final_dir.join("USER-KEEP.txt"), b"important user content").unwrap();
+        let head_before = rev_parse(&final_dir, "HEAD");
+        // 上游 source 不可达：若实现仍先 prepare clone，则本用例会 CloneFailed。
+        fs::remove_dir_all(&repo).unwrap();
+
+        let mut registry = SkillRegistry::new();
+        let outcome = add_marketplace(
+            &mut registry,
+            home,
+            Some(&env),
+            &url,
+            AddMarketplaceParams::default(),
+        )
+        .await
+        .expect("local same-source clone must be reused without touching upstream");
+        assert!(
+            outcome.changed && outcome.created && outcome.reused_existing,
+            "{outcome:?}"
+        );
+        assert_eq!(rev_parse(&final_dir, "HEAD"), head_before);
+        assert_eq!(
+            fs::read(final_dir.join("USER-KEEP.txt")).unwrap(),
+            b"important user content"
+        );
+        assert_eq!(
+            fs::read(final_dir.join("LOCAL-COMMIT.txt")).unwrap(),
+            b"local commit"
+        );
+        assert!(registry.contains("audit:code-review"));
+
+        let mut registry2 = SkillRegistry::new();
+        let again = add_marketplace(
+            &mut registry2,
+            home,
+            Some(&env),
+            &url,
+            AddMarketplaceParams::default(),
+        )
+        .await
+        .expect("idempotent add must also reuse healthy local clone without cloning");
+        assert!(
+            !again.changed && !again.created && !again.reused_existing,
+            "{again:?}"
+        );
+        assert_eq!(rev_parse(&final_dir, "HEAD"), head_before);
+    }
+
+    /// #326 十轮 🟡8：非破坏性复用校验接受合法 git worktree（`.git` regular gitfile）；
+    /// add 复用/幂等 add 均复用而不 swap/改写 worktree 外部 gitdir，用户文件保留。
+    #[tokio::test]
+    async fn add_worktree_clone_reuse_and_idempotent_accepts_gitfile_326() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        let repo = dir.path().join("repo");
+        let src = build_repo(&repo, "acme");
+        let url = src["url"].as_str().unwrap().to_string();
+        git(&["remote", "add", "origin", &url], &repo);
+        let final_dir = home.join("marketplace/acme");
+        fs::create_dir_all(final_dir.parent().unwrap()).unwrap();
+        git(
+            &["worktree", "add", "-q", final_dir.to_str().unwrap()],
+            &repo,
+        );
+        assert!(
+            final_dir.join(".git").is_file(),
+            "worktree must carry regular gitfile"
+        );
+        fs::write(final_dir.join("USER-KEEP.txt"), b"important user content").unwrap();
+        let head_before = rev_parse(&final_dir, "HEAD");
+
+        let mut registry = SkillRegistry::new();
+        let outcome = add_marketplace(
+            &mut registry,
+            home,
+            Some(&env),
+            &url,
+            AddMarketplaceParams::default(),
+        )
+        .await
+        .expect("known-missing worktree clone should be reused non-destructively");
+        assert!(
+            outcome.changed && outcome.created && outcome.reused_existing,
+            "{outcome:?}"
+        );
+        assert!(
+            final_dir.join(".git").is_file(),
+            "worktree gitfile untouched"
+        );
+        assert_eq!(
+            fs::read(final_dir.join("USER-KEEP.txt")).unwrap(),
+            b"important user content"
+        );
+
+        let mut registry2 = SkillRegistry::new();
+        let again = add_marketplace(
+            &mut registry2,
+            home,
+            Some(&env),
+            &url,
+            AddMarketplaceParams::default(),
+        )
+        .await
+        .expect("idempotent add must accept legal worktree clone");
+        assert!(!again.changed && !again.created, "{again:?}");
+        assert!(
+            final_dir.join(".git").is_file(),
+            "worktree gitfile still untouched"
+        );
+        assert_eq!(rev_parse(&final_dir, "HEAD"), head_before);
+        assert_eq!(
+            fs::read(final_dir.join("USER-KEEP.txt")).unwrap(),
+            b"important user content"
+        );
+    }
+
+    /// #326 十轮 🟡10：复用分支遇到**可读但改名**的既有清单 → ManifestNameChanged（非 Unreadable），
+    /// 回滚本次 known 注册、保留旧目录与用户文件。
+    #[tokio::test]
+    async fn add_reuse_readable_manifest_name_mismatch_returns_name_changed_326() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        let repo = dir.path().join("repo");
+        let src = build_repo(&repo, "acme");
+        let url = src["url"].as_str().unwrap().to_string();
+        let final_dir = home.join("marketplace/acme");
+        fs::create_dir_all(final_dir.parent().unwrap()).unwrap();
+        git(&["clone", "-q", &url, final_dir.to_str().unwrap()], home);
+        let manifest_path = final_dir.join(".tfrobot-plugin/marketplace.json");
+        let mut manifest: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest["name"] = json!("acme-renamed");
+        fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+        fs::write(final_dir.join("USER-KEEP.txt"), b"important user content").unwrap();
+
+        let mut registry = SkillRegistry::new();
+        let err = add_marketplace(
+            &mut registry,
+            home,
+            Some(&env),
+            &url,
+            AddMarketplaceParams::default(),
+        )
+        .await
+        .expect_err("readable renamed manifest on reuse path must fail closed");
+        match err {
+            GovernanceError::Validation(MarketplaceStageError::ManifestNameChanged {
+                marketplace,
+                baseline,
+                incoming,
+            }) => {
+                assert_eq!(marketplace, "acme");
+                assert_eq!(baseline, "acme");
+                assert_eq!(incoming, "acme-renamed");
+            }
+            other => panic!("expected ManifestNameChanged, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read(final_dir.join("USER-KEEP.txt")).unwrap(),
+            b"important user content"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(&manifest_path).unwrap()).unwrap()
+                ["name"],
+            json!("acme-renamed"),
+            "既有清单内容不得被改写"
+        );
+        assert!(registry.is_empty());
+        assert!(
+            !load_known_marketplaces_strict(Some(home), Some(&env))
+                .unwrap()
+                .account
+                .marketplaces
+                .contains_key("acme"),
+            "失败须回滚本次 known 注册"
         );
     }
 

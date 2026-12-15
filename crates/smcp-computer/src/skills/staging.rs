@@ -2384,13 +2384,16 @@ pub(crate) enum MarketplaceFailureClass {
     ManifestPathUnsafe,
     /// manifest `plugins` 缺失/非数组（结构非法）。
     ManifestStructureInvalid,
+    /// #326 十轮 🟡9：既有 clone 的 untracked 文件保全冲突/复制失败——可恢复的降级错误（旧 catalog 仍可用），
+    /// 不等同于目录守卫拒绝（`SwapTargetUnmanaged` / 真路径守卫 `WorkDirIo`）。
+    UntrackedPreservationFailed,
 }
 
 /// 内部携带失败细分类的 stage 错误（不改变公开 [`MarketplaceStageError`] 变体）。
 #[derive(Debug)]
-struct ClassifiedStageError {
-    error: MarketplaceStageError,
-    class: Option<MarketplaceFailureClass>,
+pub(crate) struct ClassifiedStageError {
+    pub(crate) error: MarketplaceStageError,
+    pub(crate) class: Option<MarketplaceFailureClass>,
 }
 
 impl ClassifiedStageError {
@@ -2622,13 +2625,15 @@ pub(crate) fn validate_marketplace_manifest_for_offline_reuse(
     apply_manifest_policy(registered, baseline, &load).map_err(|ce| ce.error)
 }
 
-/// 统一离线复用校验（#326 六轮）：清单/baseline 校验 + **git 仓库根**校验。
+/// 统一离线复用校验（#326 六轮/十轮）：清单/baseline 校验 + 共享 existing-clone 身份校验
+/// （路径 + git 仓库根 + origin 同源 + gitfile 策略：非破坏性复用允许合法 worktree gitfile，拒绝 `.git` symlink）。
 ///
-/// reconciler / materialize_plugin(离线账本重建) / staging helper 共用，避免「phase1 复用校验通过但
-/// phase1.5/2 因非 git catalog 半恢复」的口径漂移。失败 fail-closed，零读写。
+/// reconciler / materialize_plugin(离线账本重建) / staging helper / ensure 共用，避免「phase1 复用校验通过但
+/// phase1.5/2 因非 git catalog 或异源仓半恢复」的口径漂移。失败 fail-closed，零读写。
 pub(crate) async fn validate_marketplace_clone_offline_reuse(
     registered: &str,
     baseline: Option<&str>,
+    source: &Value,
     clone_dir: &Path,
     home: &Path,
     timeout: Duration,
@@ -2641,6 +2646,13 @@ pub(crate) async fn validate_marketplace_clone_offline_reuse(
             marketplace = %untrusted_name_for_display(registered),
             "offline marketplace clone is not a git repository root; refusing reuse"
         );
+        return Err(MarketplaceStageError::WorkDirIo {
+            marketplace: registered.to_string(),
+        });
+    }
+    if !validate_existing_git_clone_target(clone_dir, registered, source, timeout, env, true)
+        .await?
+    {
         return Err(MarketplaceStageError::WorkDirIo {
             marketplace: registered.to_string(),
         });
@@ -3239,21 +3251,26 @@ impl CommittedMarketplace {
     }
 }
 
-/// 校验既有 swap 目标：不存在/空非 git 目录 → `Ok(false)`（可自愈替换）；有效 git 仓库根且 origin 与
-/// 请求 source 同源 → `Ok(true)`（托管 clone）；其它非 git 非空/非仓库根/`.git` symlink/origin 不匹配 →
-/// `Err(SwapTargetUnmanaged)` fail-closed 保留旧目录与用户内容。
-pub(crate) async fn validate_existing_swap_target(
+/// 共享 existing-clone 身份校验（#326 十轮 🟡7/🟡8）：
+/// 路径元数据（symlink/非目录拒绝）+ `.git` 策略（symlink 拒绝；`allow_gitfile` 决定 worktree regular gitfile
+/// 是否允许）+ git 仓库根 + origin 同源。返回 `Ok(true)` = 健康托管 clone；`Ok(false)` = 缺失/空非 git 目录；
+/// 其它不合法 fail-closed（保留旧内容）。
+///
+/// - `allow_gitfile=false`（swap / fetch 原地改写路径）：仅接受真实 `.git` 目录——regular gitfile（worktree）
+///   可能指向受管边界外的 gitdir，swap 会令主仓 worktree 悬空、refresh 可能改写外部 gitdir。
+/// - `allow_gitfile=true`（非破坏性复用：add 幂等/复用、离线校验）：接受合法 worktree gitfile；只读/物化
+///   不改写 git 元数据。
+async fn validate_existing_git_clone_target(
     final_dir: &Path,
     name: &str,
     source: &Value,
     timeout: Duration,
     env: Option<&EnvMap>,
+    allow_gitfile: bool,
 ) -> Result<bool, MarketplaceStageError> {
-    if !final_dir.exists() {
-        return Ok(false);
-    }
     let meta = match std::fs::symlink_metadata(final_dir) {
         Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(_) => {
             return Err(MarketplaceStageError::WorkDirIo {
                 marketplace: name.to_string(),
@@ -3266,12 +3283,12 @@ pub(crate) async fn validate_existing_swap_target(
         });
     }
     if let Ok(git_meta) = std::fs::symlink_metadata(final_dir.join(".git")) {
-        // #326 九轮 🟡7：仅接受真实 `.git` 目录；symlink 或 regular gitfile（如外部 worktree gitdir）
-        // 可能指向受管边界外的仓库（refresh fetch/reset 可改写外部 gitdir、swap 令主仓 worktree 悬空）。
-        if git_meta.file_type().is_symlink() || !git_meta.is_dir() {
+        let is_gitfile = !git_meta.is_dir();
+        if git_meta.file_type().is_symlink() || (is_gitfile && !allow_gitfile) {
             tracing::error!(
                 marketplace = name,
-                "swap target .git is not a directory (symlink/gitfile); refusing swap (preserve user content)"
+                allow_gitfile,
+                "existing clone .git is a symlink or disallowed gitfile; refusing (preserve user content)"
             );
             return Err(MarketplaceStageError::SwapTargetUnmanaged {
                 marketplace: name.to_string(),
@@ -3285,7 +3302,7 @@ pub(crate) async fn validate_existing_swap_target(
         if non_empty {
             tracing::error!(
                 marketplace = name,
-                "swap target exists, is not a valid git repository root, and contains files; refusing swap (preserve user content)"
+                "existing directory is not a valid git repository root and contains files; refusing (preserve user content)"
             );
             return Err(MarketplaceStageError::SwapTargetUnmanaged {
                 marketplace: name.to_string(),
@@ -3297,7 +3314,7 @@ pub(crate) async fn validate_existing_swap_target(
     let Some(origin) = git_remote_origin(final_dir, timeout, env).await else {
         tracing::error!(
             marketplace = name,
-            "swap target git repository has no readable origin; refusing swap (preserve user content)"
+            "existing clone git repository has no readable origin; refusing (preserve user content)"
         );
         return Err(MarketplaceStageError::SwapTargetUnmanaged {
             marketplace: name.to_string(),
@@ -3311,13 +3328,38 @@ pub(crate) async fn validate_existing_swap_target(
     if !same {
         tracing::error!(
             marketplace = name,
-            "swap target git origin does not match requested source; refusing swap (preserve user content)"
+            "existing clone git origin does not match requested source; refusing (preserve user content)"
         );
         return Err(MarketplaceStageError::SwapTargetUnmanaged {
             marketplace: name.to_string(),
         });
     }
     Ok(true)
+}
+
+/// 校验既有 swap 目标：不存在/空非 git 目录 → `Ok(false)`（可自愈替换）；有效 git 仓库根且 origin 与
+/// 请求 source 同源 → `Ok(true)`（托管 clone）；其它非 git 非空/非仓库根/`.git` symlink/regular gitfile
+/// （git worktree 外部 gitdir）/origin 不匹配 → `Err(SwapTargetUnmanaged)` fail-closed 保留旧目录与用户内容。
+pub(crate) async fn validate_existing_swap_target(
+    final_dir: &Path,
+    name: &str,
+    source: &Value,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Result<bool, MarketplaceStageError> {
+    validate_existing_git_clone_target(final_dir, name, source, timeout, env, false).await
+}
+
+/// 非破坏性复用校验（add 幂等/复用；#326 十轮 🟡8）：与 [`validate_existing_swap_target`] 同样校验路径、
+/// git 仓库根与 origin 同源，但**允许**合法 worktree regular gitfile（不会 swap/改写外部 gitdir）。
+pub(crate) async fn validate_existing_clone_reuse_target(
+    final_dir: &Path,
+    name: &str,
+    source: &Value,
+    timeout: Duration,
+    env: Option<&EnvMap>,
+) -> Result<bool, MarketplaceStageError> {
+    validate_existing_git_clone_target(final_dir, name, source, timeout, env, true).await
 }
 
 /// 把 staging clone 原子换入 `<home>/marketplace/<name>`（旧内容先移入 `.trash`）/ Swap into place.
@@ -3892,7 +3934,7 @@ async fn git_reset_hard(
 ///
 /// 该半部供两条路径复用：① [`refresh_marketplace_clone`]（refresh/reconcile：刷新后物化）；
 /// ② `install_plugin{refresh:true}` 的**物化前改名校验**（拒绝时任何外部 plugin clone / registry 都未触碰）。
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) async fn refresh_marketplace_working_copy(
     name: &str,
     source: &Value,
@@ -3907,7 +3949,7 @@ pub(crate) async fn refresh_marketplace_working_copy(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn refresh_marketplace_working_copy_classified(
+pub(crate) async fn refresh_marketplace_working_copy_classified(
     name: &str,
     source: &Value,
     home: &Path,
@@ -4194,11 +4236,12 @@ async fn refresh_working_copy_via_staged_clone(
                 error = %e,
                 "refresh: untracked file collision or copy failure; keeping old clone"
             );
-            return Err(ClassifiedStageError::plain(
-                MarketplaceStageError::WorkDirIo {
+            return Err(ClassifiedStageError {
+                error: MarketplaceStageError::WorkDirIo {
                     marketplace: name.to_string(),
                 },
-            ));
+                class: Some(MarketplaceFailureClass::UntrackedPreservationFailed),
+            });
         }
     }
     let committed = swap_staged_into_place(staged, home, name, source, timeout, env)
@@ -4336,7 +4379,7 @@ pub(crate) async fn stage_marketplace_offline_or_clone_guarded(
     if clone_dir.exists() {
         // 既有 clone：统一离线校验；不合法 fail-closed（不触网、不改写），只有缺失 clone 才 guarded clone。
         let decision = match validate_marketplace_clone_offline_reuse(
-            name, baseline, &clone_dir, home, timeout, env,
+            name, baseline, source, &clone_dir, home, timeout, env,
         )
         .await
         {
@@ -9037,6 +9080,105 @@ mod tests {
         assert!(
             worktree.join(".git").is_file(),
             "worktree gitfile untouched"
+        );
+    }
+
+    /// #326 十轮 🟡7/🟡8：非破坏性复用校验接受合法 git worktree（`.git` gitfile），但共享离线复用
+    /// 校验仍要求 origin 同源（异源同名清单拒绝）；`.git` symlink 依然拒绝。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn validate_existing_clone_reuse_worktree_and_hetero_origin_326() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let timeout = Duration::from_secs(10);
+        let source = serde_json::json!({"type": "git", "url": "https://example.com/acme.git"});
+        let main = tmp.path().join("main-repo");
+        fs::create_dir_all(main.join(".tfrobot-plugin")).unwrap();
+        fs::write(
+            main.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"acme","plugins":[]}"#,
+        )
+        .unwrap();
+        git(&["init", "-q"], &main);
+        git(
+            &["remote", "add", "origin", "https://example.com/acme.git"],
+            &main,
+        );
+        git(&["add", "-A"], &main);
+        git(&["commit", "-qm", "init"], &main);
+        let worktree = tmp.path().join("worktree");
+        git(
+            &["worktree", "add", "-q", worktree.to_str().unwrap()],
+            &main,
+        );
+        assert!(worktree.join(".git").is_file());
+        assert!(
+            validate_existing_clone_reuse_target(&worktree, "acme", &source, timeout, None)
+                .await
+                .unwrap(),
+            "non-destructive reuse must accept legal worktree gitfile"
+        );
+        let decision = validate_marketplace_clone_offline_reuse(
+            "acme",
+            Some("acme"),
+            &source,
+            &worktree,
+            tmp.path(),
+            timeout,
+            None,
+        )
+        .await
+        .expect("offline reuse must accept managed worktree with matching origin");
+        assert_eq!(decision.applied_baseline.as_deref(), Some("acme"));
+
+        // 异源 git 仓 + 同名合法 manifest → 共享离线复用校验拒绝。
+        let hetero = tmp.path().join("hetero");
+        fs::create_dir_all(hetero.join(".tfrobot-plugin")).unwrap();
+        fs::write(
+            hetero.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"acme","plugins":[]}"#,
+        )
+        .unwrap();
+        fs::write(hetero.join("KEEP.txt"), b"keep").unwrap();
+        git(&["init", "-q"], &hetero);
+        git(
+            &["remote", "add", "origin", "https://example.com/other.git"],
+            &hetero,
+        );
+        git(&["add", "-A"], &hetero);
+        git(&["commit", "-qm", "init"], &hetero);
+        let err = validate_marketplace_clone_offline_reuse(
+            "acme",
+            Some("acme"),
+            &source,
+            &hetero,
+            tmp.path(),
+            timeout,
+            None,
+        )
+        .await
+        .expect_err("hetero-origin same-name manifest must be rejected by offline reuse");
+        assert!(
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
+        );
+        assert_eq!(fs::read(hetero.join("KEEP.txt")).unwrap(), b"keep");
+
+        // `.git` symlink → 非破坏性复用仍拒绝（只允许 regular worktree gitfile）。
+        let link_git = tmp.path().join("link-git");
+        fs::create_dir_all(link_git.join(".tfrobot-plugin")).unwrap();
+        fs::write(
+            link_git.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"acme","plugins":[]}"#,
+        )
+        .unwrap();
+        symlink(main.join(".git"), link_git.join(".git")).unwrap();
+        let err = validate_existing_clone_reuse_target(&link_git, "acme", &source, timeout, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MarketplaceStageError::SwapTargetUnmanaged { .. }),
+            "{err:?}"
         );
     }
 }

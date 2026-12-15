@@ -66,6 +66,22 @@ fn git_init_commit(repo: &Path) {
     }
 }
 
+fn git_remote_add(repo: &Path, url: &str) {
+    let out = std::process::Command::new("git")
+        .args(["remote", "add", "origin", url])
+        .current_dir(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", repo)
+        .output()
+        .expect("git available");
+    assert!(
+        out.status.success(),
+        "git remote add origin {url}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// user-scope（XDG）锚到 `<tmp>/xdg`，隔离宿主 `~/.config`。
 fn xdg_env(td: &TempDir) -> EnvMap {
     std::iter::once((
@@ -426,6 +442,11 @@ async fn governance_boot_degrades_structured_and_runtime_recovery_clears() {
     )
     .unwrap();
     git_init_commit(&mp_dir);
+    // #326 十轮：恢复的 catalog 必须是 known source 同源的托管 clone（共享离线复用校验）。
+    git_remote_add(
+        &mp_dir,
+        &format!("file://{}/nonexistent-repo", td.path().display()),
+    );
     let plugin_root = td.path().join("home").join("plugins").join("audit");
     std::fs::create_dir_all(&plugin_root).unwrap();
     update_installed_plugins(

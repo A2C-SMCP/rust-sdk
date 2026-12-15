@@ -47,7 +47,10 @@ use super::super::scope::{
     load_settings_file, merge_layers, resolve_cwd, user_settings_path, workdir_local_settings_path,
     workdir_project_settings_path, EnvMap,
 };
-use super::super::store::{load_installed_plugins_intent, load_known_marketplaces};
+use super::super::store::{
+    installed_plugins_intent_path, known_marketplaces_path, load_installed_plugins_intent_strict,
+    load_known_marketplaces_strict,
+};
 
 /// 快照 schema 版本（独立于协议版本）/ snapshot schema version (independent of PROTOCOL_VERSION)。
 pub const SNAPSHOT_VERSION: u32 = 1;
@@ -454,9 +457,21 @@ pub fn resolve_snapshot(args: SnapshotArgs<'_>) -> ComputerConfigSnapshot {
     let mcp = McpConfigView { servers };
 
     // --- marketplace 治理 / marketplace governance ---
-    let mk_ledger = load_known_marketplaces(home, env);
-    let mut known: Vec<MarketplaceView> = Vec::with_capacity(mk_ledger.account.marketplaces.len());
-    for (name, entry) in &mk_ledger.account.marketplaces {
+    // #326 十轮 🟡6：只读快照必须 strict 读取治理状态（不触发 loose `.corrupt-*` 改名/备份）；
+    // 损坏 → 降级空投影 + 诊断（含路径/原因，脱敏后输出）。
+    let mk_account = match load_known_marketplaces_strict(home, env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            diagnostics.push(governance_store_validation_error(
+                "known_marketplaces.json",
+                &known_marketplaces_path(home, env),
+                &e,
+            ));
+            Default::default()
+        }
+    };
+    let mut known: Vec<MarketplaceView> = Vec::with_capacity(mk_account.marketplaces.len());
+    for (name, entry) in &mk_account.marketplaces {
         provenance.insert(
             EntityKey::Marketplace(name.clone()),
             ProvenanceScope::Intent,
@@ -476,10 +491,20 @@ pub fn resolve_snapshot(args: SnapshotArgs<'_>) -> ComputerConfigSnapshot {
     };
 
     // --- plugin 意图（权威）+ enabledPlugins（合并 + 逐键 origin）/ plugin intent + enablement ---
-    let intent = load_installed_plugins_intent(home, env);
+    let intent_account = match load_installed_plugins_intent_strict(home, env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            diagnostics.push(governance_store_validation_error(
+                "installed_plugins_intent.json",
+                &installed_plugins_intent_path(home, env),
+                &e,
+            ));
+            Default::default()
+        }
+    };
     let mut installed: Vec<PluginRecordView> =
-        Vec::with_capacity(intent.account.installed_plugins.len());
-    for id in &intent.account.installed_plugins {
+        Vec::with_capacity(intent_account.installed_plugins.len());
+    for id in &intent_account.installed_plugins {
         provenance.insert(EntityKey::Plugin(id.clone()), ProvenanceScope::Intent);
         installed.push(PluginRecordView {
             id: id.clone(),
@@ -536,6 +561,22 @@ pub fn resolve_snapshot(args: SnapshotArgs<'_>) -> ComputerConfigSnapshot {
 // ===========================================================================
 // 内部辅助 / Internal helpers
 // ===========================================================================
+
+/// 治理状态 strict 读失败 → snapshot field-level 诊断（脱敏 reason/source_path；不触发备份/改名）。
+fn governance_store_validation_error(
+    field: &str,
+    path: &Path,
+    error: &super::super::store::SettingsStoreError,
+) -> SettingsValidationError {
+    SettingsValidationError {
+        scope: SettingsScope::User,
+        field: field.to_string(),
+        reason: super::super::redaction::sanitize_settings_reason(&error.to_string()),
+        source_path: Some(super::super::redaction::sanitize_source_path(
+            &path.to_string_lossy(),
+        )),
+    }
+}
 
 /// 一层 settings（scope 标签 + cleaned map）/ one settings layer: scope tag + cleaned map.
 type ScopedLayer = (ProvenanceScope, Map<String, Value>);
@@ -1623,5 +1664,59 @@ mod tests {
             "实得 {:?}",
             d.source_path
         );
+    }
+
+    /// #326 十轮 🟡6：配置快照读取 corrupt known/intent 必须 strict 降级 + 诊断，不触发 loose
+    /// `.corrupt-*` 改名/备份；损坏文件逐字节不变、无 lock/备份副作用。
+    #[test]
+    fn snapshot_corrupt_governance_stores_strict_no_backup_326() {
+        for (case, filename) in [
+            ("known", "known_marketplaces.json"),
+            ("intent", "installed_plugins_intent.json"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let env = xdg_env(&tmp);
+            let home = tmp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let path = home.join(filename);
+            let corrupt = b"{ definitely not valid json";
+            std::fs::write(&path, corrupt).unwrap();
+
+            let snap = resolve_snapshot(SnapshotArgs {
+                cwd: Some(tmp.path()),
+                env: Some(&env),
+                home: Some(&home),
+                managed_mcp_path: Some(&no_managed(&tmp)),
+                ..Default::default()
+            });
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                corrupt,
+                "{case}: corrupt store must remain byte-identical (strict read, no backup/rename)"
+            );
+            assert!(
+                snap.diagnostics.iter().any(|d| {
+                    d.field == filename
+                        && d.reason.contains(filename)
+                        && d.source_path
+                            .as_deref()
+                            .is_some_and(|p| p.ends_with(filename))
+                }),
+                "{case}: missing store diagnostic: {:?}",
+                snap.diagnostics
+            );
+            assert!(snap.marketplace.known.is_empty(), "{case}");
+            assert!(snap.plugins.installed.is_empty(), "{case}");
+            let names: Vec<String> = std::fs::read_dir(&home)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                names,
+                vec![filename.to_string()],
+                "{case}: no backup/lock files"
+            );
+        }
     }
 }

@@ -341,6 +341,28 @@ pub async fn marketplace_add(
                             file.account.marketplaces.shift_remove(&name);
                             ((), true)
                         });
+                    } else if outcome.reused_existing {
+                        // #326 十轮 🔴1：复用既有目录 clone 不拥有该目录树——trust 失败只注销本次
+                        // 注册的 SKILL 与 known 条目，绝不 prune/删除用户文件、本地提交或外部树。
+                        crate::settings::reconciler::unregister_marketplace_skills(
+                            registry,
+                            &outcome.name,
+                            None,
+                        );
+                        let name = outcome.name.clone();
+                        if let Err(cleanup_err) =
+                            update_known_marketplaces_checked_strict(Some(home), env, |file| {
+                                let removed =
+                                    file.account.marketplaces.shift_remove(&name).is_some();
+                                ((), removed)
+                            })
+                        {
+                            tracing::warn!(
+                                marketplace = %outcome.name,
+                                error = %cleanup_err,
+                                "failed to remove known entry after trust write failure on reused clone"
+                            );
+                        }
                     } else {
                         let pruned = crate::settings::reconciler::prune_marketplaces(
                             std::slice::from_ref(&outcome.name),
@@ -464,7 +486,17 @@ pub fn marketplace_list(home: &Path, env: Option<&EnvMap>, json_output: bool) ->
 
 /// marketplace 详情：URL / clone 路径 / commit / plugins[] / auto_update / trusted。
 pub fn marketplace_info(home: &Path, env: Option<&EnvMap>, name: &str, json_output: bool) -> i32 {
-    let mps = load_mps(home, env);
+    // #326 十轮 🟡12：按名单查详情遇 corrupt known 必须报 strict 读失败，不得误报 unknown marketplace。
+    let mps = match load_known_marketplaces_strict(Some(home), env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            return err(
+                &format!("failed to read known_marketplaces.json strictly: {e}"),
+                json_output,
+                EXIT_USER_ERROR,
+            )
+        }
+    };
     let display_name = untrusted_name_for_display(name);
     let Some(rec) = mps.marketplaces.get(name) else {
         return err(
@@ -1644,6 +1676,112 @@ mod tests {
         );
     }
 
+    /// #326 十轮 🔴1：add 复用既有同源 clone 后 trust 写入失败——补偿只撤本次 known 条目与本次注册
+    /// SKILL，**绝不** prune/删除复用目录（含本地提交/未跟踪用户文件/外部插件树）。
+    #[tokio::test]
+    async fn trust_write_failure_reused_existing_clone_preserves_user_content_326() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let env = test_env(home);
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".tfrobot-plugin")).unwrap();
+        std::fs::write(
+            repo.join(".tfrobot-plugin/marketplace.json"),
+            json!({"name": "team-tools", "plugins": [{"name": "audit", "source": "./plugins/audit"}]})
+                .to_string(),
+        )
+        .unwrap();
+        let skill = repo.join("plugins/audit/skills/code-review");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: code-review\ndescription: review code\n---\nbody",
+        )
+        .unwrap();
+        git(&["init", "-q"], &repo);
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "init"], &repo);
+        let url = format!("file://{}", repo.display());
+        let final_dir = home.join("marketplace/team-tools");
+        std::fs::create_dir_all(final_dir.parent().unwrap()).unwrap();
+        git(
+            &["clone", "-q", &url, final_dir.to_string_lossy().as_ref()],
+            home,
+        );
+        std::fs::write(final_dir.join("LOCAL-COMMIT.txt"), b"local commit").unwrap();
+        git(&["add", "-A"], &final_dir);
+        git(&["commit", "-qm", "local change"], &final_dir);
+        std::fs::write(final_dir.join("USER-KEEP.txt"), b"important user content").unwrap();
+        let head = |dir: &std::path::Path| -> Vec<u8> {
+            let out = std::process::Command::new("git")
+                .args(["-C", dir.to_str().unwrap(), "rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            out.stdout
+        };
+        let head_before = head(&final_dir);
+        // 外部插件树/盘外目录不应被补偿清扫。
+        let ext_root = home.join("marketplace/.plugins/team-tools/audit");
+        std::fs::create_dir_all(&ext_root).unwrap();
+        std::fs::write(ext_root.join("EXT-KEEP.txt"), b"external keep").unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("KEEP.txt"), b"outside keep").unwrap();
+
+        // 让 trust 写入失败：user settings 路径被目录占据。
+        let settings_path = user_settings_path(Some(&env));
+        std::fs::create_dir_all(&settings_path).unwrap();
+        let mut registry = SkillRegistry::new();
+        let code = marketplace_add(
+            &mut registry,
+            home,
+            Some(&env),
+            &url,
+            MarketplaceAddOptions {
+                trust: true,
+                json_output: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert!(
+            !load_known_marketplaces_strict(Some(home), Some(&env))
+                .unwrap()
+                .account
+                .marketplaces
+                .contains_key("team-tools"),
+            "trust 失败必须撤销本次 known 条目"
+        );
+        assert!(
+            !registry.contains("audit:code-review"),
+            "本次注册的 SKILL 必须注销"
+        );
+        assert!(registry.is_empty());
+        assert!(final_dir.is_dir(), "复用目录不得被 prune/删除");
+        assert_eq!(head(&final_dir), head_before, "本地提交 HEAD 必须保留");
+        assert_eq!(
+            std::fs::read(final_dir.join("USER-KEEP.txt")).unwrap(),
+            b"important user content",
+            "未跟踪用户文件必须保留"
+        );
+        assert_eq!(
+            std::fs::read(final_dir.join("LOCAL-COMMIT.txt")).unwrap(),
+            b"local commit",
+            "本地提交内容必须保留"
+        );
+        assert_eq!(
+            std::fs::read(ext_root.join("EXT-KEEP.txt")).unwrap(),
+            b"external keep",
+            "外部树不得被清理"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("KEEP.txt")).unwrap(),
+            b"outside keep"
+        );
+    }
+
     #[tokio::test]
     async fn add_duplicate_name_conflicts() {
         let dir = tempdir().unwrap();
@@ -2461,6 +2599,7 @@ mod tests {
             no_clone: true,
             changed: true,
             created: true,
+            reused_existing: false,
             flags_updated: false,
         };
         let payload = add_outcome_json(&outcome);
@@ -2640,17 +2779,22 @@ mod tests {
         .await;
         assert_eq!(code, EXIT_USER_ERROR);
         assert!(!changed);
+        assert_eq!(
+            marketplace_info(home, Some(&env), "acme", true),
+            EXIT_USER_ERROR,
+            "info 遇 corrupt known 必须报 strict 失败而非 unknown"
+        );
         assert_eq!(std::fs::read(&known).unwrap(), corrupt);
-        let names: Vec<String> = std::fs::read_dir(home)
+        let file_names: Vec<String> = std::fs::read_dir(home)
             .unwrap()
             .filter_map(Result::ok)
+            .filter(|e| e.path().is_file())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert!(
-            names
-                .iter()
-                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
-            "{names:?}"
+        assert_eq!(
+            file_names,
+            vec!["known_marketplaces.json".to_string()],
+            "strict 预检失败不得产生 .lock 旁车或备份: {file_names:?}"
         );
     }
 }

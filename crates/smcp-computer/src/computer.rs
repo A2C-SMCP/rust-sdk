@@ -3329,6 +3329,7 @@ impl<S: Session> Computer<S> {
             self.config_env(),
         )
         .err();
+        let preflight_failed = preflight_error.is_some();
         let mut boot_migration_store_error = None;
         let migration_ok = if let Some(e) = preflight_error {
             warn!(
@@ -3349,6 +3350,11 @@ impl<S: Session> Computer<S> {
                 }
             }
         };
+        let intent_exists = crate::settings::store::installed_plugins_intent_path(
+            Some(&self.skill_home()),
+            self.config_env(),
+        )
+        .exists();
         let recovery = if migration_ok {
             // #139：丢弃旧格式 `bundledMcpServers`（display-name 数组）——每条发 WARN、不做 name→id 映射；依赖集
             // 由紧随其后的 `reconcile_governance` 从 installedPlugins 意图重建。非幂等风险：无（无旧键 → 0 且不写盘）。
@@ -3363,10 +3369,19 @@ impl<S: Session> Computer<S> {
                 );
             }
             self.reconcile_governance(None, None).await
+        } else if preflight_failed && intent_exists {
+            // #326 十轮 🟡3：preflight 失败只阻断迁移/legacy cleanup 自身写入；intent 已存在时仍运行
+            // fail-closed 只读 recovery/reconcile（如 valid intent + corrupt ledger 仍可恢复 skills，
+            // 同时 report.store_read_failures 产出 GovernanceStateReadFailed 诊断；损坏文件零写）。
+            warn!(
+                "governance boot: strict preflight failed; skipping legacy cleanup/migration writes but running fail-closed read-only recovery/reconcile"
+            );
+            self.reconcile_governance(None, None).await
         } else {
-            // #326 五/六轮：迁移失败（如损坏/不可写 legacy 账本）或已存在 intent 内容损坏后不得继续 loose
-            // 读账本（legacy cleanup / recovery 会改名备份或写空 intent，永久跳过迁移）。跳过本轮治理恢复，
-            // 保持盘上字节不变；记入 Governance Degraded 诊断（生命周期 Degraded），下次启动重试迁移。
+            // #326 五/六轮：迁移失败（如损坏/不可写 legacy 账本）或已存在 intent 内容损坏且 preflight 失败
+            // 无 intent 可恢复时不得继续 loose 读账本（legacy cleanup / recovery 会改名备份或写空 intent，
+            // 永久跳过迁移）。跳过本轮治理恢复，保持盘上字节不变；记入 Governance Degraded 诊断
+            //（生命周期 Degraded），下次启动重试迁移/修复。
             warn!(
                 "governance boot: skipping legacy ledger cleanup and governance recovery after migration failure (non-blocking; ledger left untouched for retry)"
             );
@@ -15528,6 +15543,123 @@ mod tests {
         computer2.shutdown().await.unwrap();
     }
 
+    /// #326 十轮 🟡3：有效 intent + 有效 known + 有效 catalog + **损坏 ledger**——boot preflight 失败
+    /// 只阻止迁移/legacy cleanup 写入，intent 已存在仍运行 fail-closed 只读 reconcile：恢复 marketplace
+    /// skills，同时 ledger strict 读失败进 store_read_failures → GovernanceStateReadFailed 诊断；
+    /// 损坏 ledger 字节不变、零备份。
+    #[tokio::test]
+    async fn boot_up_valid_intent_corrupt_ledger_restores_skills_and_diagnoses_326() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("skill-home");
+        std::fs::create_dir_all(home.join("marketplace")).unwrap();
+        let env: EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            tmp.path().join("env-xdg").to_string_lossy().into_owned(),
+        ))
+        .collect();
+        let url = build_marketplace_repo95(&tmp.path().join("repo"));
+        let clone = home.join("marketplace/acme");
+        git95(
+            &[
+                "clone",
+                "-q",
+                &format!("file://{}", tmp.path().join("repo").display()),
+                clone.to_str().unwrap(),
+            ],
+            tmp.path(),
+        );
+        crate::settings::store::update_known_marketplaces(
+            {
+                let url = url.clone();
+                move |file| {
+                    file.account.marketplaces.insert(
+                        "acme".to_string(),
+                        crate::settings::KnownMarketplaceEntry {
+                            manifest_name_baseline: Some("acme".to_string()),
+                            source: serde_json::json!({"type": "git", "url": url}),
+                            extra: serde_json::Map::new(),
+                        },
+                    );
+                }
+            },
+            Some(&home),
+            Some(&env),
+        )
+        .unwrap();
+        let intent = crate::settings::store::installed_plugins_intent_path(Some(&home), Some(&env));
+        std::fs::write(
+            &intent,
+            r#"{"version":1,"installedPlugins":["audit@acme"]}"#,
+        )
+        .unwrap();
+        seed_user_settings_126(
+            &env,
+            serde_json::json!({ "enabledPlugins": { "audit@acme": true } }),
+        );
+        let ledger = crate::settings::store::installed_plugins_path(Some(&home), Some(&env));
+        let corrupt = b"{ definitely not valid json";
+        std::fs::write(&ledger, corrupt).unwrap();
+
+        let computer = Computer::new(
+            "c326boot-valid-intent",
+            SilentSession::new("s"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .with_skill_home(home.clone())
+        .with_blob_cache_root(tmp.path().join("blob"))
+        .with_config_dir(tmp.path().join("config"))
+        .with_config_env(env);
+        computer.boot_up().await.unwrap();
+
+        assert!(
+            computer
+                .skill_registry_arc()
+                .read()
+                .await
+                .resolve("audit:code-review")
+                .is_some(),
+            "valid intent + corrupt ledger boot must still recover marketplace skills (fail-closed read-only reconcile)"
+        );
+        assert_eq!(
+            std::fs::read(&ledger).unwrap(),
+            corrupt,
+            "损坏 ledger 必须逐字节不变（不得 loose 改名/备份/覆盖）"
+        );
+        let names: Vec<String> = std::fs::read_dir(&home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+            "不得产生 .corrupt-*.bak 备份: {names:?}"
+        );
+        let snap = computer.status().await;
+        assert_eq!(snap.lifecycle, LifecycleState::Degraded);
+        assert_eq!(snap.diagnostics.len(), 1, "{:?}", snap.diagnostics);
+        assert_eq!(
+            snap.diagnostics[0].code,
+            DiagnosticCode::GovernanceStateReadFailed
+        );
+        assert_eq!(
+            snap.diagnostics[0].operation,
+            DiagnosticOperation::ReadGovernanceState
+        );
+        assert!(
+            snap.diagnostics[0]
+                .message
+                .contains("installed_plugins.json"),
+            "{:?}",
+            snap.diagnostics
+        );
+        computer.shutdown().await.unwrap();
+    }
+
     /// #326 六轮：corrupt intent / known strict 读取失败——字节不变、不产生 `.corrupt-*.bak`，
     /// 并写 Governance Degraded 诊断（生命周期 Degraded）。
     #[tokio::test]
@@ -16375,18 +16507,37 @@ mod tests {
         let corrupt_known = b"{ definitely not valid json";
         std::fs::write(home.join("installed_plugins.json"), legacy_ledger).unwrap();
         std::fs::write(home.join("known_marketplaces.json"), corrupt_known).unwrap();
-        let snapshot = |dir: &std::path::Path| -> Vec<(String, Vec<u8>)> {
-            let mut out = Vec::new();
+        fn snapshot_tree(
+            base: &std::path::Path,
+            dir: &std::path::Path,
+            out: &mut Vec<(String, &'static str, Vec<u8>)>,
+        ) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let entry = entry.unwrap();
                 let path = entry.path();
-                if path.is_file() {
-                    out.push((
-                        entry.file_name().to_string_lossy().into_owned(),
-                        std::fs::read(&path).unwrap(),
-                    ));
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                let file_type = meta.file_type();
+                if file_type.is_symlink() {
+                    let target = std::fs::read_link(&path).unwrap();
+                    out.push((rel, "symlink", target.to_string_lossy().as_bytes().to_vec()));
+                } else if file_type.is_dir() {
+                    out.push((rel, "dir", Vec::new()));
+                    snapshot_tree(base, &path, out);
+                } else if file_type.is_file() {
+                    out.push((rel, "file", std::fs::read(&path).unwrap()));
+                } else {
+                    out.push((rel, "other", Vec::new()));
                 }
             }
+        }
+        let snapshot = |dir: &std::path::Path| -> Vec<(String, &'static str, Vec<u8>)> {
+            let mut out = Vec::new();
+            snapshot_tree(dir, dir, &mut out);
             out.sort_by(|a, b| a.0.cmp(&b.0));
             out
         };

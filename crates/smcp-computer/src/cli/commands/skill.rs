@@ -207,10 +207,13 @@ pub(crate) async fn rebuild_registry_with_context(
     let mut diagnostics: Vec<String> = Vec::new();
     // #326 九轮 🔴1/🟡4：迁移前先 strict preflight 三治理文件——任意损坏（如 known corrupt + legacy
     // ledger）时跳过迁移，避免先写空 intent / enabledPlugins；失败零写入。
+    // #326 十轮 🟡11：只有实际执行迁移失败才用迁移失败文案；preflight 失败是治理状态读取失败，
+    // 统一输出单条 strict read 诊断且不重复下方 known/intent strict loader 的同文件告警。
     let preflight = preflight_governance_stores_strict(Some(home), env);
-    if let Err(e) = preflight {
+    let preflight_failed = preflight.is_err();
+    if let Err(e) = &preflight {
         diagnostics.push(format!(
-            "v0.3.0 ledger-to-intent migration failed (non-blocking): {e}"
+            "governance state strict read failed (non-blocking): {e}"
         ));
     } else if let Err(e) = crate::settings::installer::migrate_ledger_to_intent_once(home, env) {
         // 迁移失败只返回诊断（caller 呈现一次；此处不重复 tracing）。
@@ -222,18 +225,22 @@ pub(crate) async fn rebuild_registry_with_context(
     let known = match load_known_marketplaces_strict(Some(home), env) {
         Ok(file) => file.account,
         Err(e) => {
-            diagnostics.push(format!(
-                "known_marketplaces.json strict read failed (degraded): {e}"
-            ));
+            if !preflight_failed {
+                diagnostics.push(format!(
+                    "known_marketplaces.json strict read failed (degraded): {e}"
+                ));
+            }
             Default::default()
         }
     };
     let installed = match load_installed_plugins_intent_strict(Some(home), env) {
         Ok(file) => file.account.installed_plugins,
         Err(e) => {
-            diagnostics.push(format!(
-                "installed_plugins_intent.json strict read failed (degraded): {e}"
-            ));
+            if !preflight_failed {
+                diagnostics.push(format!(
+                    "installed_plugins_intent.json strict read failed (degraded): {e}"
+                ));
+            }
             Default::default()
         }
     };
@@ -882,17 +889,12 @@ mod tests {
         let home = dir.path();
         let env = isolated_env(home);
         let repo = home.join("repo-a");
-        let _url =
+        let url =
             build_marketplace_repo_with_plugins(&repo, "mp-a", &[("alpha", "legacy content")]);
         let catalog = home.join("marketplace/mp-a");
         std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
         git(
-            &[
-                "clone",
-                "-q",
-                repo.to_str().unwrap(),
-                catalog.to_str().unwrap(),
-            ],
+            &["clone", "-q", url.as_str(), catalog.to_str().unwrap()],
             home,
         );
         update_known_marketplaces(
@@ -992,12 +994,22 @@ mod tests {
 
         let rebuilt = rebuild_registry_with_context(home, Some(&env), None, None).await;
         assert!(rebuilt.registry.is_empty());
+        assert_eq!(
+            rebuilt
+                .diagnostics
+                .iter()
+                .filter(|line| line.contains("governance state strict read failed"))
+                .count(),
+            1,
+            "损坏 legacy 账本 preflight 须返回恰好一条治理状态 strict read 诊断: {:?}",
+            rebuilt.diagnostics
+        );
         assert!(
             rebuilt
                 .diagnostics
                 .iter()
-                .any(|line| line.contains("migration failed")),
-            "损坏 legacy 账本须返回迁移失败诊断: {:?}",
+                .all(|line| !line.contains("migration failed")),
+            "preflight 失败不得误报迁移失败: {:?}",
             rebuilt.diagnostics
         );
         assert_eq!(
@@ -1202,7 +1214,7 @@ mod tests {
             &[
                 "clone",
                 "-q",
-                repo.to_str().unwrap(),
+                url.as_str(),
                 home.join("marketplace/acme").to_str().unwrap(),
             ],
             home,

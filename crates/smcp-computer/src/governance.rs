@@ -38,11 +38,15 @@ use sha2::{Digest, Sha256};
 
 use crate::settings::config::snapshot::{resolve_snapshot, SnapshotArgs};
 use crate::settings::redaction::{
-    known_git_source_for_display, redact_git_urls_in_text, untrusted_name_for_display,
+    known_git_source_for_display, redact_git_urls_in_text, sanitize_settings_reason,
+    untrusted_name_for_display,
 };
 use crate::settings::schema::is_valid_marketplace_name;
 use crate::settings::scope::EnvMap;
-use crate::settings::store::{load_installed_plugins, load_known_marketplaces};
+use crate::settings::store::{
+    load_installed_plugins_intent_strict, load_installed_plugins_strict_gc,
+    load_known_marketplaces_strict,
+};
 use crate::skills::frontmatter::parse_skill_frontmatter;
 use crate::skills::manifest::{
     check_strict_conflict, entry_is_strict, enumerate_bundled_server_files_checked,
@@ -425,9 +429,43 @@ pub(crate) fn resolve_governance_snapshot(
     let blocked: BTreeSet<&str> = cfg.marketplace.blocked.iter().map(String::as_str).collect();
     let strict = cfg.marketplace.strict.unwrap_or(false);
 
-    // --- 富字段直读 store ---
-    let mk_file = load_known_marketplaces(home, env);
-    let ledger = load_installed_plugins(home, env);
+    // --- 富字段直读 store（#326 十轮 🟡6：strict 只读，损坏不触发 loose `.corrupt-*` 改名/备份）---
+    let mut snapshot_diagnostics: Vec<GovernanceDiagnostic> = Vec::new();
+    let mk_account = match load_known_marketplaces_strict(home, env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            snapshot_diagnostics.push(GovernanceDiagnostic::new(
+                "governance_state_read_failed",
+                format!(
+                    "known_marketplaces.json strict read failed (degraded): {}",
+                    sanitize_settings_reason(&e.to_string())
+                ),
+            ));
+            Default::default()
+        }
+    };
+    let ledger_account = match load_installed_plugins_strict_gc(home, env) {
+        Ok(file) => file.account,
+        Err(e) => {
+            snapshot_diagnostics.push(GovernanceDiagnostic::new(
+                "governance_state_read_failed",
+                format!(
+                    "installed_plugins.json strict read failed (degraded): {}",
+                    sanitize_settings_reason(&e.to_string())
+                ),
+            ));
+            Default::default()
+        }
+    };
+    if let Err(e) = load_installed_plugins_intent_strict(home, env) {
+        snapshot_diagnostics.push(GovernanceDiagnostic::new(
+            "governance_state_read_failed",
+            format!(
+                "installed_plugins_intent.json strict read failed (degraded): {}",
+                sanitize_settings_reason(&e.to_string())
+            ),
+        ));
+    }
     // #325 五次复审 🔴4：catalog 路径守卫所需 SKILL Home（home override 缺省 → env 解析）。
     let resolved_skill_home = home
         .map(Path::to_path_buf)
@@ -435,7 +473,7 @@ pub(crate) fn resolve_governance_snapshot(
 
     // --- marketplaces（按 name 排序，确定性）---
     let mut mk_entries: Vec<(&String, &crate::settings::KnownMarketplaceEntry)> =
-        mk_file.account.marketplaces.iter().collect();
+        mk_account.marketplaces.iter().collect();
     mk_entries.sort_by(|a, b| a.0.cmp(b.0));
 
     let mut marketplaces: Vec<MarketplaceSnapshot> = Vec::with_capacity(mk_entries.len());
@@ -573,7 +611,7 @@ pub(crate) fn resolve_governance_snapshot(
     // (a) 已安装（意图权威）。
     for id in &intent_ids {
         let (plugin, marketplace) = split_plugin_id(id);
-        let record = ledger.account.plugins.get(id).and_then(|v| v.first());
+        let record = ledger_account.plugins.get(id).and_then(|v| v.first());
         let mut diagnostics: Vec<GovernanceDiagnostic> = Vec::new();
         let mut degraded = false;
 
@@ -750,7 +788,7 @@ pub(crate) fn resolve_governance_snapshot(
         revision,
         marketplaces,
         plugins,
-        diagnostics: Vec::new(),
+        diagnostics: snapshot_diagnostics,
     }
 }
 
@@ -1945,6 +1983,78 @@ mod tests {
                 "{case}: {mp:?}"
             );
             assert!(mp.available_plugin_ids.is_empty());
+        }
+    }
+
+    /// #326 十轮 🟡6：治理快照读取 corrupt known/intent/ledger 必须 strict 降级 + snapshot diagnostics
+    /// （ledger corrupt 且 intent 有已装项 → 该项 Degraded），绝不触发 loose `.corrupt-*` 改名/备份。
+    #[test]
+    fn governance_snapshot_corrupt_stores_strict_no_backup_326() {
+        for (case, filename) in [
+            ("known", "known_marketplaces.json"),
+            ("intent", "installed_plugins_intent.json"),
+            ("ledger", "installed_plugins.json"),
+        ] {
+            let td = TempDir::new().unwrap();
+            let env = xdg_env(&td);
+            let home = td.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            if case == "ledger" {
+                std::fs::write(
+                    home.join("installed_plugins_intent.json"),
+                    r#"{"version":1,"installedPlugins":["audit@acme"]}"#,
+                )
+                .unwrap();
+            }
+            let path = home.join(filename);
+            let corrupt = b"{ definitely not valid json";
+            std::fs::write(&path, corrupt).unwrap();
+
+            let snap = resolve_governance_snapshot(
+                GovernanceArgs {
+                    cwd: Some(td.path()),
+                    env: Some(&env),
+                    home: Some(&home),
+                    managed_mcp_path: Some(&no_managed(&td)),
+                    ..Default::default()
+                },
+                &GovernanceRuntimeOverlay::default(),
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                corrupt,
+                "{case}: corrupt store must remain byte-identical (strict read, no backup/rename)"
+            );
+            assert!(
+                snap.diagnostics.iter().any(|d| {
+                    d.code == "governance_state_read_failed" && d.message.contains(filename)
+                }),
+                "{case}: missing snapshot store diagnostic: {:?}",
+                snap.diagnostics
+            );
+            if case == "ledger" {
+                let p = snap
+                    .plugins
+                    .iter()
+                    .find(|p| p.id == "audit@acme")
+                    .expect("installed intent remains visible");
+                assert_eq!(p.status, PluginStatus::Degraded, "{p:?}");
+                assert!(p
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "missing_ledger_record"));
+            }
+            let names: Vec<String> = std::fs::read_dir(&home)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                names.iter().all(|n| !n.contains(".corrupt-")
+                    && !n.ends_with(".bak")
+                    && !n.ends_with(".lock")),
+                "{case}: no backup/lock files: {names:?}"
+            );
         }
     }
 }

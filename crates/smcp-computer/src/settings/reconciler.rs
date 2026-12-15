@@ -694,7 +694,7 @@ pub(crate) fn remove_plugin_install_path(
 /// `plugin` 给定时再按 `<plugin>:` 前缀过滤）。**含孤儿**：installed_disabled plugin 的 SKILL 在 Registry
 /// 中保留为 orphan（不投影但占名），prune / gc（显式删除入口）时必须一并注销，否则同名跨源守卫会阻止换源。
 /// **§5.14 同名不同源拒绝路径 MUST NOT 调用本函数**——旧注册的 SKILL（含孤儿）必须保持可用。
-fn unregister_marketplace_skills(
+pub(crate) fn unregister_marketplace_skills(
     registry: &mut SkillRegistry,
     marketplace: &str,
     plugin: Option<&str>,
@@ -1508,6 +1508,7 @@ pub async fn reconcile(
             match validate_marketplace_clone_offline_reuse(
                 name,
                 baseline,
+                &source_for_stage,
                 &clone_dir,
                 home,
                 timeout,

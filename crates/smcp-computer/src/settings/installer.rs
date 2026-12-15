@@ -85,12 +85,11 @@ use crate::skills::manifest::{
 };
 use crate::skills::registry::{SkillRegistry, SkillSourceConflict};
 use crate::skills::staging::{
-    dir_resolves_within, format_manifest_advisory, has_projectable_skill, is_git_repo_root,
-    locate_plugin_root_tx, plugin_skill_container_dirs, refresh_marketplace_clone,
-    refresh_marketplace_working_copy, stage_marketplace_skills_checked,
-    validate_marketplace_clone_offline_reuse, validate_marketplace_manifest_for_offline_reuse,
-    ExternalPluginTx, MarketplaceStageOptions, MarketplaceWorkingCopy, SkillStagingError,
-    DEFAULT_GIT_TIMEOUT,
+    dir_resolves_within, format_manifest_advisory, has_projectable_skill, locate_plugin_root_tx,
+    plugin_skill_container_dirs, refresh_marketplace_clone,
+    refresh_marketplace_working_copy_classified, stage_marketplace_skills_checked,
+    validate_marketplace_clone_offline_reuse, ExternalPluginTx, MarketplaceFailureClass,
+    MarketplaceStageOptions, MarketplaceWorkingCopy, SkillStagingError, DEFAULT_GIT_TIMEOUT,
 };
 
 // ---------------------------------------------------------------------------
@@ -1135,8 +1134,10 @@ fn resolve_marketplace_source(
 /// 共享「目标 marketplace catalog 物化/校验」helper（#326 五轮）：install/enable/recovery 同源，不再由
 /// CLI 私有 `rebuild_registry` 兜底。
 ///
-/// - catalog 已存在且路径守卫通过 → 先做离线清单/baseline 校验（[`validate_marketplace_manifest_for_offline_reuse`]）与 git 根检查。
-/// - 既有目录合法（含校验通过且为 git 仓库根）→ 复用不触网；空目录/损坏 clone/非 git 根/baseline 改名 → guarded repair（staged swap）。
+/// - catalog 已存在且路径守卫通过 → 共享离线复用校验（[`validate_marketplace_clone_offline_reuse`]：清单/baseline
+///   + git 根 + origin 同源 + 非破坏性 gitfile 策略）。
+/// - 既有目录合法（校验通过且托管同源 clone）→ 复用不触网；空目录/损坏 clone/非 git 根/baseline 改名
+///   → guarded repair（staged swap，swap 自身仍按严格 `.git` 目录策略校验）。
 /// - 缺失 → 经 guarded [`refresh_marketplace_clone`] 物化 catalog（`plugin_filter` 空集只 clone 不注册 SKILL；§5.14 校验复用该路径）。
 /// - `recorder=None` 不写 known/ledger/intent/settings；legacy baseline=None 改名/advisory 仅记录 WARN，不持久化 baseline。
 /// - 需要钉住 legacy baseline 请显式 `marketplace refresh` / `install --refresh`；任何失败（离线/改名/路径守卫/未添加）均可见错误上抛。
@@ -1158,13 +1159,18 @@ async fn ensure_marketplace_catalog_present_with_resolved(
         )));
     }
     if catalog_dir.is_dir() {
-        match validate_marketplace_manifest_for_offline_reuse(
+        match validate_marketplace_clone_offline_reuse(
             marketplace,
             resolved.manifest_name_baseline.as_deref(),
+            &resolved.source,
             &catalog_dir,
             home,
-        ) {
-            Ok(decision) if is_git_repo_root(&catalog_dir, timeout, env).await => {
+            timeout,
+            env,
+        )
+        .await
+        {
+            Ok(decision) => {
                 if let Some(line) = format_manifest_advisory(
                     "catalog ensure",
                     marketplace,
@@ -1180,17 +1186,11 @@ async fn ensure_marketplace_catalog_present_with_resolved(
                 }
                 return Ok(());
             }
-            Ok(_) => {
-                tracing::warn!(
-                    marketplace = %marketplace,
-                    "catalog ensure: existing catalog is not a git repository root; repairing via guarded staged clone"
-                );
-            }
             Err(failure) => {
                 tracing::warn!(
                     marketplace = %marketplace,
                     error = %failure,
-                    "catalog ensure: existing catalog failed offline manifest/baseline validation; attempting guarded repair"
+                    "catalog ensure: existing catalog failed offline reuse validation (manifest/baseline/git identity); attempting guarded repair"
                 );
             }
         }
@@ -1398,6 +1398,7 @@ async fn materialize_plugin(
         let decision = validate_marketplace_clone_offline_reuse(
             &marketplace,
             resolved.manifest_name_baseline.as_deref(),
+            &resolved.source,
             &catalog_dir,
             home,
             timeout,
@@ -1606,7 +1607,7 @@ pub async fn materialize_plugin_record(
 ///
 /// 顺序：⓪ **★安装层唯一性闸门**（#275：`installedPlugins` 意图内同裸名 `<plugin>` 跨 marketplace 唯一；
 /// 命中即拒绝、零变更，且先于 materialize）→ ⓪' `refresh` 时**先刷新/校验 catalog 工作副本**
-/// （`refresh_marketplace_working_copy`：来料清单改名/缺失/非法/损坏在**任何物化之前**以 `Staging` 拒绝；
+/// （`refresh_marketplace_working_copy_classified`：来料清单改名/缺失/非法/损坏在**任何物化之前**以 `Staging` 拒绝；
 /// 网络失败降级为保留旧 catalog，见 #267）→ ① 解析 id + mp source；② 要求 catalog 已 clone、读
 /// marketplace.json 定位 entry；③ `locate_plugin_root` 定位 plugin 根（必要时 clone）；④ strict 冲突检测 +
 /// [`load_bundled_servers`]（注册前畸形即抛）；⑤ **★冲突闸门**（外来 MCP 同名硬抛、零变更——满足
@@ -1675,7 +1676,7 @@ async fn install_plugin_inner(
     //    panic/取消不走清理，旧 `.trash` 备份+marker 保留供恢复（#325 八次复审 🟡7/🟡9）。
     if options.refresh && marketplace_skill_dir(home, &marketplace, &[]).is_dir() {
         let resolved = resolve_marketplace_source(&marketplace, home, env)?;
-        match refresh_marketplace_working_copy(
+        match refresh_marketplace_working_copy_classified(
             &marketplace,
             &resolved.source,
             home,
@@ -1726,14 +1727,20 @@ async fn install_plugin_inner(
                 }
                 *refreshed_working_copy = Some(copy);
             }
-            Err(failure) => {
-                // #326 九轮 🔴3：换目录 unmanaged / 路径守卫 WorkDirIo 必须硬失败上抛，不能降级继续
-                // （后续 ensure 不校验 origin，会从异源无关仓物化并写 intent/ledger）。
-                if matches!(
-                    failure,
-                    crate::skills::MarketplaceStageError::SwapTargetUnmanaged { .. }
-                        | crate::skills::MarketplaceStageError::WorkDirIo { .. }
-                ) {
+            Err(classified) => {
+                let failure = classified.error;
+                // #326 九/十轮 🔴3/🟡9：换目录 unmanaged / 真路径守卫 WorkDirIo 必须硬失败上抛，不能降级继续
+                // （后续 ensure 不校验 origin，会从异源无关仓物化并写 intent/ledger）；但 untracked 保全碰撞/
+                // 复制失败只是本轮 refresh 未完成（旧 catalog 完整保留可用），按可恢复 I/O 降级，旧树继续服务。
+                let preserve_only =
+                    classified.class == Some(MarketplaceFailureClass::UntrackedPreservationFailed);
+                if !preserve_only
+                    && matches!(
+                        failure,
+                        crate::skills::MarketplaceStageError::SwapTargetUnmanaged { .. }
+                            | crate::skills::MarketplaceStageError::WorkDirIo { .. }
+                    )
+                {
                     tracing::error!(
                         marketplace = %marketplace,
                         error = %failure,
@@ -9156,6 +9163,165 @@ mod tests {
         );
     }
 
+    /// #326 十轮 🟡9：install refresh 遇旧 clone untracked 碰撞导致 refresh 未提交（preserve-only 失败）
+    /// 必须按可恢复 I/O 降级继续使用旧 catalog，而不是当作目录守卫硬失败；用户文件与旧 HEAD 保留。
+    #[tokio::test]
+    async fn install_refresh_untracked_collision_degrades_to_existing_catalog_326() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".tfrobot-plugin")).unwrap();
+        fs::write(
+            repo.join(".tfrobot-plugin/marketplace.json"),
+            r#"{"name":"acme","plugins":[{"name":"audit","source":"./plugins/audit"}]}"#,
+        )
+        .unwrap();
+        let skill = repo.join("plugins/audit/skills/code-review");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: code-review\ndescription: old catalog\n---\nbody",
+        )
+        .unwrap();
+        git(&["init", "-q"], &repo);
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "init"], &repo);
+        let source =
+            serde_json::json!({"type": "git", "url": format!("file://{}", repo.display())});
+        let (home, env) = setup_home_with_catalog(&tmp, source).await;
+        pin_baseline(&home, &env, "acme");
+        let clone = home.join("marketplace/acme");
+        let old_head = git_head(&clone);
+        fs::write(clone.join("collide.txt"), "user-local").unwrap();
+        // 上游新增同名路径 → 旧 clone ff/staged swap 均因 untracked 碰撞失败（旧树完整保留）。
+        fs::write(repo.join("collide.txt"), "upstream").unwrap();
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "add-collide"], &repo);
+
+        let mut reg = SkillRegistry::new();
+        install_plugin(
+            "audit@acme",
+            &mut reg,
+            &home,
+            InstallOptions {
+                refresh: true,
+                env: Some(&env),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("untracked collision preservation failure must degrade to existing catalog");
+        assert_eq!(
+            fs::read_to_string(clone.join("collide.txt")).unwrap(),
+            "user-local",
+            "用户 untracked 文件必须保留"
+        );
+        assert_eq!(
+            git_head(&clone),
+            old_head,
+            "refresh 失败降级不得推进/替换旧 clone"
+        );
+        assert_eq!(
+            reg.all_refs()
+                .into_iter()
+                .find(|(r, _)| r.name == "audit:code-review")
+                .map(|(r, _)| r.description)
+                .as_deref(),
+            Some("old catalog"),
+            "旧 catalog 内容应继续可用"
+        );
+        assert!(load_installed_plugins_intent(Some(&home), Some(&env))
+            .account
+            .installed_plugins
+            .contains("audit@acme"));
+        assert!(load_installed_plugins(Some(&home), Some(&env))
+            .account
+            .plugins
+            .contains_key("audit@acme"));
+    }
+
+    /// #326 十轮 🟡7：既有目录是**异源** git 仓但携带合法同名清单/plugin 内容——install(no refresh)
+    /// 的 ensure/offline reuse 必须因 origin 不匹配 fail-closed，不得复用/物化并写 intent/ledger。
+    #[tokio::test]
+    async fn install_offline_reuse_rejects_hetero_origin_same_manifest_326() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let source = build_source_repo_with_servers(&repo, &[]);
+        let home = tmp.path().join("home");
+        let existing = home.join("marketplace/acme");
+        fs::create_dir_all(home.join("marketplace")).unwrap();
+        let env = xdg_only(&tmp);
+        git(
+            &[
+                "clone",
+                "-q",
+                repo.to_str().unwrap(),
+                existing.to_str().unwrap(),
+            ],
+            tmp.path(),
+        );
+        git(
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://example.com/other.git",
+            ],
+            &existing,
+        );
+        fs::write(existing.join("USER-KEEP.txt"), b"important user content").unwrap();
+        assert!(
+            existing.join(".tfrobot-plugin/marketplace.json").is_file()
+                && existing
+                    .join("plugins/audit/skills/code-review/SKILL.md")
+                    .is_file(),
+            "fixture must carry valid same-name manifest and plugin content"
+        );
+        seed_known_entry(&home, &env, "acme", source, Some("acme"));
+
+        let mut reg = SkillRegistry::new();
+        let err = install_plugin(
+            "audit@acme",
+            &mut reg,
+            &home,
+            InstallOptions {
+                refresh: false,
+                env: Some(&env),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("hetero-origin same-name catalog must be rejected");
+        assert!(
+            matches!(
+                err,
+                PluginInstallError::Staging(_) | PluginInstallError::Precondition(_)
+            ),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("managed git clone")
+                || msg.contains("catalog ensure failed")
+                || msg.contains("offline catalog validation failed"),
+            "error should identify rejected catalog identity: {msg}"
+        );
+        assert_eq!(
+            fs::read(existing.join("USER-KEEP.txt")).unwrap(),
+            b"important user content"
+        );
+        assert!(existing
+            .join("plugins/audit/skills/code-review/SKILL.md")
+            .is_file());
+        assert!(!installed_plugins_path(Some(&home), Some(&env)).exists());
+        assert!(
+            !crate::settings::store::installed_plugins_intent_path(Some(&home), Some(&env))
+                .exists()
+        );
+        assert!(reg.is_empty());
+    }
+
     /// #267 审查 🟡7(d)：install refresh 的改名拒绝发生在 `materialize_plugin` 之前——外部 Git plugin
     /// clone 不得被提前推进。
     #[tokio::test]
@@ -11112,15 +11278,45 @@ mod tests {
         let repo = tmp.path().join("repo");
         let source = build_source_repo_with_servers(&repo, &[]);
         let home = tmp.path().join("home");
-        fs::create_dir_all(home.join("marketplace/acme")).unwrap();
-        let env = xdg_only(&tmp);
         let existing = home.join("marketplace/acme");
-        git(&["init", "-q"], &existing);
+        fs::create_dir_all(home.join("marketplace")).unwrap();
+        let env = xdg_only(&tmp);
+        // #326 十轮 🔴2：既有目录必须是**完整有效**的同名清单 + plugin 内容（否则 ensure 自身的
+        // 清单校验就会失败，无法判别 install refresh 硬失败与 ensure 降级包装）。用异源 git clone。
         git(
-            &["remote", "add", "origin", "https://example.com/other.git"],
+            &[
+                "clone",
+                "-q",
+                repo.to_str().unwrap(),
+                existing.to_str().unwrap(),
+            ],
+            tmp.path(),
+        );
+        git(
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://example.com/other.git",
+            ],
             &existing,
         );
+        assert!(
+            existing.join(".tfrobot-plugin/marketplace.json").is_file(),
+            "fixture must carry valid same-name manifest"
+        );
+        assert!(
+            existing
+                .join("plugins/audit/skills/code-review/SKILL.md")
+                .is_file(),
+            "fixture must carry plugin content"
+        );
         fs::write(existing.join("USER-KEEP.txt"), b"important user content").unwrap();
+        let head_before = std::process::Command::new("git")
+            .args(["-C", existing.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(head_before.status.success());
         seed_known_entry(&home, &env, "acme", source, Some("acme"));
         let known_path = known_marketplaces_path(Some(&home), Some(&env));
         let known_before = fs::read(&known_path).unwrap();
@@ -11143,15 +11339,32 @@ mod tests {
             matches!(err, PluginInstallError::Staging(_)),
             "unexpected error variant: {err:?}"
         );
+        let msg = err.to_string();
         assert!(
-            err.to_string().contains("managed git clone"),
-            "error should identify unmanaged target: {err}"
+            msg.contains("managed git clone") && msg.contains("existing directory for marketplace"),
+            "error should identify unmanaged target directly (refresh guard): {msg}"
+        );
+        assert!(
+            !msg.contains("catalog ensure failed"),
+            "must hard-fail in refresh precheck, not fall through to ensure wrapper: {msg}"
         );
         assert_eq!(
             fs::read(existing.join("USER-KEEP.txt")).unwrap(),
             b"important user content",
             "既有用户文件必须保留"
         );
+        assert!(
+            existing.join(".tfrobot-plugin/marketplace.json").is_file()
+                && existing
+                    .join("plugins/audit/skills/code-review/SKILL.md")
+                    .is_file(),
+            "既有清单/plugin 内容必须保留"
+        );
+        let head_after = std::process::Command::new("git")
+            .args(["-C", existing.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(head_before.stdout, head_after.stdout);
         assert_eq!(fs::read(&known_path).unwrap(), known_before);
         assert!(!installed_plugins_path(Some(&home), Some(&env)).exists());
         assert!(
@@ -11172,10 +11385,12 @@ mod tests {
         );
     }
 
-    /// #326 九轮 🟡13：broken symlink final_dir → install refresh 路径守卫硬失败、零写、symlink 保留。
+    /// #326 九/十轮 🟡9/🔴2：final_dir 为**指向既有目录的 symlink**（`.is_dir()==true`，真正进入 install
+    /// refresh 预检路径）→ 路径守卫 WorkDirIo 硬失败、零写、symlink 与目标目录保留；不得退化为 ensure
+    /// 的 Precondition 包装。
     #[cfg(unix)]
     #[tokio::test]
-    async fn install_refresh_broken_symlink_final_dir_hard_fails_326() {
+    async fn install_refresh_symlink_to_existing_dir_hard_fails_326() {
         use std::os::unix::fs::symlink;
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path().join("repo");
@@ -11183,10 +11398,18 @@ mod tests {
         let home = tmp.path().join("home");
         fs::create_dir_all(home.join("marketplace")).unwrap();
         let env = xdg_only(&tmp);
-        let missing_target = tmp.path().join("missing-target");
+        let outside = tmp.path().join("outside-target");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("KEEP.txt"), b"outside keep").unwrap();
         let link = home.join("marketplace/acme");
-        symlink(&missing_target, &link).unwrap();
+        symlink(&outside, &link).unwrap();
+        assert!(
+            link.is_dir(),
+            "symlink target must be an existing directory"
+        );
         seed_known_entry(&home, &env, "acme", source, Some("acme"));
+        let known_path = known_marketplaces_path(Some(&home), Some(&env));
+        let known_before = fs::read(&known_path).unwrap();
         let mut reg = SkillRegistry::new();
         let err = install_plugin(
             "audit@acme",
@@ -11200,22 +11423,29 @@ mod tests {
             None,
         )
         .await
-        .expect_err("broken symlink final dir must hard-fail refresh");
+        .expect_err("symlink final dir must hard-fail refresh guard");
         assert!(
-            matches!(
-                err,
-                PluginInstallError::Staging(_) | PluginInstallError::Precondition(_)
-            ),
-            "broken symlink final dir must fail closed: {err:?}"
+            matches!(err, PluginInstallError::Staging(_)),
+            "must fail in refresh path guard (Staging), not ensure Precondition: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("work-dir operation failed"),
+            "must surface refresh WorkDirIo guard error directly: {msg}"
+        );
+        assert!(
+            !msg.contains("catalog escapes"),
+            "must not degrade to ensure path precondition: {msg}"
         );
         assert!(
             fs::symlink_metadata(&link)
                 .unwrap()
                 .file_type()
                 .is_symlink(),
-            "broken symlink 必须保留"
+            "symlink 必须保留"
         );
-        assert!(!missing_target.exists());
+        assert_eq!(fs::read(outside.join("KEEP.txt")).unwrap(), b"outside keep");
+        assert_eq!(fs::read(&known_path).unwrap(), known_before);
         assert!(!installed_plugins_path(Some(&home), Some(&env)).exists());
         assert!(
             !crate::settings::store::installed_plugins_intent_path(Some(&home), Some(&env))

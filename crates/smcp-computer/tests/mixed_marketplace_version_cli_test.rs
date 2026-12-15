@@ -1096,11 +1096,15 @@ fn cli_skill_list_corrupt_legacy_ledger_strict_reads_without_backup_or_marker_32
     assert_eq!(out.status.code(), Some(0), "损坏 legacy 账本不应崩溃");
     assert!(skill_rows(&out).is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let warnings = stderr
+    let read_failures = stderr
         .lines()
-        .filter(|line| line.contains("migration failed"))
+        .filter(|line| line.contains("governance state strict read failed"))
         .count();
-    assert_eq!(warnings, 1, "损坏账本迁移失败告警恰好一次: {stderr}");
+    assert_eq!(read_failures, 1, "preflight 损坏诊断必须恰好一次: {stderr}");
+    assert!(
+        !stderr.contains("migration failed") && !stderr.contains("迁移失败"),
+        "preflight 失败不得误报迁移失败: {stderr}"
+    );
     assert_eq!(
         fs::read(&ledger_path).unwrap(),
         corrupt,
@@ -1121,6 +1125,69 @@ fn cli_skill_list_corrupt_legacy_ledger_strict_reads_without_backup_or_marker_32
             .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
         "不得产生 .corrupt-*.bak 备份: {files:?}"
     );
+}
+
+/// #326 十轮 🟡11：skill list 遇 corrupt known / intent——preflight 失败输出单条治理状态 strict read
+/// 诊断，不误报 migration failed、不与 known/intent strict loader 告警重复；损坏文件逐字节不变。
+#[test]
+fn cli_skill_list_corrupt_known_and_intent_single_preflight_diagnostic_326() {
+    for (case, filename, needle) in [
+        (
+            "known",
+            "known_marketplaces.json",
+            "known_marketplaces.json",
+        ),
+        (
+            "intent",
+            "installed_plugins_intent.json",
+            "installed_plugins_intent.json",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let skill_home = home.join("skill-home");
+        fs::create_dir_all(&skill_home).unwrap();
+        let path = skill_home.join(filename);
+        let corrupt = b"{ definitely not valid json";
+        fs::write(&path, corrupt).unwrap();
+
+        let out = run_binary(home, &skill_home, &["skill", "list", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{case}: corrupt governance state must degrade not crash: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let read_lines: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains("strict read failed"))
+            .collect();
+        assert_eq!(
+            read_lines.len(),
+            1,
+            "{case}: exactly one strict read diagnostic, no duplicate known/intent warning: {stderr}"
+        );
+        assert!(
+            read_lines[0].contains(needle),
+            "{case}: diagnostic must identify corrupt file {needle}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("migration failed") && !stderr.contains("迁移失败"),
+            "{case}: preflight failure must not be worded as migration failure: {stderr}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), corrupt, "{case}");
+        let names: Vec<String> = fs::read_dir(&skill_home)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![filename.to_string()],
+            "{case}: zero writes/no backups/locks: {names:?}"
+        );
+    }
 }
 
 #[test]
@@ -1559,7 +1626,87 @@ fn cli_marketplace_dispatch_corrupt_known_legacy_home_file_set_unchanged_326() {
     assert!(
         names
             .iter()
-            .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+            .all(|n| { !n.contains(".corrupt-") && !n.ends_with(".bak") && !n.ends_with(".lock") }),
         "{names:?}"
+    );
+}
+
+/// #326 十轮 🟡12：corrupt known 下 marketplace set/remove/info 必须返回 strict/corrupt 用户错
+/// （不是 unknown/not added），list 严格降级为空且仍退出 0；全程无 `.lock` 旁车/备份，文件字节不变。
+#[test]
+fn cli_marketplace_corrupt_known_commands_strict_errors_no_lock_326() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    let skill_home = home.join("skill-home");
+    fs::create_dir_all(&skill_home).unwrap();
+    let known = skill_home.join("known_marketplaces.json");
+    let corrupt = b"{ definitely not valid json";
+    fs::write(&known, corrupt).unwrap();
+    let before = snapshot_files(&skill_home);
+
+    for (args, needle) in [
+        (
+            vec!["marketplace", "set", "acme", "auto-update=true", "--json"],
+            "failed to update marketplace",
+        ),
+        (
+            vec!["marketplace", "remove", "acme", "--json"],
+            "failed to read known_marketplaces.json strictly",
+        ),
+        (
+            vec!["marketplace", "info", "acme", "--json"],
+            "failed to read known_marketplaces.json strictly",
+        ),
+    ] {
+        let out = run_binary(home, &skill_home, &args);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?}: corrupt known must fail strict: stdout={stdout} stderr={stderr}"
+        );
+        let err = json_stdout(&out);
+        let message = err["error"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(needle)
+                && (message.contains("corrupt") || message.contains("known_marketplaces.json")),
+            "{args:?}: error must identify strict/corrupt known state: {err}"
+        );
+        assert!(
+            !message.contains("unknown marketplace") && !message.contains("not added"),
+            "{args:?}: must not misreport corrupt state as unknown/not added: {err}"
+        );
+        assert_eq!(
+            snapshot_files(&skill_home),
+            before,
+            "{args:?}: failed command must not write files/locks/backups"
+        );
+    }
+
+    let out = run_binary(home, &skill_home, &["marketplace", "list", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "marketplace list must degrade to empty on corrupt known: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        json_stdout(&out),
+        json!([]),
+        "marketplace list corrupt known displays empty array (no rows)"
+    );
+    assert_eq!(snapshot_files(&skill_home), before);
+    assert_eq!(fs::read(&known).unwrap(), corrupt);
+    let names: Vec<String> = fs::read_dir(&skill_home)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["known_marketplaces.json".to_string()],
+        "no .lock/.corrupt/.bak sidecars may be created"
     );
 }

@@ -92,6 +92,22 @@ fn git_init_commit(repo: &Path) {
     }
 }
 
+fn git_remote_add(repo: &Path, url: &str) {
+    let out = std::process::Command::new("git")
+        .args(["remote", "add", "origin", url])
+        .current_dir(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", repo)
+        .output()
+        .expect("git available");
+    assert!(
+        out.status.success(),
+        "git remote add origin {url}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// 写一个 marketplace catalog（`<dir>/.tfrobot-plugin/marketplace.json`，列出 plugin 名）。
 /// #326 五轮：同时初始化 git 仓库根（共享 ensure 离线校验要求合法 clone 根）。
 fn seed_catalog(dir: &Path, plugin_names: &[&str]) {
@@ -133,6 +149,9 @@ fn seed_four_classes(td: &TempDir) {
     let config = config_of(td);
     let catalog = home.join("marketplace").join("mp");
     seed_catalog(&catalog, &["a", "b", "c", "d"]);
+    // #326 十轮：共享离线复用校验要求 catalog origin 与 known source 同源；给 enable roundtrip
+    // 夹具补同源 origin。
+    git_remote_add(&catalog, "https://example.com/mp.git");
     let install_a = home.join("plugins").join("a");
     let install_b = home.join("plugins").join("b");
     std::fs::create_dir_all(&install_a).unwrap();

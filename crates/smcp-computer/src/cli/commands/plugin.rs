@@ -56,7 +56,22 @@ fn plugin_error_payload(msg: &str, error_code: Option<&str>) -> Value {
     json!({ "error": error_code.unwrap_or("error"), "message": msg })
 }
 
+#[cfg(test)]
+thread_local! {
+    static LAST_PLUGIN_ERROR: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn last_plugin_error() -> String {
+    LAST_PLUGIN_ERROR.with(|slot| slot.borrow().clone().unwrap_or_default())
+}
+
 fn plugin_err(msg: &str, json_output: bool, code: i32, error_code: Option<&str>) -> i32 {
+    #[cfg(test)]
+    LAST_PLUGIN_ERROR.with(|slot| {
+        *slot.borrow_mut() = Some(msg.to_string());
+    });
     if json_output {
         print_json(&plugin_error_payload(msg, error_code));
     } else {
@@ -1945,18 +1960,39 @@ mod tests {
         assert!(ext.join("keep").exists(), "不得清理外部树");
         assert!(registry.contains("audit:code-review"), "不得注销 SKILL");
     }
-    /// #326 九轮 🟡6：SDK 直接调用 `plugin_enable_with_paths` / `plugin_disable` 遇 corrupt ledger
-    /// strict 失败（用户错），不改名 `.corrupt-*`、字节不变、零写入。
+    /// #326 九/十轮 🟡6/🟡12：SDK 直接调用 plugin handler（enable/disable/list/info）遇 corrupt
+    /// ledger strict 失败（用户错）——文案明确指出 strict ledger 读失败而非 not installed；不改名
+    /// `.corrupt-*`、字节不变、零写入。
     #[tokio::test]
     async fn plugin_enable_disable_direct_call_corrupt_ledger_strict_326() {
         let dir = tempdir().unwrap();
         let home = dir.path();
         let env = test_env(home);
         let ledger = crate::settings::store::installed_plugins_path(Some(home), Some(&env));
-        let corrupt = b"{ definitely not valid json";
+        let intent_path =
+            crate::settings::store::installed_plugins_intent_path(Some(home), Some(&env));
+        let intent_body = br#"{"version":1,"installedPlugins":["audit@acme"]}"#;
         std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        std::fs::write(&intent_path, intent_body).unwrap();
+        let corrupt = b"{ definitely not valid json";
         std::fs::write(&ledger, corrupt).unwrap();
         let mut registry = SkillRegistry::new();
+        let assert_strict_ledger_message = |what: &str| {
+            let msg = last_plugin_error();
+            assert!(
+                msg.contains("failed to read installed_plugins.json strictly"),
+                "{what}: direct-call error must identify strict ledger read failure: {msg}"
+            );
+            assert!(
+                msg.contains("installed_plugins.json")
+                    && (msg.contains("corrupt") || msg.contains("I/O error")),
+                "{what}: error must carry corrupt ledger detail: {msg}"
+            );
+            assert!(
+                !msg.contains("not installed"),
+                "{what}: corrupt ledger must not be misreported as not installed: {msg}"
+            );
+        };
 
         let code = plugin_enable_with_paths(
             &mut registry,
@@ -1972,7 +2008,7 @@ mod tests {
         )
         .await;
         assert_eq!(code, EXIT_USER_ERROR);
-        assert_eq!(std::fs::read(&ledger).unwrap(), corrupt);
+        assert_strict_ledger_message("enable");
 
         let code = plugin_disable(
             &mut registry,
@@ -1985,7 +2021,18 @@ mod tests {
         )
         .await;
         assert_eq!(code, EXIT_USER_ERROR);
+        assert_strict_ledger_message("disable");
+
+        let code = plugin_list_with_enabled(home, Some(&env), &Map::new(), false, true);
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert_strict_ledger_message("list");
+
+        let code = plugin_info_with_enabled(home, Some(&env), "audit@acme", &Map::new(), true);
+        assert_eq!(code, EXIT_USER_ERROR);
+        assert_strict_ledger_message("info");
+
         assert_eq!(std::fs::read(&ledger).unwrap(), corrupt);
+        assert_eq!(std::fs::read(&intent_path).unwrap(), intent_body);
         let names: Vec<String> = std::fs::read_dir(home)
             .unwrap()
             .filter_map(Result::ok)
@@ -1994,7 +2041,7 @@ mod tests {
         assert!(
             names
                 .iter()
-                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak")),
+                .all(|n| !n.contains(".corrupt-") && !n.ends_with(".bak") && !n.ends_with(".lock")),
             "{names:?}"
         );
     }

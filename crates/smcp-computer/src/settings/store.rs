@@ -735,8 +735,10 @@ pub fn load_installed_plugins_intent(
 
 /// 严格只读加载 `known_marketplaces.json`：缺失 → 空；损坏 → Err（**不**改名备份）。
 ///
-/// 治理入口 strict preflight / 迁移预检 / recovery/reconcile 专用（零写入保证）；日常展示读取仍用
-/// [`load_known_marketplaces`]（容错 + 损坏降级）。
+/// #326 十轮：生产只读路径统一 strict——strict preflight、迁移预检、recovery/reconcile、
+/// `resolve_snapshot`/`resolve_governance_snapshot` 以及 CLI/REPL 展示读取；损坏时零写入并降级+诊断。
+/// 公共 [`load_known_marketplaces`] 仅保留为旧外部消费者兼容 API（容错 + 损坏备份降级），生产路径
+/// 不应再调用它。
 pub(crate) fn load_known_marketplaces_strict(
     home: Option<&Path>,
     env: Option<&EnvMap>,

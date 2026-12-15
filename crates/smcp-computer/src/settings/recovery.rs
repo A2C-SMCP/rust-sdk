@@ -2526,6 +2526,15 @@ mod tests {
             ],
             tmp.path(),
         );
+        git(
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                source["url"].as_str().unwrap(),
+            ],
+            &home.join("marketplace/acme"),
+        );
         update_known_marketplaces(
             move |file| {
                 file.account.marketplaces.insert(
@@ -2669,6 +2678,15 @@ mod tests {
                 home.join("marketplace/acme").to_str().unwrap(),
             ],
             tmp.path(),
+        );
+        git(
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                source["url"].as_str().unwrap(),
+            ],
+            &home.join("marketplace/acme"),
         );
         update_known_marketplaces(
             move |file| {
@@ -2922,6 +2940,47 @@ mod tests {
                 &lock_of(installed_plugins_path(Some(home), None))
             ),
             "installed_plugins.json"
+        );
+    }
+
+    /// #326 十轮 🟡13：分类器直接覆盖真实 `SettingsStoreError::Lock`（非仅 `.lock` 目录经 Io 路径）：
+    /// 锁失败不是读损坏；decode InvalidData 才是；Lock 路径映射回数据文件名。
+    #[test]
+    fn store_error_is_corrupt_read_distinguishes_lock_and_decode_326() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let known = known_marketplaces_path(Some(home), None);
+        let lock_path = known.with_file_name(format!(
+            "{}.lock",
+            known.file_name().unwrap().to_string_lossy()
+        ));
+        let lock_err = crate::settings::store::SettingsStoreError::Lock {
+            path: lock_path.clone(),
+            retries: 5,
+        };
+        assert!(
+            !store_error_is_corrupt_read(&lock_err),
+            "Lock failure must be classified as write/lock failure, not corrupt read"
+        );
+        let mut report = GovernanceRecoveryReport::default();
+        push_store_failure_from_path(&mut report, home, None, &lock_err);
+        assert_eq!(report.store_read_failures.len(), 1, "{report:?}");
+        assert_eq!(
+            report.store_read_failures[0].file,
+            "known_marketplaces.json"
+        );
+        assert_eq!(
+            store_file_name_for_path(home, None, &lock_path),
+            "known_marketplaces.json"
+        );
+
+        let io_err = crate::settings::store::SettingsStoreError::Io {
+            path: installed_plugins_path(Some(home), None),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt JSON"),
+        };
+        assert!(
+            store_error_is_corrupt_read(&io_err),
+            "InvalidData decode failure must be classified as corrupt read"
         );
     }
 }

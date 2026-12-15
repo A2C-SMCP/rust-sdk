@@ -116,7 +116,10 @@ fn seed_existing_marketplace_catalog(skill_home: &Path, name: &str) {
     git(&["init", "-q"], &catalog);
     git(&["add", "-A"], &catalog);
     git(&["commit", "-qm", "init"], &catalog);
-    let source = json!({"type": "git", "url": "file:///unused-by-preflight-fixture"});
+    let source_url = "file:///unused-by-preflight-fixture";
+    // #326 十轮：离线复用校验要求 catalog origin 与 known source 同源。
+    git(&["remote", "add", "origin", source_url], &catalog);
+    let source = json!({"type": "git", "url": source_url});
     let name = name.to_string();
     update_known_marketplaces(
         move |f| {
