@@ -4,7 +4,7 @@
 * 创建日期: 2026/07/23
 * 最后修改日期: 2026/07/23
 * 版权: 2023 JQQ. All rights reserved.
-* 依赖: url
+* 依赖: smcp::utils::git_url
 * 描述: settings / Marketplace 公开边界共用的 URL 凭据脱敏。
 *       Shared URL credential redaction for settings and Marketplace public boundaries.
 */
@@ -14,12 +14,16 @@
 //! URL 的 userinfo、query、fragment 都可能承载凭据。公开错误不得保存这些原始片段，因为派生
 //! `Debug` / `Display` 会把枚举字段直接带入日志；配置导出则只替换已确认的 userinfo 面，保留其余 URL。
 
-use percent_encoding::percent_decode_str;
-use unicode_normalization::UnicodeNormalization;
-use url::Url;
+use smcp::utils::git_url::{
+    credential_decode_forms, decode_chain_any, has_credential_shape, has_scp_like_source,
+    has_userinfo_shape, is_scheme_byte,
+};
 
-/// 无法安全呈现的 Git 来源占位符 / placeholder for a Git source that cannot be shown safely.
-pub(crate) const REDACTED_GIT_SOURCE: &str = "<redacted-git-source>";
+/// Git URL 解析 / 展示的单一权威在 `smcp::utils::git_url`（#327）；此处重新导出，供 crate 内
+/// 既有调用方沿用 `settings::redaction::*` 路径。
+pub(crate) use smcp::utils::git_url::{
+    git_url_for_display, known_git_source_for_display, redact_git_urls_in_text, REDACTED_GIT_SOURCE,
+};
 
 /// 控制字符 + Unicode 格式/行分隔符（bidi 覆写 / 零宽 / 行分隔）替换为空格，防 CLI/日志注入。
 pub(crate) fn scrub_diagnostic_chars(text: &str) -> String {
@@ -65,256 +69,14 @@ pub(crate) fn url_with_redacted_userinfo(url: &str, replacement: &str) -> Option
     ))
 }
 
-/// 把任意 Git URL 规整为可进入 CLI / 日志 / 公开错误的安全展示值。
-///
-/// 仅在 [`Url::parse`] 严格成功后保留 scheme/host/path；完整 userinfo、query、fragment 一律移除。
-/// scp-like 或畸形输入无法可靠划分 authority，故完全隐藏。
-pub(crate) fn git_url_for_display(raw: &str) -> String {
-    let Ok(mut parsed) = Url::parse(raw.trim()) else {
-        return REDACTED_GIT_SOURCE.to_string();
-    };
-    if !matches!(parsed.scheme(), "ssh" | "git" | "http" | "https" | "file") {
-        return REDACTED_GIT_SOURCE.to_string();
-    }
-    // 展示值只接受带 authority 且 host 非空的层级 URL：缺 `//`（`ssh:/alice:PW@host`）或
-    // 空 authority（`ssh:///alice:PW@host`）会把 userinfo 落进 path、`username()` 为空，
-    // 原样序列化会回显凭据（含 `%40` 编码与 query/fragment 残差）。file: 的 host 可为空
-    // （`file:///abs` 合法），但 raw 含 `@` 时无法与 userinfo 形态稳定区分 → fail-closed。
-    if parsed.scheme() == "file" {
-        if raw.contains('@') {
-            return REDACTED_GIT_SOURCE.to_string();
-        }
-    } else if !parsed.has_authority() || parsed.host_str().is_none() {
-        return REDACTED_GIT_SOURCE.to_string();
-    }
-
-    // #302 🔴：凭据也可能被百分号编码进 **path**（`/team/alice%3APW%40example.com/repo.git`），
-    // authority 剥离不会碰到它。path 任一段解码后呈 `user:pass@host` 形态 → fail-closed 整段占位。
-    if path_has_credential_like_text(&parsed) {
-        return REDACTED_GIT_SOURCE.to_string();
-    }
-
-    if !parsed.username().is_empty() && parsed.set_username("").is_err() {
-        return REDACTED_GIT_SOURCE.to_string();
-    }
-    if parsed.password().is_some() && parsed.set_password(None).is_err() {
-        return REDACTED_GIT_SOURCE.to_string();
-    }
-    parsed.set_query(None);
-    parsed.set_fragment(None);
-    parsed.to_string()
-}
-
 /// 非法 Git 来源的公开错误载荷与 CLI 展示共用同一严格安全边界。
 pub(crate) fn git_source_for_error(raw: &str) -> String {
     git_url_for_display(raw)
 }
 
-/// URL path 任一段是否呈凭据样文本（任一 percent-decode → NFKC 形态同时含 `:` 与 `@`，
-/// 如 `alice:PW@host`；轮数耗尽仍残 `%` 亦 fail-closed）。
-fn path_has_credential_like_text(parsed: &Url) -> bool {
-    parsed.path_segments().is_some_and(|mut segments| {
-        segments.any(|segment| {
-            decode_chain_any(segment, |form| form.contains(':') && form.contains('@'))
-        })
-    })
-}
-
-/// 展示面的 Git 来源归一值 / display-normalized Git source for presentation surfaces.
-///
-/// 仅用于展示面（治理快照、marketplace CLI）；**错误与诊断边界必须继续使用**
-/// [`git_url_for_display`]。本函数仅对 scp-like 分支做形状级 fail-closed，不依赖调用方预校验：
-///
-/// - ASCII scp-like `user@host:path` → `host:path`（丢弃 userinfo，剥除 query/fragment；
-///   path 含 `@`/`:`/`%` 等嵌套 URL 或编码凭据形态时回退占位符）
-/// - 其余输入委托 [`git_url_for_display`]（scheme URL 行为不变；opaque 形态由严格函数
-///   fail-closed）
-///
-/// 账本（`known_marketplaces.json`）仍须视为不可信输入：本函数只保证不放大凭据与结构，
-/// 不保证展示值可克隆或与存储值逐字一致。
-pub(crate) fn known_git_source_for_display(raw: &str) -> String {
-    scp_like_source_for_display(raw).unwrap_or_else(|| git_url_for_display(raw))
-}
-
-/// scp-like `user@host:path` 的展示值：丢弃 userinfo，剥除 query/fragment。
-///
-/// 仅当 user/host 为 ASCII 且 path 非空、为 ASCII graphic、不含 `@`/`:`/`%`、不以 `//`
-/// 开头（防止嵌套 URL、编码凭据与伪 host 歧义）时返回 `Some`；其余形态交回
-/// [`git_url_for_display`]。
-fn scp_like_source_for_display(raw: &str) -> Option<String> {
-    let (user, rest) = raw.split_once('@')?;
-    if user.is_empty()
-        || !user
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
-    {
-        return None;
-    }
-    let (host, path) = rest.split_once(':')?;
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return None;
-    }
-    let path = path.split(['?', '#']).next().unwrap_or_default();
-    if path.is_empty()
-        || path.contains(['@', ':', '%'])
-        || path.starts_with("//")
-        || !path.bytes().all(|b| b.is_ascii_graphic())
-    {
-        return None;
-    }
-    Some(format!("{host}:{path}"))
-}
-
-fn source_end_boundary(ch: char) -> bool {
-    ch.is_whitespace()
-}
-
-fn wrapper_suffix_boundary(ch: char) -> bool {
-    matches!(
-        ch,
-        '\'' | '"' | '`' | ':' | ';' | ',' | '.' | '!' | '?' | ')' | ']' | '}'
-    )
-}
-
-/// 若 scheme 前紧邻引号包装符，只把**最后一个**且其后全为外层标点的同类引号视为闭合符。
-///
-/// URL userinfo/query 自身允许单引号；按第一个引号截断会泄露后半凭据。无法证明是外层闭合符时，
-/// 整个非空白 token 都留给 URL sanitizer fail-closed 处理。
-fn split_outer_wrapper<'a>(prefix: &str, candidate: &'a str) -> (&'a str, &'a str) {
-    let Some(wrapper) = prefix
-        .chars()
-        .next_back()
-        .filter(|ch| matches!(ch, '\'' | '"' | '`'))
-    else {
-        return (candidate, "");
-    };
-    let Some((close, _)) = candidate.char_indices().rev().find(|(index, ch)| {
-        *ch == wrapper && candidate[*index..].chars().all(wrapper_suffix_boundary)
-    }) else {
-        return (candidate, "");
-    };
-    (&candidate[..close], &candidate[close..])
-}
-
-fn redact_scp_like_sources(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('@') {
-        let start = rest[..at].rfind(source_end_boundary).map_or(0, |index| {
-            index + rest[index..].chars().next().map_or(0, char::len_utf8)
-        });
-
-        let token_end = rest[at + 1..]
-            .find(source_end_boundary)
-            .map_or(rest.len(), |index| at + 1 + index);
-        let userinfo = &rest[start..at];
-        let destination = &rest[at + 1..token_end];
-        let colon_rel = destination.find(':');
-        let ssh_possessive = destination.contains("'s");
-        if start == at
-            || destination.is_empty()
-            || colon_rel == Some(0)
-            || (colon_rel.is_none() && !userinfo.contains(':') && !ssh_possessive)
-        {
-            let consumed = at + 1;
-            out.push_str(&rest[..consumed]);
-            rest = &rest[consumed..];
-            continue;
-        }
-
-        let path_end = token_end;
-        if start < at {
-            out.push_str(&rest[..start]);
-            out.push_str(REDACTED_GIT_SOURCE);
-            rest = &rest[path_end..];
-        } else {
-            let consumed = at + 1;
-            out.push_str(&rest[..consumed]);
-            rest = &rest[consumed..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn is_scheme_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
-}
-
 // ---------------------------------------------------------------------------
-// 凭据形态归一链 / credential-shape decode chain（#314，镜像 python-sdk#313）
+// 凭据形态归一链辅助 / decode-chain wrappers（#314；判据本体在 `smcp::utils::git_url`）
 // ---------------------------------------------------------------------------
-
-/// 归一链最大轮数；耗尽后仍残 `%` → fail-closed（无法证明无凭据）。
-const MAX_CREDENTIAL_DECODE_ROUNDS: usize = 10;
-
-/// 归一链：每轮 percent-decode → NFKC，直到不动点（上限 [`MAX_CREDENTIAL_DECODE_ROUNDS`] 轮）。
-fn credential_decode_forms(text: &str) -> Vec<String> {
-    let mut forms = Vec::with_capacity(2);
-    forms.push(text.to_string());
-    let mut current = text.to_string();
-    for _ in 0..MAX_CREDENTIAL_DECODE_ROUNDS {
-        let decoded = percent_decode_str(&current).decode_utf8_lossy();
-        let normalized: String = decoded.as_ref().nfkc().collect();
-        if normalized == current {
-            break;
-        }
-        current = normalized;
-        forms.push(current.clone());
-    }
-    forms
-}
-
-/// userinfo 形态：最后一个 `@` 出现在首个 `:` 之后（`alice:pw@host`）。
-///
-/// 名字/token 轴口径：不剥 Windows 盘符前缀——单字母用户名（`x:pw@host`）不能被误当盘符。
-fn has_userinfo_shape(text: &str) -> bool {
-    match text.find(':') {
-        Some(colon) => text.rfind('@').is_some_and(|at| at > colon),
-        None => false,
-    }
-}
-
-/// scp-like 形态：按 `/`、`\` 分段，任一段匹配 `user@host:`。
-fn has_scp_like_source(text: &str) -> bool {
-    text.split(['/', '\\']).any(|segment| {
-        let Some((user, rest)) = segment.split_once('@') else {
-            return false;
-        };
-        if user.is_empty()
-            || user
-                .chars()
-                .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '\\' | '@' | ':'))
-        {
-            return false;
-        }
-        let Some((host, _)) = rest.split_once(':') else {
-            return false;
-        };
-        !host.is_empty()
-            && host
-                .chars()
-                .all(|ch| !ch.is_whitespace() && !matches!(ch, '/' | '\\' | '@' | ':'))
-    })
-}
-
-fn has_credential_shape(text: &str) -> bool {
-    has_userinfo_shape(text) || has_scp_like_source(text)
-}
-
-/// 任一解码形态命中谓词；轮数耗尽且末形态仍含 `%` → fail-closed。
-fn decode_chain_any(text: &str, predicate: impl Fn(&str) -> bool) -> bool {
-    let forms = credential_decode_forms(text);
-    if forms.iter().any(|form| predicate(form)) {
-        return true;
-    }
-    forms.len() > MAX_CREDENTIAL_DECODE_ROUNDS
-        && forms.last().is_some_and(|form| form.contains('%'))
-}
 
 fn decode_chain_has_credential_shape(text: &str) -> bool {
     decode_chain_any(text, has_credential_shape)
@@ -709,48 +471,6 @@ fn strip_numeric_port(authority: &str) -> &str {
         }
         _ => authority,
     }
-}
-
-/// 脱敏散文中的完整 Git source token；用于 Git stderr、公开错误等上游诊断文本。
-///
-/// 任何 `scheme://` 形态都按不可信来源处理：受支持且可解析的 scheme 仅保留
-/// scheme/host/path，畸形或不受支持的 scheme 完全隐藏。scp-like source 无法可靠拆分凭据，
-/// 同样完全隐藏。
-pub(crate) fn redact_git_urls_in_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(marker) = rest.find("://") {
-        let mut scheme_start = marker;
-        while scheme_start > 0 && is_scheme_byte(rest.as_bytes()[scheme_start - 1]) {
-            scheme_start -= 1;
-        }
-        while scheme_start < marker && !rest.as_bytes()[scheme_start].is_ascii_alphabetic() {
-            scheme_start += 1;
-        }
-        let scheme = &rest[scheme_start..marker];
-        if scheme.is_empty() || !scheme.bytes().all(is_scheme_byte) {
-            let consumed = marker + 3;
-            out.push_str(&rest[..consumed]);
-            rest = &rest[consumed..];
-            continue;
-        }
-
-        out.push_str(&rest[..scheme_start]);
-        let token = &rest[scheme_start..];
-        let end = token.find(source_end_boundary).unwrap_or(token.len());
-        let candidate = &token[..end];
-        let (candidate, wrapper_suffix) = split_outer_wrapper(&rest[..scheme_start], candidate);
-        let first_marker_end = marker - scheme_start + 3;
-        if candidate[first_marker_end..].contains("://") {
-            out.push_str(REDACTED_GIT_SOURCE);
-        } else {
-            out.push_str(&git_url_for_display(candidate));
-        }
-        out.push_str(wrapper_suffix);
-        rest = &token[end..];
-    }
-    out.push_str(rest);
-    redact_scp_like_sources(&out)
 }
 
 /// 未验证的 marketplace name/target 的公开展示边界。

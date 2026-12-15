@@ -15,6 +15,10 @@ serde_json.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
 url.workspace = true
+regex.workspace = true
+# utils/git_url.rs（#327 单一权威）：percent-decode → NFKC decode-chain 凭据形态判据。
+percent-encoding = "2.3"
+unicode-normalization = "0.1"
 # utils/blob.rs（drain_blob）：分块拉取 base64 解码 + sha256 完整性自证 + 并发分块（buffer_unordered）。
 # blob transfer routine: base64 decode + sha256 integrity + bounded-concurrency chunk fetch.
 base64.workspace = true

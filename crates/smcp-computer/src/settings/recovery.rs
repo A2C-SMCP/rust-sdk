@@ -116,18 +116,19 @@ pub struct GovernanceStoreReadFailure {
 /// clone。换源须显式 remove + re-add（§5.14 ④）。
 ///
 /// ⚠️ 字段只存**脱敏展示值**（git URL 的 userinfo / query / fragment 已剥离；账本是不可信输入），
-/// **不可**用于身份比较——同源判定以原始 `source` 值为准。无法安全展示的形态（scp-like / 畸形 URL）
-/// 显示为 `<redacted-git-source>` 占位符。
+/// **不可**用于身份比较——同源判定以原始 `source` 值为准。展示走 `known_git_source_for_display`
+/// 单一权威：scp-like → `host:path`（去 userinfo、剥 query/fragment；#327 收敛 #295 的占位符限制），
+/// 畸形或凭据形态显示为 `<redacted-git-source>` 占位符。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MarketplaceSourceConflict {
     /// 冲突的 marketplace 注册名 / marketplace registration name.
     pub marketplace: String,
-    /// 已注册（保留生效）source 的脱敏展示值；scp-like / 畸形 URL → `<redacted-git-source>` /
-    /// redacted display of the registered (kept) source.
+    /// 已注册（保留生效）source 的脱敏展示值；scp-like → `host:path`，畸形 / 凭据形态 →
+    /// `<redacted-git-source>` / redacted display of the registered (kept) source.
     pub registered_source_display: String,
-    /// 声明面声明但被拒绝的 source 的脱敏展示值；scp-like / 畸形 URL → `<redacted-git-source>` /
-    /// redacted display of the declared (rejected) source.
+    /// 声明面声明但被拒绝的 source 的脱敏展示值；scp-like → `host:path`，畸形 / 凭据形态 →
+    /// `<redacted-git-source>` / redacted display of the declared (rejected) source.
     pub declared_source_display: String,
 }
 
@@ -425,19 +426,47 @@ pub async fn recover_marketplace_skills(
     env: Option<&EnvMap>,
     declared: &Map<String, Value>,
 ) -> GovernanceRecoveryReport {
-    recover_marketplace_skills_with_mode(registry, home, env, declared, false).await
+    let (report, _) =
+        recover_marketplace_skills_with_mode(registry, home, env, declared, false, true).await;
+    report
+}
+
+/// 单条 marketplace 源冲突的结构化 WARN（`reason=marketplace_source_conflict`，#327）。
+///
+/// 直接调用 [`recover_marketplace_skills`] 时由恢复流程逐条发出；编排方
+/// `Computer::reconcile_governance` 传入 `log_conflicts=false` 并经冲突集签名去重后调用本函数
+/// （抑制 boot_up + remount 的重复 WARN）。
+pub(crate) fn warn_marketplace_source_conflict(
+    marketplace: &str,
+    registered_source: &str,
+    declared_source: &str,
+) {
+    tracing::warn!(
+        marketplace = %marketplace,
+        reason = REASON_SOURCE_CONFLICT,
+        registered_source = %registered_source,
+        declared_source = %declared_source,
+        "recover: declared marketplace source rejected (§5.14, keeping registered source; \
+         remove + re-add the marketplace to switch sources)"
+    );
 }
 
 /// [`recover_marketplace_skills`] 内部模式（#326 十一轮 🟡2）：`offline_no_clone=true` 供 boot preflight
-/// 失败后的只读 recovery 使用——缺 clone 直接记 `failed_marketplaces`，不触网 clone、不创建目录/写盘。
+/// 失败后的只读 recovery 使用——缺 clone 直接记 `failed_marketplaces`，不触网 clone、不创建目录/写盘；
+/// `log_conflicts` 控制源冲突 WARN 是否由本函数逐条发出（编排方去重场景传 `false`，#327）。
+///
+/// 返回 `(report, conflict_fingerprints)`：指纹含原始 source 哈希（userinfo/query 变化也算冲突变化），
+/// 仅供编排方做 WARN 去重签名（不落入报告、不落日志，#327）。
 pub(crate) async fn recover_marketplace_skills_with_mode(
     registry: &mut SkillRegistry,
     home: &Path,
     env: Option<&EnvMap>,
     declared: &Map<String, Value>,
     offline_no_clone: bool,
-) -> GovernanceRecoveryReport {
+    log_conflicts: bool,
+) -> (GovernanceRecoveryReport, Vec<String>) {
     let mut report = GovernanceRecoveryReport::default();
+    let mut conflict_fingerprints: Vec<String> = Vec::new();
     // install-set 取自 `installedPlugins` 意图（v0.3.0 权威）；#326 六轮：intent/known 均 strict 读，
     // 损坏不改名 `.corrupt-`、不静默空写——记入 store_read_failures + WARN，fail-closed。
     let intent = match load_installed_plugins_intent_strict(Some(home), env) {
@@ -448,7 +477,7 @@ pub(crate) async fn recover_marketplace_skills_with_mode(
                 "recover: installed_plugins_intent.json strict read failed; skipping marketplace recovery"
             );
             push_store_read_failure(&mut report, "installed_plugins_intent.json", &e);
-            return report;
+            return (report, Vec::new());
         }
     };
     let known = match load_known_marketplaces_strict(Some(home), env) {
@@ -459,7 +488,7 @@ pub(crate) async fn recover_marketplace_skills_with_mode(
                 "recover: known_marketplaces.json strict read failed; skipping marketplace recovery"
             );
             push_store_read_failure(&mut report, "known_marketplaces.json", &e);
-            return report;
+            return (report, Vec::new());
         }
     };
     // 按 marketplace 分组启用 plugin（保意图首见顺序）：mp → (启用 plugin 名集, 启用 pid 列表)。
@@ -499,14 +528,19 @@ pub(crate) async fn recover_marketplace_skills_with_mode(
         }
         let registered_display = source_for_log(&record.source);
         let declared_display = source_for_log(&declared_source);
-        tracing::warn!(
-            marketplace = %name,
-            reason = REASON_SOURCE_CONFLICT,
-            registered_source = %registered_display,
-            declared_source = %declared_display,
-            "recover: declared marketplace source rejected (§5.14, keeping registered source; \
-             remove + re-add the marketplace to switch sources)"
-        );
+        if log_conflicts {
+            warn_marketplace_source_conflict(name, &registered_display, &declared_display);
+        }
+        // #327 去重指纹：展示值 + 原始 source 的哈希（仅内存比较，不落报告 / 日志 / Debug——
+        // 原始值可能含 userinfo/query 凭据）。
+        conflict_fingerprints.push(format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            name,
+            registered_display,
+            declared_display,
+            smcp::utils::hash::sha256_hex(record.source.to_string().as_bytes()),
+            smcp::utils::hash::sha256_hex(declared_source.to_string().as_bytes()),
+        ));
         report
             .marketplace_source_conflicts
             .push(MarketplaceSourceConflict {
@@ -601,7 +635,7 @@ pub(crate) async fn recover_marketplace_skills_with_mode(
         report.restored_skills.extend(names);
     }
 
-    report
+    (report, conflict_fingerprints)
 }
 
 // ===========================================================================
@@ -1478,7 +1512,8 @@ mod tests {
 
     /// 期望的脱敏展示值 / expected redacted display for a source url。
     fn display_of(source: &Value) -> String {
-        crate::settings::redaction::git_url_for_display(source["url"].as_str().unwrap())
+        // #327：与生产冲突展示同口径（`source_for_log` → known display）。
+        crate::settings::reconciler::source_for_log(source)
     }
 
     /// #267：只筛 `extraKnownMarketplaces` 声明错误；前缀保留、子串脱敏、控制字符清洗。
@@ -1833,6 +1868,44 @@ mod tests {
         assert!(
             !format!("{report:?}").contains("sekret"),
             "Debug 输出不得含凭据"
+        );
+    }
+
+    /// #327：冲突展示对 scp-like 源恢复 `host:path`（去 userinfo/query/fragment；畸形或凭据形态
+    /// 仍占位符），外部可区分不同 scp-like 源（收敛 #295 残留 3）。
+    #[tokio::test]
+    async fn recover_conflict_scp_like_display_shows_host_and_path() {
+        let tmp = TempDir::new().unwrap();
+        let (home, _source_a) = setup_installed(&tmp).await;
+
+        let mut fresh = SkillRegistry::new();
+        let declared = declared_with_marketplace(
+            declared_enabled(&["audit@acme"]),
+            "acme",
+            json!({"type": "git", "url": "deploy-token@example.com:acme/other.git?token=QUERY#FRAG"}),
+        );
+        let report = recover_marketplace_skills(&mut fresh, &home, None, &declared).await;
+        assert_eq!(report.marketplace_source_conflicts.len(), 1);
+        let conflict = &report.marketplace_source_conflicts[0];
+        assert_eq!(
+            conflict.declared_source_display, "example.com:acme/other.git",
+            "scp-like 展示应去 userinfo/query/fragment 并保留 host:path"
+        );
+        assert!(!conflict.declared_source_display.contains("deploy-token"));
+        assert!(conflict.registered_source_display.starts_with("file://"));
+
+        // 嵌凭据形态的 scp-like 仍 fail-closed 占位。
+        let mut fresh = SkillRegistry::new();
+        let declared = declared_with_marketplace(
+            declared_enabled(&["audit@acme"]),
+            "acme",
+            json!({"type": "git", "url": "git@example.com:acme/alice:pw@host/repo.git"}),
+        );
+        let report = recover_marketplace_skills(&mut fresh, &home, None, &declared).await;
+        assert_eq!(report.marketplace_source_conflicts.len(), 1);
+        assert_eq!(
+            report.marketplace_source_conflicts[0].declared_source_display,
+            crate::settings::redaction::REDACTED_GIT_SOURCE
         );
     }
 
@@ -3175,11 +3248,12 @@ mod tests {
         .into_iter()
         .collect();
         let mut reg = SkillRegistry::new();
-        let report = recover_marketplace_skills_with_mode(
+        let (report, _) = recover_marketplace_skills_with_mode(
             &mut reg,
             &home,
             Some(&env),
             &declared_enabled(&["audit@acme"]),
+            true,
             true,
         )
         .await;

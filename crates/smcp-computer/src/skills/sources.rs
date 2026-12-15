@@ -4,7 +4,7 @@
 * 创建日期: 2026/06/03
 * 最后修改日期: 2026/06/03
 * 版权: 2023 JQQ. All rights reserved.
-* 依赖: serde_json, crate::settings::is_valid_git_url, thiserror
+* 依赖: serde_json, smcp::utils::git_url, thiserror
 * 描述: SKILL marketplace source 解析：plugin source 5 类 + 简写糖归一化（对标 Python computer/skills/sources.py）
 *       SKILL marketplace source resolution: plugin source (5 kinds) + shorthand normalization.
 */
@@ -22,8 +22,9 @@
 //!   `cnb` 的 `owner/repo` 简写糖归一化为 `https://<host>/<repo>.git`，`git-subdir` 额外携带 `subdir`。
 //!
 //! Marketplace source（用户添加 marketplace 的 `{type:"git", url}`，与 plugin source **两套独立
-//! schema**，disjoint union）的克隆 url 提取见 [`marketplace_clone_url`]。git url 形态判定复用
-//! settings 层既有 [`crate::settings::is_valid_git_url`]（与 Python 引用同一 `is_valid_git_url`）。
+//! schema**，disjoint union）的克隆 url 提取见 [`marketplace_clone_url`]。git url 形态判定走单一
+//! 权威 [`smcp::utils::git_url::is_valid_git_url`]（[`crate::settings::is_valid_git_url`] 为其
+//! re-export；与 Python 引用同一 `is_valid_git_url`，#327）。
 
 use serde_json::{Map, Value};
 
@@ -108,11 +109,11 @@ fn value_display(value: &Value) -> String {
 
 /// `owner/repo` 两段简写糖判定 / Whether `s` is an `owner/repo` shorthand。
 ///
-/// 等价正则 `^[^\s/]+/[^\s/]+$` 且非完整 URL（无 `://`）/ 非 scp-like（无 `@`）/ 无 `:`：恰两段，
-/// 段内非空、无空白。手写校验以与协议 crate `skill_name` 同范式（不引入额外正则全局态）。
+/// 等价正则 `^[^\s/]+/[^\s/]+$` 且不含 Git URL / scp-like / scheme 标记（`://` / `@` / `:`，
+/// 判据 = [`smcp::utils::git_url::has_git_url_markers`]）：恰两段，段内非空、无空白。
 /// #285：`:` 兜住 `ssh:/foo` 这类 hostless scheme 残形，避免被误展开为 GitHub 简写。
 fn is_repo_shorthand(s: &str) -> bool {
-    if s.contains("://") || s.contains('@') || s.contains(':') {
+    if smcp::utils::git_url::has_git_url_markers(s) {
         return false;
     }
     let mut parts = s.split('/');

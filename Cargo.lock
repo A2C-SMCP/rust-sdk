@@ -4745,11 +4745,14 @@ version = "0.5.2"
 dependencies = [
  "base64 0.22.1",
  "futures",
+ "percent-encoding",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
  "thiserror 2.0.18",
  "tokio",
+ "unicode-normalization",
  "url",
  "uuid",
 ]
@@ -4853,7 +4856,6 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
- "unicode-normalization",
  "url",
  "uuid",
  "vrl",

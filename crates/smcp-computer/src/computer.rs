@@ -2133,6 +2133,43 @@ impl<S: Session> Computer<S> {
         self.record_skill_source_conflicts(conflicts);
     }
 
+    /// #327：源冲突 WARN 按冲突集签名去重（收敛 #295 残余 4 的 boot_up + remount 重复 WARN）。
+    ///
+    /// 签名 = 排序后的恢复指纹（marketplace / 展示值 / 原始 source 哈希——userinfo/query 变化也算
+    /// 冲突集变化，但只参与内存比较、不落日志）。与上次相同 → 不重复 WARN；变化 → 逐条 WARN 并
+    /// 更新签名；冲突集清空**且本次确实完成了评估**（`evaluated`，即 strict 读未失败）→ 复位签名
+    /// （恢复后再次出现时重新 WARN）。
+    fn log_marketplace_source_conflicts_once(
+        &self,
+        conflicts: &[crate::settings::MarketplaceSourceConflict],
+        fingerprints: &[String],
+        evaluated: bool,
+    ) {
+        if conflicts.is_empty() {
+            if evaluated {
+                self.status.clear_marketplace_source_conflict_warn();
+            }
+            return;
+        }
+        let mut signature = fingerprints.to_vec();
+        signature.sort();
+        if !self
+            .status
+            .record_marketplace_source_conflict_warn(signature)
+        {
+            return;
+        }
+        for conflict in conflicts {
+            crate::settings::recovery::warn_marketplace_source_conflict(
+                &conflict.marketplace,
+                &conflict.registered_source_display,
+                &conflict.declared_source_display,
+            );
+        }
+        #[cfg(test)]
+        self.status.add_source_conflict_warn(conflicts.len() as u64);
+    }
+
     /// #275：SKILL 源冲突 → 按被拒 pid 聚合的 Governance 诊断（reconcile / add / refresh 共用）。
     fn record_skill_source_conflicts(&self, conflicts: &[SkillSourceConflict]) {
         let mut by_pid: std::collections::BTreeMap<String, Vec<String>> =
@@ -2297,19 +2334,21 @@ impl<S: Session> Computer<S> {
         // 恢复即自然清除（运行期恢复路径，boot 与运行期统一语义）。
         self.status
             .clear_diagnostics_where(|d| d.source == DiagnosticSource::Governance);
-        let (mut report, source_conflicts) = {
+        let (mut report, source_conflicts, conflict_fingerprints) = {
             let mut reg = self.skill_registry.write().await;
             // #275：上一轮 add/refresh 的冲突记录先取出，本轮 recovery 后逐条复核——仅当 kept source 仍是
             // 该 name 的 owner 且被拒 marketplace 仍 known 才保留（只丢弃可证明已不存在的记录）。
             let prior = reg.drain_source_conflicts();
-            let report = crate::settings::recovery::recover_marketplace_skills_with_mode(
-                &mut reg,
-                &home,
-                env,
-                declared,
-                offline_no_clone,
-            )
-            .await;
+            let (report, conflict_fingerprints) =
+                crate::settings::recovery::recover_marketplace_skills_with_mode(
+                    &mut reg,
+                    &home,
+                    env,
+                    declared,
+                    offline_no_clone,
+                    false,
+                )
+                .await;
             let known = match crate::settings::store::load_known_marketplaces_strict(
                 Some(&home),
                 env,
@@ -2333,9 +2372,17 @@ impl<S: Session> Computer<S> {
             }
             // 回写 registry：下一轮 reconcile 的 prior drain 才能继续复核（否则二次 reconcile 静默清除）。
             reg.record_source_conflicts(conflicts.iter().cloned());
-            (report, conflicts)
+            (report, conflicts, conflict_fingerprints)
         };
         report.marketplace_declaration_errors = declaration_errors;
+        // #327：源冲突 WARN 按冲突集签名去重——boot_up 与 CLI 重挂各自跑一次 recovery，
+        // 同一冲突集只 WARN 一次（#295 残余 4）。strict 读失败时 recovery 早返回空 conflicts，
+        // 不得据此复位签名（evaluated=false）。
+        self.log_marketplace_source_conflicts_once(
+            &report.marketplace_source_conflicts,
+            &conflict_fingerprints,
+            report.store_read_failures.is_empty(),
+        );
 
         // 阶段一·五：账本派生缓存补全（§63 账本删除无损，#104）。**已释放 skill 写锁**、无锁纯 FS/git，故置于
         // phase 1 与 phase 2 之间：意图有 enabled pid 但账本缺记录 → 从意图重物化账本 `installPath`，使随后 phase 2
@@ -8782,6 +8829,157 @@ mod tests {
                 .all(|d| d.code != DiagnosticCode::MarketplaceSyncFailed),
             "声明冲突不得映射为 degraded 诊断：{:?}",
             status.diagnostics
+        );
+    }
+
+    /// #327：同一冲突集在多次 `reconcile_governance`（boot_up + CLI 重挂）只 WARN 一次；冲突变化
+    ///（含仅 userinfo/query 变化）或清空后再次出现才重新 WARN（收敛 #295 残余 4）。
+    ///
+    /// 用 `RuntimeStatus::source_conflict_warn_total` 计数断言 WARN 实际发射次数（不依赖 tracing
+    /// callsite interest 的全局缓存；WARN 内容/结构化字段由 `settings::recovery` 日志用例守护）。
+    #[tokio::test]
+    async fn reconcile_governance_source_conflict_warn_dedupes_across_reconciles() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = cold_start_setup95(&tmp).await;
+        let other_url = build_marketplace_repo95(&tmp.path().join("repo-b"));
+        let third_url = build_marketplace_repo95(&tmp.path().join("repo-c"));
+
+        let comp = Computer::new("b", SilentSession::new("s"), None, None, false, false)
+            .with_skill_home(home)
+            .with_blob_cache_root(tmp.path().join("blob-b"));
+        let declared = serde_json::json!({
+            "enabledPlugins": { "audit@acme": true },
+            "extraKnownMarketplaces": { "acme": { "source": { "type": "git", "url": other_url } } }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let warns = || comp.status.source_conflict_warn_total();
+
+        let first = comp.reconcile_governance(None, Some(&declared)).await;
+        assert_eq!(first.marketplace_source_conflicts.len(), 1);
+        assert_eq!(warns(), 1, "首次冲突应 WARN 一次");
+
+        // 同一冲突集第二次（模拟 CLI 重挂）→ 不重复 WARN。
+        let second = comp.reconcile_governance(None, Some(&declared)).await;
+        assert_eq!(second.marketplace_source_conflicts.len(), 1);
+        assert_eq!(warns(), 1, "同一冲突集不得重复 WARN");
+
+        // clone 与本体共享 RuntimeStatus/Skill Home → 签名共享，仍不重复 WARN。
+        let clone = comp.clone();
+        let cloned = clone.reconcile_governance(None, Some(&declared)).await;
+        assert_eq!(cloned.marketplace_source_conflicts.len(), 1);
+        assert_eq!(warns(), 1, "clone 共享签名不得重复 WARN");
+
+        // 冲突集变化（换声明源）→ 重新 WARN。
+        let declared_changed = serde_json::json!({
+            "enabledPlugins": { "audit@acme": true },
+            "extraKnownMarketplaces": { "acme": { "source": { "type": "git", "url": third_url } } }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let third = comp
+            .reconcile_governance(None, Some(&declared_changed))
+            .await;
+        assert_eq!(third.marketplace_source_conflicts.len(), 1);
+        assert_eq!(warns(), 2, "冲突集变化应重新 WARN");
+
+        // 冲突解除（无声明）→ 复位签名；再次出现冲突 → 重新 WARN。
+        let resolved = comp
+            .reconcile_governance(None, Some(&declared_audit_enabled()))
+            .await;
+        assert!(resolved.marketplace_source_conflicts.is_empty());
+        assert_eq!(warns(), 2, "冲突解除不额外 WARN");
+        let again = comp
+            .reconcile_governance(None, Some(&declared_changed))
+            .await;
+        assert_eq!(again.marketplace_source_conflicts.len(), 1);
+        assert_eq!(warns(), 3, "冲突解除后再次出现应重新 WARN");
+
+        // 仅被脱敏剥离的部分变化（userinfo 换 token）也是冲突集变化 → 重新 WARN
+        //（签名含原始 source 哈希，不是只比 display）。
+        let declared_token_a = serde_json::json!({
+            "enabledPlugins": { "audit@acme": true },
+            "extraKnownMarketplaces": {
+                "acme": { "source": { "type": "git", "url": "https://u:t1@example.invalid/acme.git" } }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let token_a = comp
+            .reconcile_governance(None, Some(&declared_token_a))
+            .await;
+        assert_eq!(token_a.marketplace_source_conflicts.len(), 1);
+        assert_eq!(warns(), 4, "换声明源（含仅 userinfo 变化）应重新 WARN");
+        // 同一 token 源再跑一次 → 不重复。
+        let _ = comp
+            .reconcile_governance(None, Some(&declared_token_a))
+            .await;
+        assert_eq!(warns(), 4, "同一声明源不得重复 WARN");
+        // 换 token（display 相同、原始 source 不同）→ 重新 WARN。
+        let declared_token_b = serde_json::json!({
+            "enabledPlugins": { "audit@acme": true },
+            "extraKnownMarketplaces": {
+                "acme": { "source": { "type": "git", "url": "https://u:t2@example.invalid/acme.git" } }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let token_c = comp
+            .reconcile_governance(None, Some(&declared_token_b))
+            .await;
+        assert_eq!(token_c.marketplace_source_conflicts.len(), 1);
+        assert_eq!(warns(), 5, "userinfo 变化（display 相同）也应重新 WARN");
+    }
+
+    /// #327：真实两条解析入口（boot 内部 resolve `declared=None` + 重挂传入 `declared=Some`）对同一
+    /// 声明冲突只 WARN 一次（收敛 #295 残余 4）。
+    #[tokio::test]
+    async fn reconcile_governance_source_conflict_warn_dedupes_resolved_and_declared_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = cold_start_setup95(&tmp).await;
+        let other_url = build_marketplace_repo95(&tmp.path().join("repo-b"));
+        let xdg = tmp.path().join("xdg");
+        let env: EnvMap = std::iter::once((
+            "XDG_CONFIG_HOME".to_string(),
+            xdg.to_string_lossy().into_owned(),
+        ))
+        .collect();
+        let settings_dir = xdg.join("a2c");
+        std::fs::create_dir_all(&settings_dir).unwrap();
+        let settings = serde_json::json!({
+            "enabledPlugins": { "audit@acme": true },
+            "extraKnownMarketplaces": {
+                "acme": { "source": { "type": "git", "url": other_url } }
+            }
+        });
+        std::fs::write(settings_dir.join("settings.json"), settings.to_string()).unwrap();
+        let declared = settings.as_object().unwrap().clone();
+
+        let comp = Computer::new("b", SilentSession::new("s"), None, None, false, false)
+            .with_skill_home(home)
+            .with_blob_cache_root(tmp.path().join("blob-b"))
+            .with_config_dir(tmp.path().join("config"))
+            .with_config_env(env);
+
+        // boot_up / 嵌入方入口：内部 resolve（declared=None）。
+        let boot = comp.reconcile_governance(None, None).await;
+        assert_eq!(boot.marketplace_source_conflicts.len(), 1);
+        assert_eq!(
+            comp.status.source_conflict_warn_total(),
+            1,
+            "boot resolve 路径首次冲突应 WARN 一次"
+        );
+        // CLI 重挂入口：调用方传入 resolved declared（declared=Some）→ 同冲突集不重复 WARN。
+        let remount = comp.reconcile_governance(None, Some(&declared)).await;
+        assert_eq!(remount.marketplace_source_conflicts.len(), 1);
+        assert_eq!(
+            comp.status.source_conflict_warn_total(),
+            1,
+            "boot 与重挂同一冲突集只 WARN 一次"
         );
     }
 

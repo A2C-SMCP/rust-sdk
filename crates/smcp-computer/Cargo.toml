@@ -63,8 +63,7 @@ futures.workspace = true
 url.workspace = true
 dirs.workspace = true
 percent-encoding = "2.3"
-# #314：settings 展示面凭据形态判定的 NFKC 归一（decode-chain）
-unicode-normalization = "0.1"
+# #314/#327：settings 展示面凭据形态判定的 NFKC 归一（decode-chain）在 `smcp::utils::git_url`。
 
 # 密码输入 / Password input
 rpassword.workspace = true
